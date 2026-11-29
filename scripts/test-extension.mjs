@@ -16,8 +16,10 @@ for (const file of JS_FILES) {
   execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 }
 
-// 1. Verify Chrome fixed extension ID & Firefox manifest parity
+// 1. Verify Chrome fixed extension ID, desktop version parity, & Firefox manifest parity
+const tauriConf = JSON.parse(fs.readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8'));
 const chromeManifest = JSON.parse(fs.readFileSync('apps/browser-extension/manifest.json', 'utf8'));
+assert.equal(chromeManifest.version, tauriConf.version, 'Extension version must match desktop version');
 const digest = crypto.createHash('sha256').update(Buffer.from(chromeManifest.key, 'base64')).digest();
 const nibbleMap = 'abcdefghijklmnop';
 let computedId = '';

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::ipc_socket::{resolve_app_data_dir, resolve_socket_path, APP_SUPPORT_DIR_NAME};
+use crate::ipc_socket::{
+    resolve_app_data_dir, resolve_socket_path, APP_SUPPORT_DIR_NAME, NMH_TOKEN_FILE_NAME,
+};
 
 pub const NMH_HOST_NAME: &str = APP_SUPPORT_DIR_NAME;
 pub const KEYSMITH_EXTENSION_ID: &str = "ianpdijhflnmmhbmjdhiombdghhpfkmg";
@@ -30,7 +32,19 @@ pub struct BrowserIntegrationStatus {
     pub extension_id: String,
     pub host_path: String,
     pub extension_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_version: Option<String>,
     pub browsers: Vec<BrowserInstallInfo>,
+}
+
+fn read_extension_manifest_version(extension_dir: Option<&Path>) -> Option<String> {
+    let manifest_path = extension_dir?.join("manifest.json");
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 struct BrowserDef {
@@ -162,8 +176,35 @@ pub fn write_nmh_message<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(),
     Ok(())
 }
 
+fn resolve_nmh_token_path(sock_path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    if let Some(parent) = sock_path.parent() {
+        return Some(parent.join(NMH_TOKEN_FILE_NAME));
+    }
+    resolve_app_data_dir().map(|d| d.join(NMH_TOKEN_FILE_NAME))
+}
+
+fn read_nmh_auth_token(sock_path: &Path) -> Result<String, String> {
+    let token_path = resolve_nmh_token_path(sock_path).ok_or_else(|| {
+        "Keysmith desktop app is not running or IPC auth token is missing. Please open Keysmith first."
+            .to_string()
+    })?;
+    let raw = std::fs::read_to_string(&token_path).map_err(|_| {
+        "Keysmith desktop app is not running or IPC auth token is missing. Please open Keysmith first."
+            .to_string()
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Keysmith desktop app is not running or IPC auth token is missing. Please open Keysmith first."
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 fn forward_nmh_request(sock_path: &Path, raw_bytes: &[u8]) -> Vec<u8> {
-    let parsed: Value = match serde_json::from_slice(raw_bytes) {
+    let mut parsed: Value = match serde_json::from_slice(raw_bytes) {
         Ok(v) => v,
         Err(err) => {
             return serde_json::to_vec(&json!({
@@ -184,6 +225,15 @@ fn forward_nmh_request(sock_path: &Path, raw_bytes: &[u8]) -> Vec<u8> {
         }))
         .unwrap_or_default()
     };
+
+    let Some(obj) = parsed.as_object_mut() else {
+        return err_response("Invalid JSON request: expected JSON object".to_string());
+    };
+    let token = match read_nmh_auth_token(sock_path) {
+        Ok(t) => t,
+        Err(msg) => return err_response(msg),
+    };
+    obj.insert("authToken".to_string(), Value::String(token));
 
     let mut line_bytes = match serde_json::to_vec(&parsed) {
         Ok(b) => b,
@@ -360,6 +410,38 @@ pub fn sync_bundled_extension_dir(resource_dir: Option<&Path>) -> Option<PathBuf
     locate_source_extension_dir(resource_dir)
 }
 
+fn write_nmh_manifest_for_dir(
+    manifest_dir: &Path,
+    host_str: &str,
+    extra_extension_ids: &[String],
+    label: &str,
+) -> (PathBuf, bool) {
+    let manifest_path = manifest_dir.join(format!("{NMH_HOST_NAME}.json"));
+    let origins = collect_origins(&manifest_path, extra_extension_ids);
+    let manifest = json!({
+        "name": NMH_HOST_NAME,
+        "description": "Keysmith Desktop Native Messaging Host",
+        "path": host_str,
+        "type": "stdio",
+        "allowed_origins": origins,
+    });
+    let configured = std::fs::create_dir_all(manifest_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", manifest_dir.display()))
+        .and_then(|_| {
+            serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| format!("Failed to serialize NMH JSON: {e}"))
+        })
+        .and_then(|bytes| {
+            std::fs::write(&manifest_path, bytes)
+                .map_err(|e| format!("Failed to write {}: {e}", manifest_path.display()))
+        })
+        .map_err(|err| {
+            eprintln!("[keysmith-nmh] failed for {label}: {err}");
+        })
+        .is_ok();
+    (manifest_path, configured)
+}
+
 pub fn auto_install_nmh_in_home(
     home: &Path,
     host_path: &Path,
@@ -372,40 +454,11 @@ pub fn auto_install_nmh_in_home(
     for def in MACOS_BROWSERS {
         let base = def.base_dir(home);
         let detected = base.is_dir();
-        let manifest_path = def.manifest_dir(home).join(format!("{NMH_HOST_NAME}.json"));
-
-        let configured = if detected {
-            let origins = collect_origins(&manifest_path, extra_extension_ids);
-            let manifest = json!({
-                "name": NMH_HOST_NAME,
-                "description": "Keysmith Desktop Native Messaging Host",
-                "path": host_str,
-                "type": "stdio",
-                "allowed_origins": origins,
-            });
-            match manifest_path
-                .parent()
-                .ok_or_else(|| "Invalid manifest dir".to_string())
-                .and_then(|dir| {
-                    std::fs::create_dir_all(dir)
-                        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))
-                })
-                .and_then(|_| {
-                    serde_json::to_vec_pretty(&manifest)
-                        .map_err(|e| format!("Failed to serialize NMH JSON: {e}"))
-                })
-                .and_then(|bytes| {
-                    std::fs::write(&manifest_path, bytes)
-                        .map_err(|e| format!("Failed to write {}: {e}", manifest_path.display()))
-                }) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("[keysmith-nmh] failed for {}: {err}", def.label);
-                    false
-                }
-            }
+        let manifest_dir = def.manifest_dir(home);
+        let (manifest_path, configured) = if detected {
+            write_nmh_manifest_for_dir(&manifest_dir, &host_str, extra_extension_ids, def.label)
         } else {
-            false
+            (manifest_dir.join(format!("{NMH_HOST_NAME}.json")), false)
         };
 
         browsers.push(BrowserInstallInfo {
@@ -421,6 +474,81 @@ pub fn auto_install_nmh_in_home(
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
         host_path: host_str,
         extension_dir: extension_dir.map(|p| p.to_string_lossy().to_string()),
+        extension_version: read_extension_manifest_version(extension_dir),
+        browsers,
+    }
+}
+
+pub fn auto_install_linux_nmh_in_config_dir(
+    config_dir: &Path,
+    host_path: &Path,
+    extension_dir: Option<&Path>,
+    extra_extension_ids: &[String],
+) -> BrowserIntegrationStatus {
+    struct LinuxBrowserDef {
+        id: &'static str,
+        label: &'static str,
+        rel_dir: &'static [&'static str],
+    }
+
+    const LINUX_BROWSERS: &[LinuxBrowserDef] = &[
+        LinuxBrowserDef {
+            id: "chrome",
+            label: "Google Chrome",
+            rel_dir: &["google-chrome"],
+        },
+        LinuxBrowserDef {
+            id: "chromium",
+            label: "Chromium",
+            rel_dir: &["chromium"],
+        },
+        LinuxBrowserDef {
+            id: "edge",
+            label: "Microsoft Edge",
+            rel_dir: &["microsoft-edge"],
+        },
+        LinuxBrowserDef {
+            id: "brave",
+            label: "Brave",
+            rel_dir: &["BraveSoftware", "Brave-Browser"],
+        },
+        LinuxBrowserDef {
+            id: "vivaldi",
+            label: "Vivaldi",
+            rel_dir: &["vivaldi"],
+        },
+    ];
+
+    let host_str = host_path.to_string_lossy().to_string();
+    let mut browsers = Vec::with_capacity(LINUX_BROWSERS.len());
+
+    for def in LINUX_BROWSERS {
+        let mut base = config_dir.to_path_buf();
+        for seg in def.rel_dir {
+            base.push(seg);
+        }
+        let detected = base.is_dir();
+        let manifest_dir = base.join("NativeMessagingHosts");
+        let (manifest_path, configured) = if detected {
+            write_nmh_manifest_for_dir(&manifest_dir, &host_str, extra_extension_ids, def.label)
+        } else {
+            (manifest_dir.join(format!("{NMH_HOST_NAME}.json")), false)
+        };
+
+        browsers.push(BrowserInstallInfo {
+            id: def.id.to_string(),
+            label: def.label.to_string(),
+            detected,
+            configured,
+            manifest_path: manifest_path.to_string_lossy().to_string(),
+        });
+    }
+
+    BrowserIntegrationStatus {
+        extension_id: KEYSMITH_EXTENSION_ID.to_string(),
+        host_path: host_str,
+        extension_dir: extension_dir.map(|p| p.to_string_lossy().to_string()),
+        extension_version: read_extension_manifest_version(extension_dir),
         browsers,
     }
 }
@@ -531,6 +659,7 @@ fn auto_install_windows_browsers(
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
         host_path: host_str,
         extension_dir: extension_dir.map(|p| p.to_string_lossy().to_string()),
+        extension_version: read_extension_manifest_version(extension_dir),
         browsers,
     }
 }
@@ -539,9 +668,18 @@ pub fn auto_install_nmh_for_detected_browsers(
     resource_dir: Option<&Path>,
     extra_extension_ids: &[String],
 ) -> BrowserIntegrationStatus {
+    #[cfg(target_os = "linux")]
+    let host_path = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().and_then(|p| p.canonicalize()).ok())
+        .unwrap_or_else(|| PathBuf::from("keysmith-desktop"));
+
+    #[cfg(not(target_os = "linux"))]
     let host_path = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .unwrap_or_else(|_| PathBuf::from("keysmith-desktop"));
+
     let ext_dir = sync_bundled_extension_dir(resource_dir);
 
     #[cfg(windows)]
@@ -549,7 +687,24 @@ pub fn auto_install_nmh_for_detected_browsers(
         return auto_install_windows_browsers(&host_path, ext_dir.as_deref(), extra_extension_ids);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        return auto_install_linux_nmh_in_config_dir(
+            &config_dir,
+            &host_path,
+            ext_dir.as_deref(),
+            extra_extension_ids,
+        );
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -644,6 +799,39 @@ mod tests {
     }
 
     #[test]
+    fn auto_install_linux_nmh_writes_detected_xdg_browsers() {
+        let temp_cfg =
+            std::env::temp_dir().join(format!("ks_linux_nmh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_cfg);
+
+        std::fs::create_dir_all(temp_cfg.join("google-chrome")).unwrap();
+        std::fs::create_dir_all(temp_cfg.join("BraveSoftware/Brave-Browser")).unwrap();
+
+        let host_bin = PathBuf::from("/home/alice/.local/bin/keysmith");
+        let ext_dir = PathBuf::from("/home/alice/.local/share/dev.keysmith.desktop/browser-extension");
+        let status = auto_install_linux_nmh_in_config_dir(
+            &temp_cfg,
+            &host_bin,
+            Some(&ext_dir),
+            &["cccccccccccccccccccccccccccccccc".to_string()],
+        );
+
+        let chrome = status.browsers.iter().find(|b| b.id == "chrome").unwrap();
+        assert!(chrome.detected && chrome.configured);
+        let brave = status.browsers.iter().find(|b| b.id == "brave").unwrap();
+        assert!(brave.detected && brave.configured);
+        let edge = status.browsers.iter().find(|b| b.id == "edge").unwrap();
+        assert!(!edge.detected && !edge.configured);
+
+        let parsed: Value =
+            serde_json::from_slice(&std::fs::read(&chrome.manifest_path).unwrap()).unwrap();
+        assert_eq!(parsed["path"], host_bin.to_string_lossy().as_ref());
+        assert_eq!(parsed["name"], NMH_HOST_NAME);
+
+        let _ = std::fs::remove_dir_all(&temp_cfg);
+    }
+
+    #[test]
     fn nmh_framing_roundtrip() {
         let msg = br#"{"id":1,"method":"status","params":{}}"#;
         let mut buf = Vec::new();
@@ -651,5 +839,62 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         assert_eq!(read_nmh_message(&mut cursor).unwrap().unwrap(), msg);
         assert!(read_nmh_message(&mut cursor).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forward_nmh_request_injects_nmh_auth_token_and_overwrites_spoofed_token() {
+        use std::os::unix::net::UnixListener;
+
+        let temp_dir = std::env::temp_dir().join(format!("ks_nmh_fwd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let sock_path = temp_dir.join("keysmith.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Missing token must fail cleanly without panicking.
+        let missing_reply: Value = serde_json::from_slice(&forward_nmh_request(
+            &sock_path,
+            br#"{"id":7,"method":"status","params":{}}"#,
+        ))
+        .unwrap();
+        assert_eq!(missing_reply["id"], 7);
+        assert_eq!(missing_reply["ok"], false);
+
+        // Write real ipc-nmh.token and verify forwarding injects it over any spoofed value.
+        let expected_token = "deadbeef0123456789abcdef";
+        std::fs::write(temp_dir.join(NMH_TOKEN_FILE_NAME), format!("{expected_token}\n")).unwrap();
+
+        let server_handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let received: Value = serde_json::from_str(line.trim_end()).unwrap();
+            assert_eq!(received["id"], 7);
+            assert_eq!(received["method"], "status");
+            assert_eq!(received["authToken"], expected_token);
+
+            let mut writer = stream;
+            writer
+                .write_all(br#"{"id":7,"ok":true,"result":{"status":"Unlocked"}}"#)
+                .unwrap();
+            writer.write_all(b"\n").unwrap();
+            writer.flush().unwrap();
+        });
+
+        let ok_reply: Value = serde_json::from_slice(&forward_nmh_request(
+            &sock_path,
+            br#"{"id":7,"method":"status","authToken":"spoofed-cli-token","params":{}}"#,
+        ))
+        .unwrap();
+        server_handle.join().unwrap();
+
+        assert_eq!(ok_reply["id"], 7);
+        assert_eq!(ok_reply["ok"], true);
+        assert_eq!(ok_reply["result"]["status"], "Unlocked");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

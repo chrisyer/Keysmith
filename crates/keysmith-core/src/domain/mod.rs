@@ -833,12 +833,20 @@ pub struct AppSettings {
     pub auto_copy_totp_on_fill: bool,
     #[serde(default = "default_false_val")]
     pub ssh_agent_enabled: bool,
+    #[serde(default = "default_ssh_approval_policy")]
+    pub ssh_approval_policy: String,
     #[serde(default = "default_snapshot_interval")]
     pub snapshot_interval_days: u32,
     #[serde(default = "default_snapshot_keep")]
     pub snapshot_keep_count: usize,
     #[serde(default = "default_sync_mode")]
     pub sync_mode: String,
+    #[serde(default = "default_false_val")]
+    pub macos_login_keychain_fallback: bool,
+}
+
+fn default_ssh_approval_policy() -> String {
+    "60s".to_string()
 }
 
 impl Default for AppSettings {
@@ -853,9 +861,11 @@ impl Default for AppSettings {
             disabled_autofill_domains: Vec::new(),
             auto_copy_totp_on_fill: true,
             ssh_agent_enabled: false,
+            ssh_approval_policy: "60s".to_string(),
             snapshot_interval_days: 1,
             snapshot_keep_count: 5,
             sync_mode: "auto".to_string(),
+            macos_login_keychain_fallback: false,
         }
     }
 }
@@ -872,9 +882,11 @@ pub struct AppSettingsPatch {
     pub disabled_autofill_domains: Option<Vec<String>>,
     pub auto_copy_totp_on_fill: Option<bool>,
     pub ssh_agent_enabled: Option<bool>,
+    pub ssh_approval_policy: Option<String>,
     pub snapshot_interval_days: Option<u32>,
     pub snapshot_keep_count: Option<usize>,
     pub sync_mode: Option<String>,
+    pub macos_login_keychain_fallback: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -886,7 +898,41 @@ pub struct SshAgentStatus {
     pub socket_path: String,
     pub ssh_config_path: String,
     pub ssh_config_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_config_conflict_agent: Option<String>,
     pub loaded_key_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigFixResult {
+    pub status: SshAgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub fixed_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSshSigningStatus {
+    pub git_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpg_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<String>,
+    pub commit_gpgsign: bool,
+    pub tag_gpgsign: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_program: Option<String>,
+    pub helper_program_path: String,
+    pub helper_installed: bool,
+    pub allowed_signers_path: String,
+    pub configured_with_keysmith: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_key_title: Option<String>,
+    pub available_keys: Vec<SshIdentity>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -14,6 +14,7 @@ pub const EVENT_UI_OPEN_SETTINGS: &str = "ui:open_settings";
 pub const EVENT_UI_NEW_ITEM: &str = "ui:new_item";
 pub const EVENT_UI_FOCUS_SEARCH: &str = "ui:focus_search";
 pub const EVENT_UI_SYNC_VAULT: &str = "ui:sync_vault";
+pub const EVENT_UI_WINDOW_SHOWN: &str = "ui:window_shown";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

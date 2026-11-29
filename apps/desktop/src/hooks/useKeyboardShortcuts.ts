@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { getDictionary, resolveLocale } from '../i18n';
+import { getDictionary, localizeBuiltinFieldLabel, resolveLocale } from '../i18n';
 import { isTauriRuntime, tauriClient } from '../services/tauriClient';
 import { useSessionStore } from '../stores/sessionStore';
 import { useUiStore } from '../stores/uiStore';
@@ -12,6 +12,31 @@ function isEditableElement(el: Element | null): boolean {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if ((el as HTMLElement).isContentEditable) return true;
   return false;
+}
+
+function hasOpenPopoverOrDropdown(): boolean {
+  if (document.querySelector('[data-ks-dropdown-open="true"]')) return true;
+  try {
+    return Boolean(document.querySelector('[popover]:popover-open, [popover].\\:popover-open'));
+  } catch {
+    return false;
+  }
+}
+
+function findOpenSelect(e: KeyboardEvent): HTMLSelectElement | null {
+  try {
+    const open = document.querySelector('select:open');
+    if (open instanceof HTMLSelectElement) return open;
+  } catch {
+    // Ignore unsupported :open selector on older webviews.
+  }
+  if (document.activeElement instanceof HTMLOptionElement) {
+    return document.activeElement.closest('select');
+  }
+  if (e.target instanceof HTMLOptionElement) {
+    return e.target.closest('select');
+  }
+  return null;
 }
 
 export function useKeyboardShortcuts(searchInputRef: React.RefObject<HTMLInputElement | null>) {
@@ -96,8 +121,23 @@ export function useKeyboardShortcuts(searchInputRef: React.RefObject<HTMLInputEl
       }
 
       if (e.key === 'Escape' && ui.isEditing) {
+        if (e.defaultPrevented) return;
+        if (hasOpenPopoverOrDropdown()) return;
+        const openSelect = findOpenSelect(e);
+        if (openSelect) {
+          window.setTimeout(() => {
+            if (document.activeElement === openSelect) {
+              openSelect.blur();
+            }
+          }, 0);
+          return;
+        }
+        if (document.activeElement instanceof HTMLSelectElement) {
+          document.activeElement.blur();
+          return;
+        }
         e.preventDefault();
-        ui.stopEditing();
+        window.dispatchEvent(new CustomEvent('ks:editor-request-cancel'));
         return;
       }
 
@@ -133,16 +173,18 @@ export function useKeyboardShortcuts(searchInputRef: React.RefObject<HTMLInputEl
           ui.showToast({ label: item.title, text: dict.detail.repromptDesc, kind: 'warning' });
           return;
         }
-        ui.openLargeType(pwField.label, pwField.value);
+        const pwLabel = localizeBuiltinFieldLabel(pwField.label, dict, pwField.purpose);
+        ui.openLargeType(pwLabel, pwField.value);
         return;
       }
 
       if (matchesShortcut(e, sc.copyUsername) && userField) {
         e.preventDefault();
-        void tauriClient.clipboardCopySecret(userField.value, userField.label, false);
+        const userLabel = localizeBuiltinFieldLabel(userField.label, dict, userField.purpose);
+        void tauriClient.clipboardCopySecret(userField.value, userLabel, false);
         ui.showToast({
-          label: userField.label,
-          text: dict.detail.copiedPlainToast.replace('{label}', userField.label),
+          label: userLabel,
+          text: dict.detail.copiedPlainToast.replace('{label}', userLabel),
           kind: 'info',
         });
         return;
@@ -175,11 +217,12 @@ export function useKeyboardShortcuts(searchInputRef: React.RefObject<HTMLInputEl
           ui.showToast({ label: item.title, text: dict.detail.repromptDesc, kind: 'warning' });
           return;
         }
-        void tauriClient.clipboardCopySecret(pwField.value, pwField.label, true);
+        const pwLabel = localizeBuiltinFieldLabel(pwField.label, dict, pwField.purpose);
+        void tauriClient.clipboardCopySecret(pwField.value, pwLabel, true);
         ui.showToast({
-          label: pwField.label,
+          label: pwLabel,
           text: dict.detail.copiedSensitiveToast
-            .replace('{label}', pwField.label)
+            .replace('{label}', pwLabel)
             .replace('{secs}', String(session.clipboardClearSeconds)),
           kind: 'clipboard',
         });

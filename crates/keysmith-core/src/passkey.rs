@@ -542,10 +542,11 @@ fn choose_cose_algorithm(pub_key_cred_params: &[i32]) -> Result<i32, CoreError> 
     if pub_key_cred_params.is_empty() {
         return Ok(COSE_ALG_ES256);
     }
-    for alg in pub_key_cred_params {
-        if *alg == COSE_ALG_ES256 || *alg == COSE_ALG_EDDSA {
-            return Ok(*alg);
-        }
+    if pub_key_cred_params.contains(&COSE_ALG_ES256) {
+        return Ok(COSE_ALG_ES256);
+    }
+    if pub_key_cred_params.contains(&COSE_ALG_EDDSA) {
+        return Ok(COSE_ALG_EDDSA);
     }
     Err(CoreError::Validation(
         "网站未支持 ES256 (-7) 或 Ed25519 (-8) Passkey 算法".to_string(),
@@ -821,7 +822,12 @@ fn sign_passkey_assertion(
         )));
     }
 
-    let next_sign_count = passkey.sign_count.saturating_add(1);
+    // Synced multi-device passkeys keep sign_count at 0; preserve >0 counters for imported keys.
+    let next_sign_count = if passkey.sign_count > 0 {
+        passkey.sign_count.saturating_add(1)
+    } else {
+        0
+    };
     let rp_hash = Sha256::digest(clean_rp_id.as_bytes());
 
     // Flags: UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) = 0x1d
@@ -982,7 +988,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(asserted.next_sign_count, 1);
+        assert_eq!(asserted.next_sign_count, 0);
         assert_eq!(asserted.credential_id, created.credential_id);
         assert_eq!(asserted.user_handle, b"user-handle-42");
         assert_eq!(asserted.authenticator_data.len(), 37);

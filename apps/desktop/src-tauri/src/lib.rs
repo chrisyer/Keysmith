@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod events;
 pub mod ipc_socket;
+pub mod linux_native;
 pub mod macos;
 pub mod nmh;
 #[cfg(target_os = "windows")]
@@ -70,7 +71,7 @@ fn normalize_locale_code(raw: &str) -> &'static str {
     "en"
 }
 
-fn resolve_menu_locale(lang: &str) -> &'static str {
+pub(crate) fn resolve_menu_locale(lang: &str) -> &'static str {
     let trimmed = lang.trim();
     if trimmed.is_empty() || trimmed == "system" {
         if let Some(sys) = crate::macos::system_preferred_language() {
@@ -456,6 +457,7 @@ fn handle_menu_action(app: &AppHandle, raw_id: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn build_app_menu(app: &AppHandle, lang: &str) -> tauri::Result<Menu<tauri::Wry>> {
     let l = menu_labels(lang);
     let about_item = MenuItem::with_id(app, "app:about", l.about, true, None::<&str>)?;
@@ -986,13 +988,27 @@ pub fn run() {
 
             // Close-to-tray behavior + focus auto-sync check on main window
             if let Some(main_win) = handle.get_webview_window("main") {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = main_win.set_decorations(false);
+                }
                 let win_handle = handle.clone();
                 let win_core = Arc::clone(&core);
                 let focus_sync_poke = sync_poke.clone();
                 let last_focus_poke = Mutex::new(None::<std::time::Instant>);
                 main_win.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
-                        if win_core.session_get_state().close_to_tray {
+                        let allow_hide_to_tray = win_core.session_get_state().close_to_tray && {
+                            #[cfg(target_os = "linux")]
+                            {
+                                crate::linux_native::has_tray_watcher()
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                true
+                            }
+                        };
+                        if allow_hide_to_tray {
                             api.prevent_close();
                             if let Some(w) = win_handle.get_webview_window("main") {
                                 let _ = w.hide();
@@ -1181,6 +1197,10 @@ pub fn run() {
             commands::ssh_agent_socket_path,
             commands::ssh_agent_get_status,
             commands::ssh_agent_configure_ssh_config,
+            commands::ssh_agent_fix_ssh_config_conflict,
+            commands::ssh_git_get_signing_status,
+            commands::ssh_git_configure_signing,
+            commands::ssh_git_clear_signing,
             commands::autofill_auto_type,
             commands::favicon_fetch,
             commands::clipboard_copy_secret,
@@ -1203,6 +1223,8 @@ pub fn run() {
             commands::browser_integration_status,
             commands::browser_integration_configure,
             commands::browser_open_extension_folder,
+            commands::platform_get_capabilities,
+            commands::app_quit,
             commands::app_check_update_info,
             commands::app_settings_get,
             commands::app_settings_update,

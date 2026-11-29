@@ -25,6 +25,7 @@ import type {
   KdfConfig,
   LocalSnapshotInfo,
   OrganizationInfo,
+  PlatformCapabilities,
   SendCreateFileInput,
   SendCreateTextInput,
   SendItem,
@@ -32,6 +33,8 @@ import type {
   SessionPreferencesPatch,
   SessionState,
   SshAgentStatus,
+  SshConfigFixResult,
+  GitSshSigningStatus,
   SshKeyPair,
   SyncStatus,
   TotpCode,
@@ -98,6 +101,7 @@ export type TauriEventMap = {
   'ui:new_item': unknown;
   'ui:focus_search': unknown;
   'ui:sync_vault': unknown;
+  'ui:window_shown': unknown;
 };
 
 type EventListener<K extends keyof TauriEventMap> = (payload: TauriEventMap[K]) => void;
@@ -217,6 +221,10 @@ export interface KeysmithClient {
   sshAgentSocketPath(): Promise<string>;
   sshAgentGetStatus(): Promise<SshAgentStatus>;
   sshAgentConfigureSshConfig(enable: boolean): Promise<SshAgentStatus>;
+  sshAgentFixSshConfigConflict(): Promise<SshConfigFixResult>;
+  sshGitGetSigningStatus(): Promise<GitSshSigningStatus>;
+  sshGitConfigureSigning(publicKey: string, signTags?: boolean): Promise<GitSshSigningStatus>;
+  sshGitClearSigning(): Promise<GitSshSigningStatus>;
   autofillAutoType(
     itemId: string,
     mode?: 'credentials' | 'username' | 'password' | 'totp',
@@ -247,6 +255,8 @@ export interface KeysmithClient {
   appCheckUpdateInfo(): Promise<AppUpdateInfo>;
   appSettingsGet(): Promise<AppSettings>;
   appSettingsUpdate(patch: AppSettingsPatch): Promise<AppSettings>;
+  platformGetCapabilities(): Promise<PlatformCapabilities>;
+  appQuit(): Promise<void>;
 }
 
 async function invokeCore<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -641,6 +651,25 @@ class KeysmithTauriClient implements KeysmithClient {
     return invokeCore<SshAgentStatus>('ssh_agent_configure_ssh_config', { enable });
   }
 
+  sshAgentFixSshConfigConflict(): Promise<SshConfigFixResult> {
+    return invokeCore<SshConfigFixResult>('ssh_agent_fix_ssh_config_conflict');
+  }
+
+  sshGitGetSigningStatus(): Promise<GitSshSigningStatus> {
+    return invokeCore<GitSshSigningStatus>('ssh_git_get_signing_status');
+  }
+
+  sshGitConfigureSigning(publicKey: string, signTags?: boolean): Promise<GitSshSigningStatus> {
+    return invokeCore<GitSshSigningStatus>('ssh_git_configure_signing', {
+      publicKey,
+      signTags: signTags ?? null,
+    });
+  }
+
+  sshGitClearSigning(): Promise<GitSshSigningStatus> {
+    return invokeCore<GitSshSigningStatus>('ssh_git_clear_signing');
+  }
+
   autofillAutoType(
     itemId: string,
     mode: 'credentials' | 'username' | 'password' | 'totp' = 'credentials',
@@ -742,6 +771,14 @@ class KeysmithTauriClient implements KeysmithClient {
   appSettingsUpdate(patch: AppSettingsPatch): Promise<AppSettings> {
     return invokeCore<AppSettings>('app_settings_update', { patch });
   }
+
+  platformGetCapabilities(): Promise<PlatformCapabilities> {
+    return invokeCore<PlatformCapabilities>('platform_get_capabilities');
+  }
+
+  appQuit(): Promise<void> {
+    return invokeCore<void>('app_quit');
+  }
 }
 
 function formatByteSize(bytes: number): string {
@@ -838,9 +875,11 @@ class KeysmithPrototypeClient implements KeysmithClient {
     disabledAutofillDomains: [],
     autoCopyTotpOnFill: true,
     sshAgentEnabled: false,
+    sshApprovalPolicy: '60s',
     snapshotIntervalDays: 1,
     snapshotKeepCount: 5,
     syncMode: 'auto',
+    macosLoginKeychainFallback: false,
   };
 
   private session: SessionState = {
@@ -1099,6 +1138,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
   async vaultRename(id: string, name: string): Promise<Vault> {
     const v = this.vaults.find((item) => item.id === id);
     if (!v) throw new Error('Vault not found');
+    if (v.isDefault) throw new Error('Default vault cannot be renamed');
     v.name = name.trim() || v.name;
     this.emit('sync:data_changed', { vaultChanged: true, updatedItemIds: [], deletedItemIds: [] });
     this.markDemoSynced();
@@ -1899,6 +1939,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
       socketPath: '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock',
       sshConfigPath: '~/.ssh/config',
       sshConfigConfigured: this.demoSshConfigured,
+      sshConfigConflictAgent: null,
       loadedKeyCount,
     };
   }
@@ -1906,6 +1947,88 @@ class KeysmithPrototypeClient implements KeysmithClient {
   async sshAgentConfigureSshConfig(enable: boolean): Promise<SshAgentStatus> {
     this.demoSshConfigured = enable;
     return this.sshAgentGetStatus();
+  }
+
+  async sshAgentFixSshConfigConflict(): Promise<SshConfigFixResult> {
+    this.demoSshConfigured = true;
+    return {
+      status: await this.sshAgentGetStatus(),
+      backupPath: '~/.ssh/config.keysmith-backup-demo',
+      fixedCount: 0,
+    };
+  }
+
+  private demoGitSigning: {
+    gpgFormat: string | null;
+    signingKey: string | null;
+    commitGpgsign: boolean;
+    tagGpgsign: boolean;
+  } = {
+    gpgFormat: null,
+    signingKey: null,
+    commitGpgsign: false,
+    tagGpgsign: false,
+  };
+
+  async sshGitGetSigningStatus(): Promise<GitSshSigningStatus> {
+    const keys = this.items
+      .filter((i) => !i.deletedAt && !i.archived && i.category === 'ssh_key')
+      .map((i) => {
+        const pub =
+          i.sections
+            .flatMap((s) => s.fields)
+            .find((f) => f.fieldType === 'ssh_public_key')?.value ?? '';
+        const fp =
+          i.sections
+            .flatMap((s) => s.fields)
+            .find((f) => f.value.startsWith('SHA256:'))?.value ?? 'SHA256:demo';
+        return { itemId: i.id, title: i.title, publicKey: pub, fingerprintSha256: fp };
+      })
+      .filter((k) => Boolean(k.publicKey.trim()));
+    const matched = keys.find(
+      (k) =>
+        this.demoGitSigning.signingKey &&
+        this.demoGitSigning.signingKey.includes(k.publicKey.trim().split(/\s+/)[1] ?? ''),
+    );
+    return {
+      gitAvailable: true,
+      gpgFormat: this.demoGitSigning.gpgFormat,
+      signingKey: this.demoGitSigning.signingKey,
+      commitGpgsign: this.demoGitSigning.commitGpgsign,
+      tagGpgsign: this.demoGitSigning.tagGpgsign,
+      sshProgram: this.demoGitSigning.commitGpgsign ? '~/.ssh/keysmith-git-ssh-sign' : null,
+      helperProgramPath: '~/.ssh/keysmith-git-ssh-sign',
+      helperInstalled: this.demoGitSigning.commitGpgsign,
+      allowedSignersPath: '~/.ssh/allowed_signers',
+      configuredWithKeysmith:
+        this.demoGitSigning.gpgFormat === 'ssh' && this.demoGitSigning.commitGpgsign,
+      matchedKeyId: matched?.itemId ?? null,
+      matchedKeyTitle: matched?.title ?? null,
+      availableKeys: keys,
+    };
+  }
+
+  async sshGitConfigureSigning(
+    publicKey: string,
+    signTags?: boolean,
+  ): Promise<GitSshSigningStatus> {
+    this.demoGitSigning = {
+      gpgFormat: 'ssh',
+      signingKey: `key::${publicKey.trim()}`,
+      commitGpgsign: true,
+      tagGpgsign: Boolean(signTags),
+    };
+    return this.sshGitGetSigningStatus();
+  }
+
+  async sshGitClearSigning(): Promise<GitSshSigningStatus> {
+    this.demoGitSigning = {
+      gpgFormat: null,
+      signingKey: null,
+      commitGpgsign: false,
+      tagGpgsign: false,
+    };
+    return this.sshGitGetSigningStatus();
   }
 
   async autofillAutoType(
@@ -2029,6 +2152,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
       extensionId: 'ianpdijhflnmmhbmjdhiombdghhpfkmg',
       hostPath: '/Applications/Keysmith.app/Contents/MacOS/keysmith-desktop',
       extensionDir: '~/Library/Application Support/dev.keysmith.desktop/browser-extension',
+      extensionVersion: '0.1.6',
       browsers: [
         {
           id: 'chrome',
@@ -2115,6 +2239,20 @@ class KeysmithPrototypeClient implements KeysmithClient {
     };
     this.emit('ui:settings_changed', { ...this.appSettings });
     return this.appSettingsGet();
+  }
+
+  async platformGetCapabilities(): Promise<PlatformCapabilities> {
+    return {
+      os: 'macos',
+      hasTrayHost: true,
+      supportsVibrancy: true,
+      polkitPolicyInstalled: true,
+      customWindowChrome: false,
+    };
+  }
+
+  async appQuit(): Promise<void> {
+    // no-op in web prototype mode
   }
 }
 

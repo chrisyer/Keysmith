@@ -19,7 +19,7 @@
       <img src="https://img.shields.io/github/v/release/chrisyer/Keysmith?logo=github&label=Version" alt="Latest Release" />
     </a>
     <a href="https://github.com/chrisyer/Keysmith/releases">
-      <img src="https://img.shields.io/badge/Platform-macOS%2013%2B%20%7C%20Windows%2010%2B-0572EC?logo=apple" alt="Supported Platforms" />
+      <img src="https://img.shields.io/badge/Platform-macOS%2013%2B%20%7C%20Windows%2010%2B%20%7C%20Linux%20x64-0572EC?logo=linux" alt="Supported Platforms" />
     </a>
     <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%20v2%20%2B%20React%2019-DEA584?logo=rust" alt="Tech Stack" />
     <img src="https://img.shields.io/badge/Browser%20Extension-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white" alt="Chrome Manifest V3 Extension" />
@@ -49,7 +49,7 @@ _Keysmith is an independent, local-first desktop client, CLI, and browser extens
 
 - **Zero-Knowledge Security Core (`crates/keysmith-core`)**:
   - Full Vaultwarden / Bitwarden protocol compatibility (`Argon2id` / `PBKDF2-SHA256` + `HKDF` + `AES-256-CBC-HMAC` `EncString Type 2` authenticate-then-decrypt).
-  - Minimal in-memory secret exposure (`zeroize`), zero plaintext cached in SQLite, automatic `401` token refresh, and offloaded crypto via `spawn_blocking`.
+  - Minimal in-memory secret exposure (`zeroize`), all vault secrets and session tokens encrypted at rest in SQLite (Type 2 AEAD), automatic `401` token refresh, and offloaded crypto via `spawn_blocking`.
   - **OS-Level Security Integration**: Auto-lock on sleep/lid-close/screen-lock, concealed/transient `NSPasteboard` clipboard protection with auto-clear countdown on macOS, screen-capture protection toggle, Touch ID / biometric unlock with configurable master-password reprompt intervals.
 - **Native Desktop App (`apps/desktop`)**:
   - Translucent sidebar vibrancy, system tray bar persistence, **Quick Access** global overlay (`⌘⇧Space`), and **Large Type** floating window cleared instantly on lock.
@@ -72,15 +72,26 @@ Download `Keysmith_<version>_x64-setup.exe` (NSIS) or the `.msi` installer from 
 
 On launch, Keysmith extracts the browser extension to `%APPDATA%\dev.keysmith.desktop\browser-extension` and automatically registers Native Messaging for Chrome, Edge, Brave, Chromium, and Vivaldi.
 
+### Linux (x64 · Debian/Ubuntu, Fedora/RHEL, AppImage)
+
+Download `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), or `.AppImage` packages from [GitHub Releases](https://github.com/chrisyer/Keysmith/releases), or install via the one-line script below:
+
+- **Secret Service + Polkit**: Stores unlock keys via Freedesktop Secret Service (`gnome-keyring` / `kwallet`) and verifies presence with Polkit (`dev.keysmith.desktop.unlock`, bundled in `/usr/share/polkit-1/actions/` for `.deb`/`.rpm`).
+- **Wayland & X11**: Supports clipboard auto-clear (`arboard` + `wl-copy`/`xclip`), screen lock & sleep auto-lock (`logind` + Freedesktop/GNOME/Cinnamon `ScreenSaver`), XDG Autostart (`~/.config/autostart/keysmith.desktop`), Auto-Type (`wtype`/`ydotool`/`xdotool`), TOTP QR screen scanning (`grim`/`import`/`spectacle`/`gnome-screenshot`/`scrot`), and automatic Chromium Native Messaging configuration under `$XDG_CONFIG_HOME` (`~/.config`).
+- **System build dependencies (building from source on Debian/Ubuntu):**
+  ```bash
+  sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config
+  ```
+
 ### macOS (macOS 13+ Apple Silicon & Intel)
 
 #### Option 1: One-Line Installer (Verified via `SHA256SUMS.txt`)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/v0.1.4/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/v0.1.7/install.sh | sh
 ```
 
-> Inspect scripts before piping to `sh`. `install.sh` strictly requires a matching `SHA256SUMS.txt` checksum and leaves macOS Gatekeeper approval under your control.
+> Inspect scripts before piping to `sh`. [`install.sh`](./install.sh) supports macOS (DMG → `/Applications`) and Linux (`AppImage` → `~/.local/bin/keysmith`), strictly requires a matching `SHA256SUMS.txt` checksum, and leaves macOS Gatekeeper approval under your control without automatic `xattr -cr`.
 
 #### Option 2: Homebrew Cask
 

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -171,11 +172,13 @@ impl ClipboardManager for MacosClipboard {
 
 /// macOS Keychain + LocalAuthentication (Touch ID) store for the 64-byte `UserSymmetricKey`.
 #[derive(Debug, Default)]
-pub struct MacosBiometricKeyStore;
+pub struct MacosBiometricKeyStore {
+    allow_login_keychain_fallback: AtomicBool,
+}
 
 impl MacosBiometricKeyStore {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -184,8 +187,14 @@ impl BiometricKeyStore for MacosBiometricKeyStore {
         macos_impl::biometry_is_available()
     }
 
+    fn set_legacy_keychain_fallback(&self, enabled: bool) {
+        self.allow_login_keychain_fallback
+            .store(enabled, Ordering::SeqCst);
+    }
+
     fn save_unlock_key(&self, account_id: &str, key: &[u8]) -> Result<(), CoreError> {
-        macos_impl::keychain_save(account_id, key)
+        let allow_fallback = self.allow_login_keychain_fallback.load(Ordering::SeqCst);
+        macos_impl::keychain_save(account_id, key, allow_fallback)
     }
 
     fn load_unlock_key(
@@ -193,11 +202,16 @@ impl BiometricKeyStore for MacosBiometricKeyStore {
         account_id: &str,
         reason: &str,
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        macos_impl::keychain_load_with_reason(account_id, reason)
+        let allow_fallback = self.allow_login_keychain_fallback.load(Ordering::SeqCst);
+        macos_impl::keychain_load_with_reason(account_id, reason, allow_fallback)
     }
 
     fn delete_unlock_key(&self, account_id: &str) -> Result<(), CoreError> {
         macos_impl::keychain_delete(account_id)
+    }
+
+    fn delete_legacy_unlock_key(&self, account_id: &str) -> Result<(), CoreError> {
+        macos_impl::keychain_delete_legacy(account_id)
     }
 
     fn verify_user(&self, reason: &str) -> Result<(), CoreError> {
@@ -730,7 +744,11 @@ mod macos_impl {
         Ok(unsafe { SecItemDelete(query.0 as _) })
     }
 
-    pub fn keychain_save(account_id: &str, key: &[u8]) -> Result<(), CoreError> {
+    pub fn keychain_save(
+        account_id: &str,
+        key: &[u8],
+        allow_login_keychain_fallback: bool,
+    ) -> Result<(), CoreError> {
         let _ = dp_delete_status(account_id);
 
         let mut acl = unsafe {
@@ -751,50 +769,65 @@ mod macos_impl {
                 )
             };
         }
-        if !acl.is_null() {
-            let _acl_guard = CfOwned(acl as *const c_void);
-            let cf_service = make_cf_string(KEYCHAIN_SERVICE)?;
-            let cf_account = make_cf_string(account_id)?;
-            let cf_data = CfOwned(unsafe {
-                CFDataCreate(kCFAllocatorDefault, key.as_ptr(), key.len() as isize)
-            } as *const c_void);
-            if !cf_data.0.is_null() {
-                let attrs = unsafe {
-                    make_cf_dict(&[
-                        (kSecClass as *const c_void, kSecClassGenericPassword as *const c_void),
-                        (kSecAttrService as *const c_void, cf_service.0),
-                        (kSecAttrAccount as *const c_void, cf_account.0),
-                        (kSecValueData as *const c_void, cf_data.0),
-                        (
-                            kSecUseDataProtectionKeychain as *const c_void,
-                            kCFBooleanTrue as *const c_void,
-                        ),
-                        (kSecAttrAccessControl as *const c_void, acl as *const c_void),
-                    ])?
-                };
-                let status = unsafe { SecItemAdd(attrs.0 as _, std::ptr::null_mut()) };
-                if status == ERR_SEC_SUCCESS {
-                    let _ = delete_generic_password(KEYCHAIN_SERVICE, account_id);
-                    return Ok(());
-                }
-                if status != ERR_SEC_MISSING_ENTITLEMENT {
-                    return Err(CoreError::Biometric(format!(
-                        "写入 macOS Data Protection Keychain 失败 (OSStatus={status})"
-                    )));
-                }
-                eprintln!(
-                    "[keysmith] Data Protection Keychain 不可用 (OSStatus=-34018，通常为 ad-hoc 签名)，已回退到 LAContext 保护的登录钥匙串"
-                );
-            }
+        if acl.is_null() {
+            return Err(CoreError::Biometric(
+                "Unable to create macOS SecAccessControl biometric ACL".to_string(),
+            ));
         }
 
-        set_generic_password(KEYCHAIN_SERVICE, account_id, key)
-            .map_err(|e| CoreError::Biometric(format!("写入 macOS Keychain 失败: {e}")))
+        let _acl_guard = CfOwned(acl as *const c_void);
+        let cf_service = make_cf_string(KEYCHAIN_SERVICE)?;
+        let cf_account = make_cf_string(account_id)?;
+        let cf_data = CfOwned(unsafe {
+            CFDataCreate(kCFAllocatorDefault, key.as_ptr(), key.len() as isize)
+        } as *const c_void);
+        if cf_data.0.is_null() {
+            return Err(CoreError::Biometric(
+                "Failed to allocate CFData for macOS Data Protection Keychain".to_string(),
+            ));
+        }
+
+        let attrs = unsafe {
+            make_cf_dict(&[
+                (kSecClass as *const c_void, kSecClassGenericPassword as *const c_void),
+                (kSecAttrService as *const c_void, cf_service.0),
+                (kSecAttrAccount as *const c_void, cf_account.0),
+                (kSecValueData as *const c_void, cf_data.0),
+                (
+                    kSecUseDataProtectionKeychain as *const c_void,
+                    kCFBooleanTrue as *const c_void,
+                ),
+                (kSecAttrAccessControl as *const c_void, acl as *const c_void),
+            ])?
+        };
+        let status = unsafe { SecItemAdd(attrs.0 as _, std::ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            let _ = delete_generic_password(KEYCHAIN_SERVICE, account_id);
+            return Ok(());
+        }
+        if status == ERR_SEC_MISSING_ENTITLEMENT {
+            if allow_login_keychain_fallback {
+                set_generic_password(KEYCHAIN_SERVICE, account_id, key).map_err(|e| {
+                    CoreError::Biometric(format!(
+                        "Failed to store key in macOS Login Keychain fallback: {e}"
+                    ))
+                })?;
+                return Ok(());
+            }
+            return Err(CoreError::Biometric(
+                "macOS Data Protection Keychain ACL unavailable (OSStatus=-34018; ad-hoc or unsigned build). Use a signed build, or enable \"Allow Login Keychain fallback (ad-hoc builds)\" in Settings -> Security."
+                    .to_string(),
+            ));
+        }
+        Err(CoreError::Biometric(format!(
+            "Failed to store key in macOS Data Protection Keychain (OSStatus={status})"
+        )))
     }
 
     pub fn keychain_load_with_reason(
         account_id: &str,
         reason: &str,
+        allow_login_keychain_fallback: bool,
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         let ctx = biometry_authenticate_context(reason)?;
         let cf_service = make_cf_string(KEYCHAIN_SERVICE)?;
@@ -823,25 +856,48 @@ mod macos_impl {
             let ptr = unsafe { CFDataGetBytePtr(data_ref) };
             if ptr.is_null() || len == 0 {
                 return Err(CoreError::Biometric(
-                    "macOS Keychain 返回了空的解锁密钥".to_string(),
+                    "macOS Keychain returned an empty unlock key".to_string(),
                 ));
             }
             let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
             return Ok(Zeroizing::new(bytes));
         }
 
-        if status != ERR_SEC_MISSING_ENTITLEMENT && status != ERR_SEC_ITEM_NOT_FOUND {
-            return Err(CoreError::Biometric(format!(
-                "从 macOS Data Protection Keychain 读取解锁密钥失败 (OSStatus={status})"
-            )));
+        if (status == ERR_SEC_MISSING_ENTITLEMENT || status == ERR_SEC_ITEM_NOT_FOUND)
+            && allow_login_keychain_fallback
+        {
+            let bytes = get_generic_password(KEYCHAIN_SERVICE, account_id).map_err(|e| {
+                CoreError::Biometric(format!(
+                    "Unable to load biometric key from macOS Login Keychain fallback ({e}); unlock with your master password to rebind."
+                ))
+            })?;
+            return Ok(Zeroizing::new(bytes));
         }
 
-        let bytes = get_generic_password(KEYCHAIN_SERVICE, account_id).map_err(|e| {
-            CoreError::Biometric(format!(
-                "未能从 macOS Keychain 读取解锁密钥（请先用主密码解锁一次以绑定）: {e}"
-            ))
-        })?;
-        Ok(Zeroizing::new(bytes))
+        if status == ERR_SEC_MISSING_ENTITLEMENT {
+            return Err(CoreError::Biometric(
+                "macOS Data Protection Keychain ACL unavailable (OSStatus=-34018); unlock with your master password, or enable Login Keychain fallback in Settings -> Security."
+                    .to_string(),
+            ));
+        }
+        Err(CoreError::Biometric(format!(
+            "Unable to load biometric key from macOS Data Protection Keychain (OSStatus={status}); unlock with your master password (or enable Login Keychain fallback in Settings -> Security for ad-hoc builds)."
+        )))
+    }
+
+    pub fn keychain_delete_legacy(account_id: &str) -> Result<(), CoreError> {
+        match delete_generic_password(KEYCHAIN_SERVICE, account_id) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if e.code() == ERR_SEC_ITEM_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(CoreError::Biometric(format!(
+                        "删除 macOS Login Keychain 密钥失败: {e}"
+                    )))
+                }
+            }
+        }
     }
 
     pub fn keychain_delete(account_id: &str) -> Result<(), CoreError> {
@@ -855,18 +911,7 @@ mod macos_impl {
                 )));
             }
         }
-        match delete_generic_password(KEYCHAIN_SERVICE, account_id) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if e.code() == ERR_SEC_ITEM_NOT_FOUND {
-                    Ok(())
-                } else {
-                    Err(CoreError::Biometric(format!(
-                        "删除 macOS Keychain 密钥失败: {e}"
-                    )))
-                }
-            }
-        }
+        keychain_delete_legacy(account_id)
     }
 
     pub fn system_preferred_language() -> Option<String> {
@@ -1148,7 +1193,11 @@ mod macos_impl {
         {
             return crate::windows_native::pasteboard_write(text, is_sensitive);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::pasteboard_write(text, is_sensitive);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = is_sensitive;
             let mut clipboard = arboard::Clipboard::new()
@@ -1160,40 +1209,61 @@ mod macos_impl {
     }
 
     pub fn pasteboard_clear_if_matches(expected_digest: &[u8; 32]) -> Result<(), CoreError> {
-        let mut clipboard = match arboard::Clipboard::new() {
-            Ok(cb) => cb,
-            Err(_) => return Ok(()),
-        };
-        if let Ok(current) = clipboard.get_text() {
-            let cur_digest: [u8; 32] = Sha256::digest(current.as_bytes()).into();
-            if &cur_digest == expected_digest {
-                let _ = clipboard.clear();
-            }
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::pasteboard_clear_if_matches(expected_digest);
         }
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut clipboard = match arboard::Clipboard::new() {
+                Ok(cb) => cb,
+                Err(_) => return Ok(()),
+            };
+            if let Ok(current) = clipboard.get_text() {
+                let cur_digest: [u8; 32] = Sha256::digest(current.as_bytes()).into();
+                if &cur_digest == expected_digest {
+                    let _ = clipboard.clear();
+                }
+            }
+            Ok(())
+        }
     }
 
     pub fn pasteboard_clear_unconditional() -> Result<(), CoreError> {
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.clear();
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::pasteboard_clear_unconditional();
         }
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                let _ = clipboard.clear();
+            }
+            Ok(())
+        }
     }
 
     pub fn pasteboard_read_image_png_base64() -> Option<String> {
-        let mut clipboard = arboard::Clipboard::new().ok()?;
-        let img = clipboard.get_image().ok()?;
-        let rgba = image::RgbaImage::from_raw(
-            img.width as u32,
-            img.height as u32,
-            img.bytes.into_owned(),
-        )?;
-        let dyn_img = image::DynamicImage::ImageRgba8(rgba);
-        let mut png_bytes = Vec::new();
-        dyn_img
-            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .ok()?;
-        Some(B64.encode(png_bytes))
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::pasteboard_read_image_png_base64();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut clipboard = arboard::Clipboard::new().ok()?;
+            let img = clipboard.get_image().ok()?;
+            let rgba = image::RgbaImage::from_raw(
+                img.width as u32,
+                img.height as u32,
+                img.bytes.into_owned(),
+            )?;
+            let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+            let mut png_bytes = Vec::new();
+            dyn_img
+                .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .ok()?;
+            Some(B64.encode(png_bytes))
+        }
     }
 
     pub fn set_app_dock_icon(_png_bytes: &[u8]) {}
@@ -1219,7 +1289,9 @@ mod macos_impl {
     ) {
         #[cfg(target_os = "windows")]
         crate::windows_native::register_sleep_and_screen_lock_observers(on_trigger);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        crate::linux_native::register_sleep_and_screen_lock_observers(on_trigger);
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = on_trigger;
     }
 
@@ -1252,7 +1324,11 @@ mod macos_impl {
             }
             return Ok(());
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::set_launch_at_login(enabled);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = enabled;
             Ok(())
@@ -1264,7 +1340,11 @@ mod macos_impl {
         {
             return crate::windows_native::biometry_is_available();
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::biometry_is_available();
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             false
         }
@@ -1275,7 +1355,11 @@ mod macos_impl {
         {
             return crate::windows_native::biometry_authenticate(reason);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::biometry_authenticate(reason);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = reason;
             Err(CoreError::Biometric(
@@ -1284,12 +1368,20 @@ mod macos_impl {
         }
     }
 
-    pub fn keychain_save(account_id: &str, key: &[u8]) -> Result<(), CoreError> {
+    pub fn keychain_save(
+        account_id: &str,
+        key: &[u8],
+        _allow_login_keychain_fallback: bool,
+    ) -> Result<(), CoreError> {
         #[cfg(target_os = "windows")]
         {
             return crate::windows_native::keychain_save(account_id, key);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::keychain_save(account_id, key);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = (account_id, key);
             Err(CoreError::Biometric(
@@ -1301,13 +1393,18 @@ mod macos_impl {
     pub fn keychain_load_with_reason(
         account_id: &str,
         reason: &str,
+        _allow_login_keychain_fallback: bool,
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         #[cfg(target_os = "windows")]
         {
             biometry_authenticate(reason)?;
             return crate::windows_native::keychain_load(account_id);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::keychain_load_with_reason(account_id, reason);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = (account_id, reason);
             Err(CoreError::Biometric(
@@ -1318,12 +1415,20 @@ mod macos_impl {
 
     pub fn cleanup_stale_qr_temp_files() {}
 
+    pub fn keychain_delete_legacy(_account_id: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     pub fn keychain_delete(account_id: &str) -> Result<(), CoreError> {
         #[cfg(target_os = "windows")]
         {
             return crate::windows_native::keychain_delete(account_id);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::keychain_delete(account_id);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = account_id;
             Ok(())
@@ -1331,12 +1436,21 @@ mod macos_impl {
     }
 
     pub fn system_preferred_language() -> Option<String> {
-        None
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::system_preferred_language();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     pub fn record_frontmost_external_app() {
         #[cfg(target_os = "windows")]
         crate::windows_native::record_frontmost_external_app();
+        #[cfg(target_os = "linux")]
+        crate::linux_native::record_frontmost_external_app();
     }
 
     pub fn auto_type_sequence(steps: &[super::AutoTypeStep]) -> Result<(), CoreError> {
@@ -1344,7 +1458,11 @@ mod macos_impl {
         {
             return crate::windows_native::auto_type_sequence(steps);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::auto_type_sequence(steps);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = steps;
             Err(CoreError::Validation(
@@ -1358,7 +1476,11 @@ mod macos_impl {
         {
             return crate::windows_native::scan_screen_totp_qr();
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux_native::scan_screen_totp_qr();
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             Err(CoreError::Validation(
                 "Screen QR scanning is not supported on this platform".to_string(),

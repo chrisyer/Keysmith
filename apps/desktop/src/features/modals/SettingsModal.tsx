@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
   Check,
@@ -6,10 +7,12 @@ import {
   FileText,
   Fingerprint,
   FolderOpen,
+  GitCommitHorizontal,
   Globe,
   History,
   Info,
   Keyboard,
+  KeyRound,
   LogOut,
   Mail,
   Monitor,
@@ -21,12 +24,11 @@ import {
   RotateCcw,
   Shield,
   Sun,
-  Terminal,
   Trash2,
   UserPlus,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ModalDialog } from '../../components/ModalDialog';
 import { SUPPORTED_LOCALES, useI18n, type LanguageMode } from '../../i18n';
 import { AboutContent } from './AboutModal';
@@ -37,21 +39,23 @@ import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
 import type {
   AccountSummary,
-  AppUpdateInfo,
   BrowserIntegrationStatus,
   ExportFormat,
   ImportFormat,
   ImportSummary,
   LocalSnapshotInfo,
   MaskedEmailProvider,
+  PlatformCapabilities,
   SshAgentStatus,
+  SshApprovalPolicy,
+  GitSshSigningStatus,
   SyncMode,
 } from '../../types/domain';
 import { formatDateTime } from '../../utils/format';
-import { openExternalUrl } from '../../utils/opener';
 import {
   DEFAULT_GLOBAL_QUICK_ACCESS_SHORTCUT,
   DEFAULT_SHORTCUTS,
+  formatShortcut,
   formatShortcutMac,
   keyboardEventToCombo,
   SHORTCUT_ACTION_ORDER,
@@ -101,6 +105,7 @@ export function SettingsModal() {
 
   const updatePreferences = useSessionStore((s) => s.updatePreferences);
   const updateAppSettings = useSessionStore((s) => s.updateAppSettings);
+  const refreshSessionState = useSessionStore((s) => s.refreshSessionState);
   const updateProfile = useSessionStore((s) => s.updateProfile);
   const switchAccount = useSessionStore((s) => s.switchAccount);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
@@ -119,15 +124,25 @@ export function SettingsModal() {
   const [browserBusy, setBrowserBusy] = useState(false);
   const [extraExtId, setExtraExtId] = useState('');
   const [copiedExtId, setCopiedExtId] = useState(false);
+  const [copiedExtDir, setCopiedExtDir] = useState(false);
   const [sshStatus, setSshStatus] = useState<SshAgentStatus | null>(null);
   const [sshBusy, setSshBusy] = useState(false);
+  const [sshFixBusy, setSshFixBusy] = useState(false);
   const [copiedSshSocket, setCopiedSshSocket] = useState(false);
   const [copiedSshSnippet, setCopiedSshSnippet] = useState(false);
+  const [gitSigningStatus, setGitSigningStatus] = useState<GitSshSigningStatus | null>(null);
+  const [selectedGitKeyId, setSelectedGitKeyId] = useState('');
+  const [gitSignTags, setGitSignTags] = useState(false);
+  const [gitSigningBusy, setGitSigningBusy] = useState(false);
+  const [copiedGitCmd, setCopiedGitCmd] = useState(false);
+  const [copiedGitPubKey, setCopiedGitPubKey] = useState(false);
+  const [platformCaps, setPlatformCaps] = useState<PlatformCapabilities | null>(null);
+  const [copiedPolkitCmd, setCopiedPolkitCmd] = useState(false);
+  const [showAdhocFallbackOption, setShowAdhocFallbackOption] = useState(false);
   const [profileNameDraft, setProfileNameDraft] = useState(displayName);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
 
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
-  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   // 'global' | ShortcutActionId | null
   const [recordingTarget, setRecordingTarget] = useState<'global' | ShortcutActionId | null>(null);
@@ -146,6 +161,8 @@ export function SettingsModal() {
 
   const [snapshots, setSnapshots] = useState<LocalSnapshotInfo[]>([]);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
+  const [confirmRestoreSnapId, setConfirmRestoreSnapId] = useState<string | null>(null);
+  const [confirmLogout, setConfirmLogout] = useState(false);
   const [emergencyBusy, setEmergencyBusy] = useState(false);
 
   const [maskedProvider, setMaskedProvider] = useState<MaskedEmailProvider>('catch_all');
@@ -189,8 +206,57 @@ export function SettingsModal() {
     if (!open) {
       setRecordingTarget(null);
       setShortcutFeedback(null);
+      setShowAdhocFallbackOption(false);
+      setConfirmRestoreSnapId(null);
+      setConfirmLogout(false);
+      return;
     }
+    let active = true;
+    void tauriClient
+      .platformGetCapabilities()
+      .then((caps) => {
+        if (active) setPlatformCaps(caps);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [open]);
+
+  useEffect(() => {
+    setConfirmRestoreSnapId(null);
+    setConfirmLogout(false);
+    if (open) {
+      contentScrollRef.current?.scrollTo({ top: 0 });
+    }
+  }, [tab, open]);
+
+  const fallbackPlat = typeof navigator !== 'undefined' ? navigator.platform || navigator.userAgent : '';
+  const resolvedOs =
+    platformCaps?.os ??
+    (/Win/i.test(fallbackPlat) ? 'windows' : /Linux/i.test(fallbackPlat) ? 'linux' : 'macos');
+  const isMacOs = resolvedOs === 'macos';
+  const isWindowsOs = resolvedOs === 'windows';
+  const isLinuxOs = resolvedOs === 'linux';
+  const supportsVibrancy = platformCaps?.supportsVibrancy ?? isMacOs;
+  const defaultSshSocketPath = isLinuxOs
+    ? '$HOME/.local/share/dev.keysmith.desktop/ssh-agent.sock'
+    : isWindowsOs
+      ? '\\\\.\\pipe\\keysmith-ssh-agent'
+      : '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock';
+  const effectiveSshSocketPath = sshStatus?.socketPath ?? defaultSshSocketPath;
+  const sshBioTitle = isWindowsOs
+    ? dict.settings.sshSection.bioTitleWindows
+    : isLinuxOs
+      ? dict.settings.sshSection.bioTitleLinux
+      : dict.settings.sshSection.bioTitleMac;
+  const sshBioDesc = isWindowsOs
+    ? dict.settings.sshSection.bioDescWindows
+    : isLinuxOs
+      ? dict.settings.sshSection.bioDescLinux
+      : dict.settings.sshSection.bioDescMac;
+  const polkitInstallCommand =
+    'sudo install -Dm644 apps/desktop/src-tauri/resources/linux/dev.keysmith.desktop.policy /usr/share/polkit-1/actions/dev.keysmith.desktop.policy';
 
   useEffect(() => {
     if (!open || tab !== 'ssh') return;
@@ -202,6 +268,25 @@ export function SettingsModal() {
       })
       .catch(() => {
         if (active) setSshStatus(null);
+      });
+    void tauriClient
+      .sshGitGetSigningStatus()
+      .then((res) => {
+        if (!active) return;
+        setGitSigningStatus(res);
+        setGitSignTags(res.tagGpgsign);
+        setSelectedGitKeyId((prev) => {
+          if (res.matchedKeyId && res.availableKeys.some((k) => k.itemId === res.matchedKeyId)) {
+            return res.matchedKeyId;
+          }
+          if (prev && res.availableKeys.some((k) => k.itemId === prev)) {
+            return prev;
+          }
+          return res.availableKeys[0]?.itemId ?? '';
+        });
+      })
+      .catch(() => {
+        if (active) setGitSigningStatus(null);
       });
     return () => {
       active = false;
@@ -384,22 +469,6 @@ export function SettingsModal() {
     }
   };
 
-  const handleCheckUpdate = async () => {
-    setCheckingUpdate(true);
-    try {
-      const info = await tauriClient.appCheckUpdateInfo();
-      setUpdateInfo(info);
-    } catch (err) {
-      showToast({
-        label: dict.settings.appVersion,
-        text: err instanceof Error ? err.message : 'Failed',
-        kind: 'warning',
-      });
-    } finally {
-      setCheckingUpdate(false);
-    }
-  };
-
   const themeOptions: Array<{ id: ThemeMode; label: string; icon: typeof Monitor }> = [
     {
       id: 'system',
@@ -446,7 +515,7 @@ export function SettingsModal() {
               [
                 { id: 'appearance', label: dict.settings.tabs.appearance, icon: Palette },
                 { id: 'security', label: dict.settings.tabs.security, icon: Shield },
-                { id: 'ssh', label: dict.settings.tabs.ssh, icon: Terminal },
+                { id: 'ssh', label: dict.settings.tabs.ssh, icon: KeyRound },
                 { id: 'browser', label: dict.settings.tabs.browser, icon: Globe },
                 { id: 'import_export', label: dict.settings.tabs.import_export, icon: ArrowDownToLine },
                 { id: 'sync', label: dict.settings.tabs.sync, icon: RefreshCw },
@@ -473,7 +542,7 @@ export function SettingsModal() {
             })}
           </nav>
 
-          <div className="flex-1 overflow-y-auto ks-scroll p-5">
+          <div ref={contentScrollRef} className="flex-1 overflow-y-auto ks-scroll p-5">
             {tab === 'appearance' && (
               <div className="flex flex-col gap-5 text-[13px]">
                 <div>
@@ -481,12 +550,12 @@ export function SettingsModal() {
                     {dict.settings.languageLabel}
                   </h2>
                   <div className="relative flex items-center">
-                    <Globe size={15} className="absolute left-3 text-[var(--text-muted)] pointer-events-none" />
+                    <Globe size={15} className="absolute left-3 text-[var(--text-muted)] pointer-events-none z-10" />
                     <select
                       aria-label={dict.settings.languageLabel}
                       value={languageMode}
                       onChange={(e) => setLanguageMode(e.target.value as LanguageMode)}
-                      className="w-full pl-9 pr-3 py-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] focus:border-[var(--accent-primary)] focus:outline-none text-[13px] font-medium text-[var(--text-primary)] cursor-pointer"
+                      className="ks-select w-full !pl-9 font-medium"
                     >
                       {langOptions.map((opt) => (
                         <option key={opt.id} value={opt.id}>
@@ -527,18 +596,20 @@ export function SettingsModal() {
                 </div>
 
                 <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
-                  <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
-                    <div>
-                      <div className="font-medium text-[var(--text-primary)]">{dict.settings.vibrancy}</div>
-                      <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.vibrancyDesc}</div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={vibrancyEnabled}
-                      onChange={(e) => void updatePreferences({ vibrancyEnabled: e.target.checked })}
-                      className="ks-checkbox"
-                    />
-                  </label>
+                  {supportsVibrancy && (
+                    <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
+                      <div>
+                        <div className="font-medium text-[var(--text-primary)]">{dict.settings.vibrancy}</div>
+                        <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.vibrancyDesc}</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={vibrancyEnabled}
+                        onChange={(e) => void updatePreferences({ vibrancyEnabled: e.target.checked })}
+                        className="ks-checkbox"
+                      />
+                    </label>
+                  )}
 
                   <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
                     <div>
@@ -556,38 +627,145 @@ export function SettingsModal() {
               </div>
             )}
 
-            {tab === 'security' && (
+            {tab === 'security' && (() => {
+              const bioTitle = isWindowsOs
+                ? dict.settings.windowsHello
+                : isLinuxOs
+                  ? dict.settings.linuxBio
+                  : dict.settings.touchId;
+              const bioDesc = isWindowsOs
+                ? dict.settings.windowsHelloDesc
+                : isLinuxOs
+                  ? dict.settings.linuxBioDesc
+                  : dict.settings.touchIdDesc;
+              return (
               <div className="flex flex-col gap-2.5 text-[13px]">
-                <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
-                  <div>
-                    <div className="font-medium text-[var(--text-primary)]">{dict.settings.touchId}</div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.touchIdDesc}</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={biometricEnabled}
-                    onChange={(e) => void updatePreferences({ biometricEnabled: e.target.checked })}
-                    className="ks-checkbox"
-                    aria-label={dict.settings.touchId}
-                  />
-                </label>
+                <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+                  <label className="flex items-center justify-between gap-4 p-3.5 cursor-pointer">
+                    <div>
+                      <div className="font-medium text-[var(--text-primary)]">{bioTitle}</div>
+                      <div className="text-xs text-[var(--text-secondary)] mt-0.5">{bioDesc}</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={biometricEnabled}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        try {
+                          await updatePreferences({ biometricEnabled: next });
+                          setShowAdhocFallbackOption(false);
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : String(err);
+                          if (next && (msg.includes('-34018') || msg.includes('Login Keychain'))) {
+                            setShowAdhocFallbackOption(true);
+                          }
+                          showToast({
+                            label: bioTitle,
+                            text: msg,
+                            kind: 'warning',
+                          });
+                        }
+                      }}
+                      className="ks-checkbox shrink-0"
+                      aria-label={bioTitle}
+                    />
+                  </label>
 
-                <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]">
-                  <div>
-                    <div className="font-medium text-[var(--text-primary)]">{dict.settings.biometricMaxDays}</div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.biometricMaxDaysDesc}</div>
+                  {isMacOs && (biometricEnabled || showAdhocFallbackOption) && (
+                    <label className="flex items-center justify-between gap-4 pl-6 pr-3.5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40 cursor-pointer">
+                      <div>
+                        <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {dict.settings.macosLoginKeychainFallback}
+                        </div>
+                        <div className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                          {dict.settings.macosLoginKeychainFallbackDesc}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(appSettings.macosLoginKeychainFallback)}
+                        onChange={async (e) => {
+                          const enabled = e.target.checked;
+                          try {
+                            await updateAppSettings({ macosLoginKeychainFallback: enabled });
+                            if (enabled) {
+                              if (!biometricEnabled) {
+                                await updatePreferences({ biometricEnabled: true });
+                              }
+                              setShowAdhocFallbackOption(false);
+                            } else {
+                              await refreshSessionState();
+                              setShowAdhocFallbackOption(false);
+                            }
+                          } catch (err) {
+                            showToast({
+                              label: dict.settings.macosLoginKeychainFallback,
+                              text: err instanceof Error ? err.message : String(err),
+                              kind: 'warning',
+                            });
+                          }
+                        }}
+                        className="ks-checkbox shrink-0"
+                        aria-label={dict.settings.macosLoginKeychainFallback}
+                      />
+                    </label>
+                  )}
+
+                  {biometricEnabled && (
+                    <label className="flex items-center justify-between gap-4 pl-6 pr-3.5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40">
+                      <div>
+                        <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {dict.settings.biometricMaxDays}
+                        </div>
+                        <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                          {dict.settings.biometricMaxDaysDesc}
+                        </div>
+                      </div>
+                      <select
+                        value={biometricMaxDays}
+                        onChange={(e) => void updatePreferences({ biometricMaxDays: Number(e.target.value) })}
+                        className="ks-select min-w-[128px] shrink-0"
+                      >
+                        <option value={0}>{dict.settings.daysNever}</option>
+                        <option value={1}>{dict.settings.days1}</option>
+                        <option value={7}>{dict.settings.days7}</option>
+                        <option value={30}>{dict.settings.days30}</option>
+                      </select>
+                    </label>
+                  )}
+                </div>
+
+                {isLinuxOs && platformCaps && !platformCaps.polkitPolicyInstalled && (
+                  <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-[var(--text-primary)] flex flex-col gap-2">
+                    <p className="text-amber-700 dark:text-amber-300 leading-relaxed">
+                      {dict.settings.polkitPolicyMissingHint}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <code
+                        title={polkitInstallCommand}
+                        className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] whitespace-pre-wrap break-normal overflow-x-auto ks-scroll select-all"
+                      >
+                        {polkitInstallCommand}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void tauriClient.clipboardCopySecret(polkitInstallCommand, 'Polkit policy', false);
+                          setCopiedPolkitCmd(true);
+                          setTimeout(() => setCopiedPolkitCmd(false), 1500);
+                        }}
+                        aria-label={dict.common.copy}
+                        className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer shrink-0"
+                      >
+                        {copiedPolkitCmd ? (
+                          <Check size={13} className="text-[var(--status-success)]" />
+                        ) : (
+                          <Copy size={13} />
+                        )}
+                      </button>
+                    </div>
                   </div>
-                  <select
-                    value={biometricMaxDays}
-                    onChange={(e) => void updatePreferences({ biometricMaxDays: Number(e.target.value) })}
-                    className="ks-select min-w-[128px] shrink-0"
-                  >
-                    <option value={0}>{dict.settings.daysNever}</option>
-                    <option value={1}>{dict.settings.days1}</option>
-                    <option value={7}>{dict.settings.days7}</option>
-                    <option value={30}>{dict.settings.days30}</option>
-                  </select>
-                </label>
+                )}
 
                 <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]">
                   <div>
@@ -641,8 +819,14 @@ export function SettingsModal() {
 
                 <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
                   <div>
-                    <div className="font-medium text-[var(--text-primary)]">{dict.settings.closeToTray}</div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.closeToTrayDesc}</div>
+                    <div className="font-medium text-[var(--text-primary)]">
+                      {isMacOs ? dict.settings.closeToTray : dict.settings.closeToTraySystem}
+                    </div>
+                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                      {fmt(isMacOs ? dict.settings.closeToTrayDesc : dict.settings.closeToTraySystemDesc, {
+                        shortcut: formatShortcut('CommandOrControl+Q'),
+                      })}
+                    </div>
                   </div>
                   <input
                     type="checkbox"
@@ -651,6 +835,12 @@ export function SettingsModal() {
                     className="ks-checkbox"
                   />
                 </label>
+
+                {isLinuxOs && platformCaps && !platformCaps.hasTrayHost && (
+                  <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                    {dict.settings.noTrayHostHint}
+                  </div>
+                )}
 
                 <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
                   <div>
@@ -712,13 +902,21 @@ export function SettingsModal() {
                       checked={travelMode}
                       onChange={async (e) => {
                         const nextVal = e.target.checked;
-                        await updatePreferences({ travelMode: nextVal });
-                        await refreshAll(getFilter());
-                        showToast({
-                          label: dict.settings.travelModeTitle,
-                          text: nextVal ? dict.sidebar.travelModeActive : dict.common.restore,
-                          kind: nextVal ? 'warning' : 'info',
-                        });
+                        try {
+                          await updatePreferences({ travelMode: nextVal });
+                          await refreshAll(getFilter());
+                          showToast({
+                            label: dict.settings.travelModeTitle,
+                            text: nextVal ? dict.sidebar.travelModeActive : dict.common.restore,
+                            kind: nextVal ? 'warning' : 'info',
+                          });
+                        } catch (err) {
+                          showToast({
+                            label: dict.settings.travelModeTitle,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        }
                       }}
                       className="ks-checkbox"
                     />
@@ -747,9 +945,17 @@ export function SettingsModal() {
                               <input
                                 type="checkbox"
                                 checked={Boolean(v.travelSafe)}
-                                onChange={(e) =>
-                                  void setVaultTravelSafe(v.id, e.target.checked, getFilter())
-                                }
+                                onChange={async (e) => {
+                                  try {
+                                    await setVaultTravelSafe(v.id, e.target.checked, getFilter());
+                                  } catch (err) {
+                                    showToast({
+                                      label: dict.settings.travelModeTitle,
+                                      text: err instanceof Error ? err.message : String(err),
+                                      kind: 'warning',
+                                    });
+                                  }
+                                }}
                                 title={dict.settings.travelSafeToggle}
                                 className="ks-checkbox"
                               />
@@ -810,7 +1016,8 @@ export function SettingsModal() {
                   </button>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {tab === 'ssh' && (
               <div className="flex flex-col gap-3.5 text-[13px]">
@@ -818,7 +1025,7 @@ export function SettingsModal() {
                 <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3">
                   <label className="flex items-start justify-between gap-4 cursor-pointer">
                     <div className="flex items-start gap-2.5 min-w-0">
-                      <Terminal size={16} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
+                      <KeyRound size={16} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-semibold text-[var(--text-primary)]">
@@ -864,83 +1071,110 @@ export function SettingsModal() {
                     />
                   </label>
 
-                  <div className="pt-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
-                    <span className="text-xs text-[var(--text-secondary)] shrink-0">
-                      {dict.settings.sshSection.socketLabel}
-                    </span>
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <code className="font-mono-tabular text-[11px] px-2 py-1 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] truncate">
-                        {sshStatus?.socketPath ??
-                          '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock'}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const sock =
-                            sshStatus?.socketPath ??
-                            '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock';
-                          void tauriClient.clipboardCopySecret(
-                            sock,
-                            dict.settings.sshSection.socketLabel,
-                            false,
-                          );
-                          setCopiedSshSocket(true);
-                          setTimeout(() => setCopiedSshSocket(false), 1500);
-                        }}
-                        aria-label={dict.common.copy}
-                        className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer shrink-0"
-                      >
-                        {copiedSshSocket ? (
-                          <Check size={13} className="text-[var(--status-success)]" />
-                        ) : (
-                          <Copy size={13} />
-                        )}
-                      </button>
+                  {(appSettings.sshAgentEnabled ?? false) && (
+                    <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-col gap-1.5">
+                      <span className="text-xs text-[var(--text-secondary)]">
+                        {dict.settings.sshSection.socketLabel}
+                      </span>
+                      <div className="flex items-start gap-1.5 min-w-0">
+                        <code
+                          title={effectiveSshSocketPath}
+                          className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                        >
+                          {effectiveSshSocketPath}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void tauriClient.clipboardCopySecret(
+                              effectiveSshSocketPath,
+                              dict.settings.sshSection.socketLabel,
+                              false,
+                            );
+                            setCopiedSshSocket(true);
+                            setTimeout(() => setCopiedSshSocket(false), 1500);
+                          }}
+                          aria-label={dict.common.copy}
+                          className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer shrink-0"
+                        >
+                          {copiedSshSocket ? (
+                            <Check size={13} className="text-[var(--status-success)]" />
+                          ) : (
+                            <Copy size={13} />
+                          )}
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
 
-                {/* 2. Biometric Sign Approval + Live Status */}
-                <label className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-start justify-between gap-4 cursor-pointer">
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <Fingerprint size={16} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-[var(--text-primary)]">
-                          {dict.settings.sshSection.bioTitle}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                            sshBiometricConfirm
-                              ? 'bg-[var(--status-success)]/12 text-[var(--status-success)]'
-                              : 'bg-[var(--bg-detail)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
-                          }`}
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              sshBiometricConfirm ? 'bg-[var(--status-success)]' : 'bg-[var(--text-muted)]'
-                            }`}
-                          />
-                          {sshBiometricConfirm
-                            ? dict.settings.sshSection.bioStatusOn
-                            : dict.settings.sshSection.bioStatusOff}
-                        </span>
+                {/* 2. Biometric Sign Approval + Nested Cache Policy */}
+                {(appSettings.sshAgentEnabled ?? false) && (
+                  <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+                    <label className="p-4 flex items-start justify-between gap-4 cursor-pointer">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Fingerprint size={16} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-[var(--text-primary)]">
+                              {sshBioTitle}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                                sshBiometricConfirm
+                                  ? 'bg-[var(--status-success)]/12 text-[var(--status-success)]'
+                                  : 'bg-[var(--bg-detail)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
+                              }`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  sshBiometricConfirm ? 'bg-[var(--status-success)]' : 'bg-[var(--text-muted)]'
+                                }`}
+                              />
+                              {sshBiometricConfirm
+                                ? dict.settings.sshSection.bioStatusOn
+                                : dict.settings.sshSection.bioStatusOff}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+                            {sshBioDesc}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
-                        {dict.settings.sshSection.bioDesc}
-                      </p>
-                    </div>
+                      <input
+                        type="checkbox"
+                        checked={sshBiometricConfirm}
+                        onChange={(e) => void updatePreferences({ sshBiometricConfirm: e.target.checked })}
+                        className="ks-checkbox shrink-0 mt-0.5"
+                        aria-label={sshBioTitle}
+                      />
+                    </label>
+
+                    {sshBiometricConfirm && (
+                      <label className="flex items-center justify-between gap-4 pl-10 pr-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40">
+                        <span className="text-xs font-medium text-[var(--text-primary)]">
+                          {dict.settings.sshSection.approvalPolicyLabel}
+                        </span>
+                        <select
+                          value={appSettings.sshApprovalPolicy ?? '60s'}
+                          onChange={(e) =>
+                            void updateAppSettings({
+                              sshApprovalPolicy: e.target.value as SshApprovalPolicy,
+                            })
+                          }
+                          className="ks-select min-w-[172px] shrink-0"
+                        >
+                          <option value="always">{dict.settings.sshSection.approvalAlways}</option>
+                          <option value="60s">{dict.settings.sshSection.approval60s}</option>
+                          <option value="until_lock">{dict.settings.sshSection.approvalUntilLock}</option>
+                        </select>
+                      </label>
+                    )}
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={sshBiometricConfirm}
-                    onChange={(e) => void updatePreferences({ sshBiometricConfirm: e.target.checked })}
-                    className="ks-checkbox shrink-0 mt-0.5"
-                    aria-label={dict.settings.sshSection.bioTitle}
-                  />
-                </label>
+                )}
 
                 {/* 3. One-Click ~/.ssh/config Setup */}
+                {((appSettings.sshAgentEnabled ?? false) || sshStatus?.sshConfigConfigured) && (
                 <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
@@ -973,7 +1207,55 @@ export function SettingsModal() {
                     </div>
                   </div>
 
-                  <pre className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11.5px] leading-relaxed text-[var(--text-primary)] overflow-x-auto select-all">{`Host *\n  IdentityAgent "${sshStatus?.socketPath ?? '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock'}"`}</pre>
+                  {sshStatus?.sshConfigConflictAgent && (
+                    <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 flex flex-col gap-2.5 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                        <span className="break-all">
+                          {fmt(dict.settings.sshSection.configConflictWarning, {
+                            agent: sshStatus.sshConfigConflictAgent,
+                          })}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pl-5">
+                        <button
+                          type="button"
+                          disabled={sshFixBusy || sshBusy}
+                          onClick={async () => {
+                            setSshFixBusy(true);
+                            try {
+                              if (!appSettings.sshAgentEnabled) {
+                                await updateAppSettings({ sshAgentEnabled: true });
+                              }
+                              const res = await tauriClient.sshAgentFixSshConfigConflict();
+                              setSshStatus(res.status);
+                              showToast({
+                                label: dict.settings.tabs.ssh,
+                                text: fmt(dict.settings.sshSection.fixedConflictToast, {
+                                  backupPath: res.backupPath ?? sshStatus.sshConfigPath,
+                                }),
+                                kind: 'info',
+                              });
+                            } catch (err) {
+                              showToast({
+                                label: dict.settings.tabs.ssh,
+                                text: err instanceof Error ? err.message : String(err),
+                                kind: 'warning',
+                              });
+                            } finally {
+                              setSshFixBusy(false);
+                            }
+                          }}
+                          className="min-h-[30px] inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                        >
+                          <RefreshCw size={12} className={sshFixBusy ? 'animate-spin' : ''} />
+                          {dict.settings.sshSection.fixConflictBtn}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <pre className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11.5px] leading-relaxed text-[var(--text-primary)] overflow-x-auto whitespace-pre ks-scroll select-all">{`Host *\n  IdentityAgent "${effectiveSshSocketPath}"`}</pre>
 
                   <div className="flex flex-wrap items-center gap-2">
                     {!sshStatus?.sshConfigConfigured ? (
@@ -1005,7 +1287,7 @@ export function SettingsModal() {
                         }}
                         className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[13px] font-medium cursor-pointer"
                       >
-                        <Terminal size={14} />
+                        <KeyRound size={14} />
                         {dict.settings.sshSection.configureBtn}
                       </button>
                     ) : (
@@ -1042,10 +1324,7 @@ export function SettingsModal() {
                     <button
                       type="button"
                       onClick={() => {
-                        const sock =
-                          sshStatus?.socketPath ??
-                          '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock';
-                        const snippet = `Host *\n  IdentityAgent "${sock}"\n`;
+                        const snippet = `Host *\n  IdentityAgent "${effectiveSshSocketPath}"\n`;
                         void tauriClient.clipboardCopySecret(
                           snippet,
                           dict.settings.sshSection.copySnippetBtn,
@@ -1070,6 +1349,249 @@ export function SettingsModal() {
                     </button>
                   </div>
                 </div>
+                )}
+
+                {/* 4. Git SSH Commit Signing One-Click Setup */}
+                {((appSettings.sshAgentEnabled ?? false) || gitSigningStatus?.configuredWithKeysmith) && (() => {
+                  const availableKeys = gitSigningStatus?.availableKeys ?? [];
+                  const selectedGitKey =
+                    availableKeys.find((k) => k.itemId === selectedGitKeyId) ?? availableKeys[0] ?? null;
+                  const gitReady = gitSigningStatus ? gitSigningStatus.gitAvailable : true;
+                  const isConfigured = Boolean(gitSigningStatus?.configuredWithKeysmith);
+                  const helperProgram = gitSigningStatus?.helperProgramPath || '~/.ssh/keysmith-git-ssh-sign';
+                  const previewPubKey = selectedGitKey?.publicKey.trim() ?? 'ssh-ed25519 AAAA...';
+                  const gitSnippetLines = [
+                    'git config --global gpg.format ssh',
+                    `git config --global user.signingkey "key::${previewPubKey}"`,
+                    'git config --global commit.gpgsign true',
+                    ...(gitSignTags ? ['git config --global tag.gpgsign true'] : []),
+                    ...(!isWindowsOs ? [`git config --global gpg.ssh.program "${helperProgram}"`] : []),
+                  ];
+                  const gitSnippet = gitSnippetLines.join('\n');
+
+                  return (
+                    <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <GitCommitHorizontal size={16} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                                {dict.settings.sshSection.gitSignTitle}
+                              </h2>
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                                  !gitReady
+                                    ? 'bg-[var(--bg-detail)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
+                                    : isConfigured
+                                      ? 'bg-[var(--status-success)]/12 text-[var(--status-success)]'
+                                      : 'bg-[var(--status-warning)]/12 text-[var(--status-warning)]'
+                                }`}
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    !gitReady
+                                      ? 'bg-[var(--text-muted)]'
+                                      : isConfigured
+                                        ? 'bg-[var(--status-success)]'
+                                        : 'bg-[var(--status-warning)]'
+                                  }`}
+                                />
+                                {!gitReady
+                                  ? dict.settings.sshSection.gitNotFound
+                                  : isConfigured
+                                    ? dict.settings.sshSection.gitStatusConfigured
+                                    : dict.settings.sshSection.gitStatusUnconfigured}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+                              {dict.settings.sshSection.gitSignDesc}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      {!gitReady && (
+                        <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                          <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                          <span>{dict.settings.sshSection.gitNotFoundWarning}</span>
+                        </div>
+                      )}
+
+                      {availableKeys.length === 0 ? (
+                        <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] leading-relaxed">
+                          {dict.settings.sshSection.gitNoKeysHint}
+                        </div>
+                      ) : (
+                        <>
+                          <label className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-[var(--text-primary)] shrink-0">
+                              {dict.settings.sshSection.gitKeySelectLabel}
+                            </span>
+                            <select
+                              value={selectedGitKey?.itemId ?? ''}
+                              onChange={(e) => setSelectedGitKeyId(e.target.value)}
+                              className="ks-select min-w-[220px] max-w-full"
+                            >
+                              {availableKeys.map((k) => (
+                                <option key={k.itemId} value={k.itemId}>
+                                  {`${k.title} (${k.fingerprintSha256.slice(0, 22)}…)`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="flex items-center justify-between gap-3 cursor-pointer">
+                            <span className="text-xs text-[var(--text-secondary)]">
+                              {dict.settings.sshSection.gitSignTagsLabel}
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={gitSignTags}
+                              onChange={(e) => setGitSignTags(e.target.checked)}
+                              className="ks-checkbox shrink-0"
+                            />
+                          </label>
+
+                          <pre className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11px] leading-relaxed text-[var(--text-primary)] overflow-x-auto whitespace-pre ks-scroll select-all">
+                            {gitSnippet}
+                          </pre>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={gitSigningBusy || !gitReady || !selectedGitKey}
+                              onClick={async () => {
+                                if (!selectedGitKey) return;
+                                setGitSigningBusy(true);
+                                try {
+                                  if (!appSettings.sshAgentEnabled) {
+                                    await updateAppSettings({ sshAgentEnabled: true });
+                                  }
+                                  const next = await tauriClient.sshGitConfigureSigning(
+                                    selectedGitKey.publicKey,
+                                    gitSignTags,
+                                  );
+                                  setGitSigningStatus(next);
+                                  showToast({
+                                    label: dict.settings.tabs.ssh,
+                                    text: fmt(dict.settings.sshSection.gitConfiguredToast, {
+                                      title: selectedGitKey.title,
+                                    }),
+                                    kind: 'info',
+                                  });
+                                } catch (err) {
+                                  showToast({
+                                    label: dict.settings.tabs.ssh,
+                                    text: err instanceof Error ? err.message : String(err),
+                                    kind: 'warning',
+                                  });
+                                } finally {
+                                  setGitSigningBusy(false);
+                                }
+                              }}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[13px] font-medium cursor-pointer"
+                            >
+                              <GitCommitHorizontal size={14} />
+                              {isConfigured
+                                ? dict.settings.sshSection.gitUpdateBtn
+                                : dict.settings.sshSection.gitConfigureBtn}
+                            </button>
+
+                            {isConfigured && (
+                              <button
+                                type="button"
+                                disabled={gitSigningBusy}
+                                onClick={async () => {
+                                  setGitSigningBusy(true);
+                                  try {
+                                    const next = await tauriClient.sshGitClearSigning();
+                                    setGitSigningStatus(next);
+                                    showToast({
+                                      label: dict.settings.tabs.ssh,
+                                      text: dict.settings.sshSection.gitRemovedToast,
+                                      kind: 'info',
+                                    });
+                                  } catch (err) {
+                                    showToast({
+                                      label: dict.settings.tabs.ssh,
+                                      text: err instanceof Error ? err.message : String(err),
+                                      kind: 'warning',
+                                    });
+                                  } finally {
+                                    setGitSigningBusy(false);
+                                  }
+                                }}
+                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--status-danger)]/10 border border-[var(--border-strong)] hover:border-[var(--status-danger)]/40 text-[13px] font-medium text-[var(--text-primary)] hover:text-[var(--status-danger)] cursor-pointer"
+                              >
+                                <Trash2 size={14} />
+                                {dict.settings.sshSection.gitRemoveBtn}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void tauriClient.clipboardCopySecret(
+                                  gitSnippet,
+                                  dict.settings.sshSection.gitCopyCmdBtn,
+                                  false,
+                                );
+                                setCopiedGitCmd(true);
+                                setTimeout(() => setCopiedGitCmd(false), 1500);
+                                showToast({
+                                  label: dict.settings.tabs.ssh,
+                                  text: dict.settings.sshSection.gitCopyCmdBtn,
+                                  kind: 'info',
+                                });
+                              }}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] cursor-pointer"
+                            >
+                              {copiedGitCmd ? (
+                                <Check size={14} className="text-[var(--status-success)]" />
+                              ) : (
+                                <Copy size={14} />
+                              )}
+                              {dict.settings.sshSection.gitCopyCmdBtn}
+                            </button>
+
+                            {selectedGitKey && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void tauriClient.clipboardCopySecret(
+                                    selectedGitKey.publicKey,
+                                    dict.settings.sshSection.gitCopyPubKeyBtn,
+                                    false,
+                                  );
+                                  setCopiedGitPubKey(true);
+                                  setTimeout(() => setCopiedGitPubKey(false), 1500);
+                                  showToast({
+                                    label: dict.settings.tabs.ssh,
+                                    text: dict.settings.sshSection.gitCopyPubKeyBtn,
+                                    kind: 'info',
+                                  });
+                                }}
+                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] cursor-pointer"
+                              >
+                                {copiedGitPubKey ? (
+                                  <Check size={14} className="text-[var(--status-success)]" />
+                                ) : (
+                                  <Copy size={14} />
+                                )}
+                                {dict.settings.sshSection.gitCopyPubKeyBtn}
+                              </button>
+                            )}
+                          </div>
+
+                          <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                            {dict.settings.sshSection.gitGithubSigningKeyHint}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -1140,41 +1662,57 @@ export function SettingsModal() {
                   <>
                     <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)]">
                       {browserStatus.browsers.map((b) => (
-                        <div key={b.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-medium text-[var(--text-primary)]">{b.label}</div>
-                            {b.detected && (
-                              <div className="text-[10.5px] text-[var(--text-muted)] font-mono-tabular truncate mt-0.5">
-                                {b.manifestPath}
-                              </div>
-                            )}
-                          </div>
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 ${
-                              b.configured
-                                ? 'bg-[var(--status-success)]/12 text-[var(--status-success)]'
+                        <div key={b.id} className="px-3.5 py-2.5 flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-[var(--text-primary)]">{b.label}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 ${
+                                b.configured
+                                  ? 'bg-[var(--status-success)]/12 text-[var(--status-success)]'
+                                  : b.detected
+                                    ? 'bg-[var(--status-warning)]/12 text-[var(--status-warning)]'
+                                    : 'bg-[var(--bg-detail)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
+                              }`}
+                            >
+                              {b.configured
+                                ? dict.settings.browserSection.configuredBadge
                                 : b.detected
-                                  ? 'bg-[var(--status-warning)]/12 text-[var(--status-warning)]'
-                                  : 'bg-[var(--bg-detail)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
-                            }`}
-                          >
-                            {b.configured
-                              ? dict.settings.browserSection.configuredBadge
-                              : b.detected
-                                ? dict.settings.browserSection.detectedUnconfiguredBadge
-                                : dict.settings.browserSection.notDetectedBadge}
-                          </span>
+                                  ? dict.settings.browserSection.detectedUnconfiguredBadge
+                                  : dict.settings.browserSection.notDetectedBadge}
+                            </span>
+                          </div>
+                          {b.detected && (
+                            <code
+                              title={b.manifestPath}
+                              className="block w-full font-mono-tabular text-[10.5px] text-[var(--text-muted)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                            >
+                              {b.manifestPath}
+                            </code>
+                          )}
                         </div>
                       ))}
                     </div>
 
-                    <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2">
-                      <div className="flex items-center justify-between gap-2">
+                    <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2.5">
+                      {browserStatus.extensionVersion && (
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-[var(--text-secondary)]">
+                            {dict.settings.browserSection.extensionVersionLabel}
+                          </span>
+                          <span className="font-mono-tabular font-medium text-[var(--text-primary)] px-2 py-0.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)]">
+                            v{browserStatus.extensionVersion}
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex flex-col gap-1">
                         <span className="text-[11px] text-[var(--text-secondary)]">
                           {dict.settings.browserSection.extensionIdLabel}
                         </span>
-                        <div className="flex items-center gap-1.5">
-                          <code className="font-mono-tabular text-[11px] px-2 py-0.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <code
+                            title={browserStatus.extensionId}
+                            className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2 py-1 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                          >
                             {browserStatus.extensionId}
                           </code>
                           <button
@@ -1189,7 +1727,7 @@ export function SettingsModal() {
                               setTimeout(() => setCopiedExtId(false), 1500);
                             }}
                             aria-label={dict.common.copy}
-                            className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+                            className="p-1.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer shrink-0"
                           >
                             {copiedExtId ? (
                               <Check size={12} className="text-[var(--status-success)]" />
@@ -1200,13 +1738,38 @@ export function SettingsModal() {
                         </div>
                       </div>
                       {browserStatus.extensionDir && (
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="text-[11px] text-[var(--text-secondary)] shrink-0">
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] text-[var(--text-secondary)]">
                             {dict.settings.browserSection.extensionDirLabel}
                           </span>
-                          <span className="font-mono-tabular text-[10.5px] text-[var(--text-muted)] truncate">
-                            {browserStatus.extensionDir}
-                          </span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <code
+                              title={browserStatus.extensionDir}
+                              className="flex-1 min-w-0 font-mono-tabular text-[10.5px] px-2 py-1 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-muted)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                            >
+                              {browserStatus.extensionDir}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void tauriClient.clipboardCopySecret(
+                                  browserStatus.extensionDir!,
+                                  dict.settings.browserSection.extensionDirLabel,
+                                  false,
+                                );
+                                setCopiedExtDir(true);
+                                setTimeout(() => setCopiedExtDir(false), 1500);
+                              }}
+                              aria-label={dict.common.copy}
+                              className="p-1.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer shrink-0"
+                            >
+                              {copiedExtDir ? (
+                                <Check size={12} className="text-[var(--status-success)]" />
+                              ) : (
+                                <Copy size={12} />
+                              )}
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1647,49 +2210,76 @@ export function SettingsModal() {
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={snapshotBusy}
-                              onClick={async () => {
-                                setSnapshotBusy(true);
-                                try {
-                                  const res = await tauriClient.snapshotRestore(snap.id);
-                                  await refreshAll(getFilter());
-                                  showToast({
-                                    label: dict.settings.snapshotsTitle,
-                                    text: fmt(dict.settings.importSummary, {
-                                      vaults: res.importedVaults,
-                                      items: res.importedItems,
-                                      skipped: res.skippedItems,
-                                    }),
-                                    kind: 'info',
-                                  });
-                                } catch (err) {
-                                  showToast({
-                                    label: dict.settings.snapshotsTitle,
-                                    text: err instanceof Error ? err.message : String(err),
-                                    kind: 'warning',
-                                  });
-                                } finally {
-                                  setSnapshotBusy(false);
-                                }
-                              }}
-                              className="px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
-                            >
-                              {dict.settings.snapshotRestoreBtn}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={snapshotBusy}
-                              onClick={async () => {
-                                await tauriClient.snapshotDelete(snap.id);
-                                setSnapshots((prev) => prev.filter((x) => x.id !== snap.id));
-                              }}
-                              aria-label={dict.common.delete}
-                              className="p-1.5 rounded-md hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                            >
-                              <Trash2 size={12} />
-                            </button>
+                            {confirmRestoreSnapId === snap.id ? (
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] text-[var(--status-warning)]">
+                                  {dict.settings.confirmRestoreText}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={() => setConfirmRestoreSnapId(null)}
+                                  className="px-2 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                                >
+                                  {dict.common.cancel}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={async () => {
+                                    setSnapshotBusy(true);
+                                    setConfirmRestoreSnapId(null);
+                                    try {
+                                      const res = await tauriClient.snapshotRestore(snap.id);
+                                      await refreshAll(getFilter());
+                                      showToast({
+                                        label: dict.settings.snapshotsTitle,
+                                        text: fmt(dict.settings.importSummary, {
+                                          vaults: res.importedVaults,
+                                          items: res.importedItems,
+                                          skipped: res.skippedItems,
+                                        }),
+                                        kind: 'info',
+                                      });
+                                    } catch (err) {
+                                      showToast({
+                                        label: dict.settings.snapshotsTitle,
+                                        text: err instanceof Error ? err.message : String(err),
+                                        kind: 'warning',
+                                      });
+                                    } finally {
+                                      setSnapshotBusy(false);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-md bg-[var(--status-warning)] hover:opacity-90 text-[11px] font-medium text-white cursor-pointer"
+                                >
+                                  {dict.common.confirm}
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={() => setConfirmRestoreSnapId(snap.id)}
+                                  className="px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  {dict.settings.snapshotRestoreBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={async () => {
+                                    await tauriClient.snapshotDelete(snap.id);
+                                    setSnapshots((prev) => prev.filter((x) => x.id !== snap.id));
+                                  }}
+                                  aria-label={dict.common.delete}
+                                  className="p-1.5 rounded-md hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -1777,7 +2367,7 @@ export function SettingsModal() {
                       const nextMode = e.target.value as SyncMode;
                       void updateAppSettings({ syncMode: nextMode });
                     }}
-                    className="ks-input border-[var(--border-strong)] text-xs shrink-0"
+                    className="ks-select text-xs shrink-0"
                   >
                     <option value="auto">{dict.settings.syncModeAuto}</option>
                     <option value="manual">{dict.settings.syncModeManual}</option>
@@ -1858,44 +2448,6 @@ export function SettingsModal() {
                   </div>
                 )}
 
-                <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-semibold text-[var(--text-primary)]">{dict.settings.appVersion}</div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5 flex flex-wrap items-center gap-2">
-                      <span>{updateInfo ? `v${updateInfo.currentVersion}` : 'v0.1.4'}</span>
-                      {updateInfo?.updateAvailable && updateInfo.latestVersion && (
-                        <span className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium">
-                          {fmt(dict.settings.newVersionAvailable, { version: updateInfo.latestVersion })}
-                        </span>
-                      )}
-                    </div>
-                    {updateInfo?.updateAvailable && updateInfo.notes && (
-                      <div className="text-xs text-[var(--text-muted)] mt-1 line-clamp-2">
-                        {updateInfo.notes}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {updateInfo?.updateAvailable && updateInfo.releaseUrl && (
-                      <button
-                        type="button"
-                        onClick={() => void openExternalUrl(updateInfo.releaseUrl!)}
-                        className="px-3 py-2 rounded-lg bg-[var(--accent-primary)] text-white text-xs font-medium cursor-pointer"
-                      >
-                        {dict.settings.download}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={checkingUpdate}
-                      onClick={() => void handleCheckUpdate()}
-                      className="px-3.5 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] cursor-pointer"
-                    >
-                      {checkingUpdate ? dict.settings.checkingUpdate : dict.settings.checkUpdate}
-                    </button>
-                  </div>
-                </div>
-
                 <div className="flex items-center justify-between gap-3 pt-1">
                   <button
                     type="button"
@@ -1909,17 +2461,40 @@ export function SettingsModal() {
                     {dict.settings.syncNowBtn} ({formatShortcutMac(shortcuts.syncVault)})
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsOpen(false);
-                      void logout(false);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--status-danger)]/40 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 text-[13px] font-medium cursor-pointer"
-                  >
-                    <LogOut size={14} />
-                    {dict.settings.logoutRemoveBtn}
-                  </button>
+                  {confirmLogout ? (
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-[var(--status-danger)]">
+                        {dict.settings.confirmLogoutText}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmLogout(false)}
+                        className="px-2.5 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer"
+                      >
+                        {dict.common.cancel}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmLogout(false);
+                          setSettingsOpen(false);
+                          void logout(false);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer"
+                      >
+                        {dict.common.confirm}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmLogout(true)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--status-danger)]/40 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 text-[13px] font-medium cursor-pointer"
+                    >
+                      <LogOut size={14} />
+                      {dict.settings.logoutRemoveBtn}
+                    </button>
+                  )}
                 </div>
               </div>
               );

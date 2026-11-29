@@ -39,6 +39,7 @@ interface SessionStore extends SessionState {
   logout: (clearLocalCache?: boolean) => Promise<void>;
   unlockWithPassword: (masterPassword: string) => Promise<void>;
   unlockWithBiometric: () => Promise<void>;
+  refreshSessionState: () => Promise<void>;
   lock: (reason?: string) => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
   updateProfile: (displayName: string) => Promise<{ rpId: string; userId: string; name: string; displayName: string }>;
@@ -171,6 +172,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   unlockWithBiometric: async () => {
     const next = await tauriClient.sessionUnlockBiometric();
     set({ ...next, addingAccount: false });
+  },
+
+  refreshSessionState: async () => {
+    const next = await tauriClient.sessionGetState();
+    set({ ...next });
   },
 
   lock: async (reason = 'manual') => {

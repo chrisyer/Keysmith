@@ -1025,7 +1025,7 @@ mod tests {
             Box::new(TestBio),
             Box::new(TestClip),
             true,
-            "Keysmith/0.1.4 (iOS; AutoFill)".to_string(),
+            concat!("Keysmith/", env!("CARGO_PKG_VERSION"), " (iOS; AutoFill)").to_string(),
         )
         .unwrap();
 

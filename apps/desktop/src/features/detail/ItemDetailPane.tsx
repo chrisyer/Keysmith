@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   AlertTriangle,
   Archive,
@@ -38,7 +39,12 @@ import { ColoredPassword } from '../../components/ColoredPassword';
 import { ItemIconBadge } from '../../components/ItemIconBadge';
 import { MarkdownPreview } from '../../components/MarkdownPreview';
 import { TotpRow } from '../../components/TotpRow';
-import { useI18n } from '../../i18n';
+import { isCustomWindowChrome } from '../../components/WindowChrome';
+import {
+  localizeBuiltinFieldLabel,
+  localizeBuiltinSectionTitle,
+  useI18n,
+} from '../../i18n';
 import { isTauriRuntime, tauriClient } from '../../services/tauriClient';
 import { TEMPLATE_MAP } from '../../services/templates';
 import { useSessionStore } from '../../stores/sessionStore';
@@ -47,7 +53,7 @@ import { useVaultStore } from '../../stores/vaultStore';
 import type { AttachmentDownloadResult, ItemDetail, ItemField, OrganizationInfo } from '../../types/domain';
 import { extractDomain, formatCardNumber, formatDateTime, maskCardNumber } from '../../utils/format';
 import { openExternalUrl } from '../../utils/opener';
-import { formatShortcutMac } from '../../utils/shortcuts';
+import { formatShortcut, formatShortcutMac, isLinuxPlatform, isWindowsPlatform } from '../../utils/shortcuts';
 
 function isPreviewableAttachment(fileName: string): boolean {
   return /\.(png|jpe?g|webp|gif|svg|pdf|md|markdown|json|txt|csv|pem|pub|log|ya?ml|toml)$/i.test(
@@ -87,6 +93,7 @@ function FieldRow({
 }: FieldRowProps) {
   const { dict, fmt } = useI18n();
   const [justCopied, setJustCopied] = useState(false);
+  const displayLabel = localizeBuiltinFieldLabel(field.label, dict, field.purpose);
 
   if (field.fieldType === 'totp' && field.value.trim()) {
     if (repromptLocked) {
@@ -96,7 +103,7 @@ function FieldRow({
           className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer"
         >
           <div>
-            <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">{field.label}</div>
+            <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">{displayLabel}</div>
             <div className="mt-1 font-mono-tabular tracking-[0.18em] text-[13.5px] text-[var(--text-muted)]">
               ••••••
             </div>
@@ -105,7 +112,7 @@ function FieldRow({
         </div>
       );
     }
-    return <TotpRow label={field.label} secretOrUri={field.value} />;
+    return <TotpRow label={displayLabel} secretOrUri={field.value} />;
   }
 
   const displayValue = (() => {
@@ -124,7 +131,7 @@ function FieldRow({
       onRequireReprompt?.();
       return;
     }
-    onCopy(field.value, field.label, field.sensitive);
+    onCopy(field.value, displayLabel, field.sensitive);
     setJustCopied(true);
     setTimeout(() => setJustCopied(false), 1400);
   };
@@ -152,7 +159,7 @@ function FieldRow({
       }`}
     >
       <div className="min-w-0 flex-1">
-        <div className="text-xs font-medium text-[var(--text-secondary)]">{field.label}</div>
+        <div className="text-xs font-medium text-[var(--text-secondary)]">{displayLabel}</div>
         <div className="mt-1 text-sm leading-relaxed" data-selectable="true">
           {field.sensitive && field.purpose !== 'card_number' ? (
             (isMultiline && !revealed) || repromptLocked ? (
@@ -160,7 +167,11 @@ function FieldRow({
                 ••••••••••••
               </span>
             ) : (
-              <ColoredPassword value={field.value || '—'} revealed={revealed || !field.value} />
+              <ColoredPassword
+                value={field.value || '—'}
+                revealed={revealed || !field.value}
+                className={isMultiline ? 'whitespace-pre-wrap text-[13px]' : ''}
+              />
             )
           ) : (
             <span
@@ -174,8 +185,8 @@ function FieldRow({
         </div>
       </div>
 
-      {/* Hover / Focus Reveal Action Bar */}
-      <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex items-center gap-1 shrink-0 pt-1">
+      {/* Persistent Field Action Bar (Always Discoverable) */}
+      <div className="flex items-center gap-1 shrink-0 pt-1 opacity-80 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
         {field.sensitive && field.value && (
           <button
             type="button"
@@ -188,7 +199,7 @@ function FieldRow({
               onToggleReveal();
             }}
             title={revealed ? dict.detail.hideFieldTitle : dict.detail.showFieldTitle}
-            aria-label={fmt(revealed ? dict.detail.hideFieldAria : dict.detail.showFieldAria, { label: field.label })}
+            aria-label={fmt(revealed ? dict.detail.hideFieldAria : dict.detail.showFieldAria, { label: displayLabel })}
             className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
           >
             {revealed && !repromptLocked ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -203,11 +214,11 @@ function FieldRow({
                 onRequireReprompt?.();
                 return;
               }
-              onLargeType(field.label, field.value);
+              onLargeType(displayLabel, field.value);
             }}
             title={dict.detail.largeTypeTitle}
-            aria-label={fmt(dict.detail.largeTypeFieldAria, { label: field.label })}
-            className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
+            aria-label={fmt(dict.detail.largeTypeFieldAria, { label: displayLabel })}
+            className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity cursor-pointer"
           >
             <Maximize2 size={15} />
           </button>
@@ -217,7 +228,7 @@ function FieldRow({
             type="button"
             onClick={handleCopy}
             title={dict.common.copy}
-            aria-label={fmt(dict.detail.copyFieldAria, { label: field.label })}
+            aria-label={fmt(dict.detail.copyFieldAria, { label: displayLabel })}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-[var(--bg-selected)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
           >
             {justCopied ? (
@@ -263,6 +274,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
   const [previewAtt, setPreviewAtt] = useState<AttachmentDownloadResult | null>(null);
   const [notesRawMode, setNotesRawMode] = useState(false);
   const [sshSocketPath, setSshSocketPath] = useState('');
+  const [gitConfigBusy, setGitConfigBusy] = useState(false);
   const [repromptPw, setRepromptPw] = useState('');
   const [repromptBusy, setRepromptBusy] = useState(false);
   const [repromptErr, setRepromptErr] = useState<string | null>(null);
@@ -531,10 +543,20 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
     });
   };
 
+  const customChrome = isCustomWindowChrome();
+
   return (
     <div className="h-full flex flex-col bg-[var(--bg-detail)] overflow-hidden">
       {/* Sticky Header */}
-      <header className="px-5 sm:px-7 pt-5 pb-4 border-b border-[var(--border-subtle)] flex flex-wrap items-start justify-between gap-3 shrink-0">
+      <header
+        data-tauri-drag-region={customChrome ? true : undefined}
+        onDoubleClick={(e) => {
+          if (customChrome && e.target === e.currentTarget) {
+            void getCurrentWindow().toggleMaximize();
+          }
+        }}
+        className={`px-5 sm:px-7 ${customChrome ? 'pr-[126px] sm:pr-[126px]' : ''} pt-4 pb-4 border-b border-[var(--border-subtle)] flex flex-wrap items-start justify-between gap-3 shrink-0`}
+      >
         <div className="flex items-center gap-3.5 min-w-[200px] flex-1">
           <ItemIconBadge icon={item.icon} category={item.category} title={item.title} size="lg" />
           <div className="min-w-0 flex-1">
@@ -558,7 +580,9 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
               )}
             </div>
             <p className="text-[13px] text-[var(--text-secondary)] mt-1 truncate">
-              {item.urls[0]?.uri ? extractDomain(item.urls[0].uri) : item.subtitle || tpl.description}
+              {item.urls[0]?.uri
+                ? extractDomain(item.urls[0].uri)
+                : item.subtitle || dict.categories[item.category] || tpl.label}
             </p>
           </div>
         </div>
@@ -567,7 +591,10 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
           <button
             type="button"
             onClick={() => void toggleFavorite(item.id, !item.favorite, getFilter())}
-            title={item.favorite ? dict.detail.favoriteRemoveTitle : dict.detail.favoriteAddTitle}
+            title={fmt(
+              item.favorite ? dict.detail.favoriteRemoveTitle : dict.detail.favoriteAddTitle,
+              { shortcut: formatShortcut(shortcuts.toggleFavorite) },
+            )}
             aria-label={item.favorite ? dict.detail.favoriteRemoveAria : dict.detail.favoriteAddAria}
             className="p-2 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
           >
@@ -941,7 +968,12 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer"
                 >
                   <Fingerprint size={13} />
-                  {dict.detail.repromptUseTouchId}
+                  {(() => {
+                    const plat = typeof navigator !== 'undefined' ? navigator.platform || navigator.userAgent : '';
+                    if (/Win/i.test(plat)) return dict.detail.repromptUseWindowsHello;
+                    if (/Linux/i.test(plat)) return dict.detail.repromptUseLinuxBio;
+                    return dict.detail.repromptUseTouchId;
+                  })()}
                 </button>
               )}
             </form>
@@ -1040,7 +1072,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                 >
                   <span className="flex items-center gap-1.5">
                     {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                    {section.title}
+                    {localizeBuiltinSectionTitle(section.title, dict)}
                   </span>
                   <span className="font-mono-tabular text-[10px] text-[var(--text-muted)]">
                     {fmt(dict.detail.sectionItemCount, { count: section.fields.length })}
@@ -1253,7 +1285,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                   </button>
                 </div>
 
-                <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 flex items-center gap-1 shrink-0">
+                <div className="opacity-75 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     onClick={() => void handleCopy(u.uri, u.label || dict.detail.urlDefaultLabel, false)}
@@ -1281,7 +1313,12 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
           const pubKeyField = allFields.find(
             (f) => f.fieldType === 'ssh_public_key' && f.value.trim(),
           );
-          const socketVal = sshSocketPath || '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock';
+          const fallbackSshSocket = isLinuxPlatform()
+            ? '$HOME/.local/share/dev.keysmith.desktop/ssh-agent.sock'
+            : isWindowsPlatform()
+              ? '\\\\.\\pipe\\keysmith-ssh-agent'
+              : '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock';
+          const socketVal = sshSocketPath || fallbackSshSocket;
           if (!pubKeyField && !sshSocketPath) return null;
           return (
             <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 flex flex-col gap-3">
@@ -1294,7 +1331,10 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                   <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">
                     {dict.detail.sshWizardDesc}
                   </div>
-                  <code className="block mt-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11px] text-[var(--text-primary)] truncate">
+                  <code
+                    title={`IdentityAgent "${socketVal}"`}
+                    className="block mt-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11px] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                  >
                     IdentityAgent &quot;{socketVal}&quot;
                   </code>
                 </div>
@@ -1323,20 +1363,49 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                   {dict.detail.sshCopySshConfig}
                 </button>
                 {pubKeyField && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopy(
-                        `git config --global gpg.format ssh && git config --global user.signingkey "${pubKeyField.value.trim()}" && git config --global commit.gpgsign true`,
-                        dict.detail.sshCopyGitConfig,
-                        false,
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium cursor-pointer"
-                  >
-                    <Check size={12} />
-                    {dict.detail.sshCopyGitConfig}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={gitConfigBusy}
+                      onClick={async () => {
+                        setGitConfigBusy(true);
+                        try {
+                          await tauriClient.sshGitConfigureSigning(pubKeyField.value.trim(), false);
+                          showToast({
+                            label: dict.detail.sshWizardTitle,
+                            text: dict.detail.sshAppliedGitConfigToast,
+                            kind: 'info',
+                          });
+                        } catch (err) {
+                          showToast({
+                            label: dict.detail.sshWizardTitle,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        } finally {
+                          setGitConfigBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                    >
+                      <Check size={12} />
+                      {dict.detail.sshApplyGitConfig}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(
+                          `git config --global gpg.format ssh && git config --global user.signingkey "key::${pubKeyField.value.trim()}" && git config --global commit.gpgsign true`,
+                          dict.detail.sshCopyGitConfig,
+                          false,
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Copy size={12} />
+                      {dict.detail.sshCopyGitConfig}
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -1414,12 +1483,19 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
         )}
 
         {/* Encrypted Attachments */}
-        {!item.deletedAt && (
+        {!item.deletedAt && (() => {
+          const attCount = item.attachments?.length ?? 0;
+          const isCompactEmpty = attCount === 0 && !previewAtt;
+          return (
           <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
+            <div
+              className={`px-4 py-2.5 flex items-center justify-between gap-2 ${
+                isCompactEmpty ? '' : 'border-b border-[var(--border-subtle)]'
+              }`}
+            >
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
                 <Paperclip size={13} />
-                {fmt(dict.detail.attachments, { count: item.attachments?.length ?? 0 })}
+                {fmt(dict.detail.attachments, { count: attCount })}
               </span>
               <div>
                 <input
@@ -1440,11 +1516,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
               </div>
             </div>
 
-            {(item.attachments?.length ?? 0) === 0 ? (
-              <div className="px-4 py-3 text-[11px] text-[var(--text-secondary)]">
-                {dict.detail.attachmentsEmpty}
-              </div>
-            ) : (
+            {attCount > 0 && (
               <div className="divide-y divide-[var(--border-subtle)]">
                 {item.attachments?.map((att) => {
                   const isImage = /\.(png|jpe?g|webp|gif|svg)$/i.test(att.fileName);
@@ -1545,7 +1617,8 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
               );
             })()}
           </div>
-        )}
+          );
+        })()}
 
         {/* Tags */}
         {item.tags.length > 0 && (

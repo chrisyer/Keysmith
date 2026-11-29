@@ -483,6 +483,7 @@ export type LanguageMode =
   | 'es';
 
 export type SyncMode = 'auto' | 'manual';
+export type SshApprovalPolicy = 'always' | '60s' | 'until_lock';
 
 export interface AppSettings {
   language: LanguageMode;
@@ -494,9 +495,11 @@ export interface AppSettings {
   disabledAutofillDomains?: string[];
   autoCopyTotpOnFill?: boolean;
   sshAgentEnabled?: boolean;
+  sshApprovalPolicy?: SshApprovalPolicy;
   snapshotIntervalDays?: number;
   snapshotKeepCount?: number;
   syncMode?: SyncMode;
+  macosLoginKeychainFallback?: boolean;
 }
 
 export interface AppSettingsPatch {
@@ -509,9 +512,11 @@ export interface AppSettingsPatch {
   disabledAutofillDomains?: string[];
   autoCopyTotpOnFill?: boolean;
   sshAgentEnabled?: boolean;
+  sshApprovalPolicy?: SshApprovalPolicy;
   snapshotIntervalDays?: number;
   snapshotKeepCount?: number;
   syncMode?: SyncMode;
+  macosLoginKeychainFallback?: boolean;
 }
 
 export interface SshAgentStatus {
@@ -521,7 +526,37 @@ export interface SshAgentStatus {
   socketPath: string;
   sshConfigPath: string;
   sshConfigConfigured: boolean;
+  sshConfigConflictAgent?: string | null;
   loadedKeyCount: number;
+}
+
+export interface SshIdentity {
+  itemId: string;
+  title: string;
+  publicKey: string;
+  fingerprintSha256: string;
+}
+
+export interface SshConfigFixResult {
+  status: SshAgentStatus;
+  backupPath?: string | null;
+  fixedCount: number;
+}
+
+export interface GitSshSigningStatus {
+  gitAvailable: boolean;
+  gpgFormat?: string | null;
+  signingKey?: string | null;
+  commitGpgsign: boolean;
+  tagGpgsign: boolean;
+  sshProgram?: string | null;
+  helperProgramPath: string;
+  helperInstalled: boolean;
+  allowedSignersPath: string;
+  configuredWithKeysmith: boolean;
+  matchedKeyId?: string | null;
+  matchedKeyTitle?: string | null;
+  availableKeys: SshIdentity[];
 }
 
 export type SendType = 'text' | 'file';
@@ -599,5 +634,14 @@ export interface BrowserIntegrationStatus {
   extensionId: string;
   hostPath: string;
   extensionDir?: string | null;
+  extensionVersion?: string | null;
   browsers: BrowserInstallInfo[];
+}
+
+export interface PlatformCapabilities {
+  os: 'macos' | 'windows' | 'linux' | string;
+  hasTrayHost: boolean;
+  supportsVibrancy: boolean;
+  polkitPolicyInstalled: boolean;
+  customWindowChrome: boolean;
 }

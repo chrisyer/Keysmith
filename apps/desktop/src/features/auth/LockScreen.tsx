@@ -1,13 +1,22 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ArrowRight, Fingerprint, Globe, Loader2, Lock, LogOut, UserPlus } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  isCustomWindowChrome,
+  useWindowMaximized,
+  WindowControls,
+  WindowResizeHandles,
+} from '../../components/WindowChrome';
 import { SUPPORTED_LOCALES, useI18n, type LanguageMode } from '../../i18n';
-import { isTauriRuntime } from '../../services/tauriClient';
+import { isTauriRuntime, tauriClient } from '../../services/tauriClient';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
 
 export function LockScreen() {
   const inTauri = isTauriRuntime();
+  const customChrome = isCustomWindowChrome();
+  const isMaximized = useWindowMaximized();
   const { dict, languageMode, setLanguageMode, fmt } = useI18n();
 
   const accountId = useSessionStore((s) => s.accountId);
@@ -33,6 +42,8 @@ export function LockScreen() {
   const [confirmRemove, setConfirmRemove] = useState(false);
 
   const hasAutoPromptedRef = useRef(false);
+  const touchScanningRef = useRef(false);
+  const lastBioAttemptEndedAtRef = useRef(0);
   const passwordInputRef = useRef<HTMLInputElement>(null);
 
   const triggerShake = () => {
@@ -57,8 +68,13 @@ export function LockScreen() {
     }
   };
 
+  const isWindows = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent);
+  const isLinux = typeof navigator !== 'undefined' && !isWindows && /Linux/i.test(navigator.platform || navigator.userAgent);
+
   const handleTouchId = useCallback(
     async (isAuto = false) => {
+      if (touchScanningRef.current) return;
+      touchScanningRef.current = true;
       setTouchScanning(true);
       setError(null);
       try {
@@ -68,10 +84,12 @@ export function LockScreen() {
         if (isAuto) {
           setError(dict.lock.biometricFailedFallback);
         } else {
-          setError(err instanceof Error ? err.message : 'Touch ID failed');
+          setError(err instanceof Error ? err.message : 'Biometric authentication failed');
         }
         window.setTimeout(() => passwordInputRef.current?.focus(), 60);
       } finally {
+        touchScanningRef.current = false;
+        lastBioAttemptEndedAtRef.current = Date.now();
         setTouchScanning(false);
       }
     },
@@ -79,26 +97,84 @@ export function LockScreen() {
   );
 
   useEffect(() => {
-    if (!inTauri || !biometricEnabled || hasAutoPromptedRef.current) return;
+    hasAutoPromptedRef.current = false;
+    if (!inTauri || !biometricEnabled) return;
 
-    const triggerOnce = () => {
-      if (hasAutoPromptedRef.current) return;
-      hasAutoPromptedRef.current = true;
-      void handleTouchId(true);
+    let cancelled = false;
+    let promptTimer: number | null = null;
+    const win = getCurrentWindow();
+
+    const maybeTrigger = async (delayMs: number) => {
+      if (
+        cancelled ||
+        hasAutoPromptedRef.current ||
+        touchScanningRef.current ||
+        Date.now() - lastBioAttemptEndedAtRef.current < 1500
+      ) {
+        return;
+      }
+      const [visible, focused] = await Promise.all([
+        win.isVisible().catch(() => false),
+        win.isFocused().catch(() => false),
+      ]);
+      if (cancelled || !visible || !focused || hasAutoPromptedRef.current || touchScanningRef.current) {
+        return;
+      }
+      if (promptTimer !== null) {
+        window.clearTimeout(promptTimer);
+      }
+      promptTimer = window.setTimeout(async () => {
+        promptTimer = null;
+        if (cancelled || hasAutoPromptedRef.current || touchScanningRef.current) return;
+        const [visNow, focusNow] = await Promise.all([
+          win.isVisible().catch(() => false),
+          win.isFocused().catch(() => false),
+        ]);
+        if (cancelled || !visNow || !focusNow || hasAutoPromptedRef.current || touchScanningRef.current) {
+          return;
+        }
+        hasAutoPromptedRef.current = true;
+        void handleTouchId(true);
+      }, delayMs);
     };
 
-    if (document.visibilityState === 'visible' && document.hasFocus()) {
-      const timer = window.setTimeout(triggerOnce, 220);
-      return () => window.clearTimeout(timer);
-    }
+    void maybeTrigger(220);
+
+    let unlistenFocus: (() => void) | null = null;
+    void win
+      .onFocusChanged(({ payload: focused }) => {
+        if (focused) {
+          void maybeTrigger(120);
+        }
+      })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenFocus = unlisten;
+        }
+      })
+      .catch(() => {});
+
+    const unlistenShown = tauriClient.onEvent('ui:window_shown', () => {
+      void maybeTrigger(150);
+    });
 
     const onWindowFocus = () => {
-      window.removeEventListener('focus', onWindowFocus);
-      triggerOnce();
+      void maybeTrigger(120);
     };
     window.addEventListener('focus', onWindowFocus);
-    return () => window.removeEventListener('focus', onWindowFocus);
-  }, [inTauri, biometricEnabled, handleTouchId]);
+
+    return () => {
+      cancelled = true;
+      if (promptTimer !== null) {
+        window.clearTimeout(promptTimer);
+      }
+      unlistenFocus?.();
+      unlistenShown();
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [inTauri, biometricEnabled, accountId, handleTouchId]);
 
   const initials = (displayName || email || 'K').slice(0, 2).toUpperCase();
   const hasQuickUnlock = biometricEnabled;
@@ -107,12 +183,18 @@ export function LockScreen() {
     <div
       className={
         inTauri
-          ? 'h-dvh w-full flex flex-col bg-[var(--bg-elevated)] backdrop-blur-2xl overflow-hidden'
+          ? `h-dvh w-full flex flex-col bg-[var(--bg-elevated)] backdrop-blur-2xl overflow-hidden ${
+              customChrome && !isMaximized ? 'border border-[var(--border-strong)]' : ''
+            }`
           : 'w-full max-w-[390px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] shadow-2xl overflow-hidden flex flex-col'
       }
     >
-      {/* Top Bar (with drag region on desktop & clean compact language pill) */}
-      <div className="relative h-11 px-3.5 flex items-center justify-end shrink-0">
+      {/* Top Bar (with integrated drag region, separated language selector on custom chrome, and no maximize on compact lock window) */}
+      <div
+        className={`relative h-11 px-3 flex items-center shrink-0 ${
+          customChrome ? 'justify-between' : 'justify-end'
+        }`}
+      >
         {inTauri && <div data-tauri-drag-region className="absolute inset-0" />}
         <label className="relative z-10 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-card)]/70 hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-secondary)] cursor-pointer">
           <Globe size={12} className="shrink-0" />
@@ -130,7 +212,16 @@ export function LockScreen() {
             ))}
           </select>
         </label>
+        {customChrome && (
+          <WindowControls
+            compact
+            showMaximize={false}
+            maximized={isMaximized}
+            className="relative z-10"
+          />
+        )}
       </div>
+      {customChrome && <WindowResizeHandles disabled={isMaximized} />}
 
       {/* Main Centered Lock Content */}
       <div className="flex-1 overflow-y-auto ks-scroll px-7 pb-5 pt-2 flex flex-col items-center justify-center text-center">
@@ -189,7 +280,17 @@ export function LockScreen() {
             ) : (
               <Fingerprint size={17} />
             )}
-            {touchScanning ? dict.lock.touchIdVerifying : dict.lock.touchIdBtn}
+            {touchScanning
+              ? isWindows
+                ? dict.lock.windowsHelloVerifying
+                : isLinux
+                  ? dict.lock.linuxBioVerifying
+                  : dict.lock.touchIdVerifying
+              : isWindows
+                ? dict.lock.windowsHelloBtn
+                : isLinux
+                  ? dict.lock.linuxBioBtn
+                  : dict.lock.touchIdBtn}
           </button>
         )}
 
@@ -253,11 +354,11 @@ export function LockScreen() {
         </button>
 
         {confirmRemove ? (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => setConfirmRemove(false)}
-              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="px-2 py-1 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               {dict.common.cancel}
             </button>
@@ -267,7 +368,7 @@ export function LockScreen() {
                 setConfirmRemove(false);
                 void logout(false);
               }}
-              className="text-[var(--status-danger)] font-medium cursor-pointer"
+              className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-white font-medium cursor-pointer"
             >
               {dict.common.confirm}
             </button>
@@ -276,7 +377,7 @@ export function LockScreen() {
           <button
             type="button"
             onClick={() => setConfirmRemove(true)}
-            className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--status-danger)] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 font-medium transition-colors cursor-pointer"
           >
             <LogOut size={13} />
             {dict.lock.removeAccount}

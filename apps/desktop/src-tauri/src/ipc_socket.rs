@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use base64::{
+    engine::general_purpose::STANDARD as B64,
+    engine::general_purpose::STANDARD_NO_PAD as B64_NO_PAD, Engine as _,
+};
 use keysmith_core::domain::codec::new_uuid;
 use keysmith_core::domain::{
     domains_are_equivalent, extract_domain, is_domain_autofill_disabled, mask_card_number,
@@ -16,12 +19,14 @@ use keysmith_core::passkey::{
     passkey_matches_credential_list, rp_id_matches_origin_ext, PasskeyAssertParams,
     PasskeyCreateParams,
 };
-use keysmith_core::session::localized_biometric_reason;
+use keysmith_core::session::{format_ssh_approval_reason, format_ssh_unlock_reason};
+use keysmith_core::ssh::ssh_fingerprint_from_public;
 use keysmith_core::AppCore;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -40,7 +45,7 @@ use crate::events::{UiFocusItemPayload, EVENT_UI_FOCUS_ITEM};
 
 pub const APP_SUPPORT_DIR_NAME: &str = "dev.keysmith.desktop";
 const SOCKET_FILE_NAME: &str = "keysmith.sock";
-const NMH_TOKEN_FILE_NAME: &str = "ipc-nmh.token";
+pub const NMH_TOKEN_FILE_NAME: &str = "ipc-nmh.token";
 const CLI_TOKEN_FILE_NAME: &str = "ipc-cli.token";
 #[cfg(windows)]
 const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\dev.keysmith.desktop";
@@ -273,9 +278,10 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
     {
         if let Some(dir) = resolve_app_data_dir() {
             let ssh_sock = dir.join("ssh-agent.sock");
+            let app_ssh = app.clone();
             let core_ssh = Arc::clone(&core);
             tauri::async_runtime::spawn(async move {
-                spawn_embedded_ssh_agent(ssh_sock, core_ssh).await;
+                spawn_embedded_ssh_agent(app_ssh, ssh_sock, core_ssh).await;
             });
         }
     }
@@ -320,9 +326,15 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
                 eprintln!("[security] rejected keysmith.sock connection from foreign peer UID");
                 continue;
             }
+            let peer_process = stream
+                .peer_cred()
+                .ok()
+                .and_then(|c| c.pid())
+                .and_then(|p| u32::try_from(p).ok())
+                .and_then(resolve_peer_process_label);
             let a = app.clone();
             let c = Arc::clone(&core);
-            tokio::spawn(handle_connection(stream, a, c));
+            tokio::spawn(handle_connection(stream, a, c, peer_process));
         }
     });
 
@@ -355,7 +367,7 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
             let connected = server;
             let a = app.clone();
             let c = Arc::clone(&core);
-            tokio::spawn(handle_connection(connected, a, c));
+            tokio::spawn(handle_connection(connected, a, c, None));
 
             server = match create_pipe_instance(false) {
                 Ok(s) => s,
@@ -368,8 +380,12 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
     });
 }
 
-async fn handle_connection<S>(stream: S, app: AppHandle, core: Arc<AppCore>)
-where
+async fn handle_connection<S>(
+    stream: S,
+    app: AppHandle,
+    core: Arc<AppCore>,
+    peer_process: Option<String>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -385,7 +401,16 @@ where
                 let id = req.id;
                 match authenticate_ipc_token(req.auth_token.as_deref()) {
                     Some(role) if is_method_allowed(role, &req.method) => {
-                        match dispatch_rpc(&app, &core, role, &req.method, &req.params).await {
+                        match dispatch_rpc(
+                            &app,
+                            &core,
+                            role,
+                            &req.method,
+                            &req.params,
+                            peer_process.as_deref(),
+                        )
+                        .await
+                        {
                             Ok(val) => RpcResponse {
                                 id,
                                 ok: true,
@@ -443,7 +468,15 @@ async fn dispatch_rpc(
     role: ClientRole,
     method: &str,
     params: &Value,
+    peer_process: Option<&str>,
 ) -> Result<Value, String> {
+    if !matches!(
+        method,
+        "status" | "open_desktop" | "unlock_biometric" | "ssh_list_keys"
+    ) && core.session_get_state().status == AuthStatus::Unlocked
+    {
+        core.session_touch_activity();
+    }
     match method {
         "status" => {
             let state = core.session_get_state();
@@ -505,10 +538,10 @@ async fn dispatch_rpc(
                 return Ok(json!({ "unlocked": true, "status": "Unlocked" }));
             }
             if st.status != AuthStatus::Locked {
-                return Err("请先登录 Keysmith 账号".to_string());
+                return Err("Please sign in to Keysmith first".to_string());
             }
             if !st.biometric_enabled {
-                return Err("未启用 Touch ID / 生物识别解锁".to_string());
+                return Err("Biometric unlock is not enabled".to_string());
             }
             {
                 let mut guard = LAST_IPC_BIOMETRIC_ATTEMPT
@@ -517,7 +550,7 @@ async fn dispatch_rpc(
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(prev) = *guard {
                     if prev.elapsed() < Duration::from_secs(5) {
-                        return Err("生物识别解锁请求过于频繁，请稍后重试".to_string());
+                        return Err("Biometric unlock requested too frequently; please try again shortly".to_string());
                     }
                 }
                 *guard = Some(Instant::now());
@@ -539,7 +572,7 @@ async fn dispatch_rpc(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "缺少 itemId 参数".to_string())?
+                .ok_or_else(|| "Missing itemId parameter".to_string())?
                 .to_string();
             if let Some(win) = app.get_webview_window("quick-access") {
                 let _ = win.hide();
@@ -574,7 +607,7 @@ async fn dispatch_rpc(
                 .collect();
             Ok(json!({ "keys": keys }))
         }
-        "ssh_sign_ed25519" => rpc_ssh_sign_ed25519(core, params).await,
+        "ssh_sign_ed25519" => rpc_ssh_sign_ed25519(app, core, params, peer_process).await,
         "passkey_match" => rpc_passkey_match(core, params),
         other => Err(format!("Unsupported RPC method: {other}")),
     }
@@ -584,8 +617,8 @@ fn require_unlocked(core: &AppCore) -> Result<(), String> {
     let state = core.session_get_state();
     match state.status {
         AuthStatus::Unlocked => Ok(()),
-        AuthStatus::Locked => Err("Keysmith 保险库已锁定，请先解锁".to_string()),
-        AuthStatus::Unauthenticated => Err("请先登录 Keysmith 账号".to_string()),
+        AuthStatus::Locked => Err("Keysmith vault is locked; please unlock first".to_string()),
+        AuthStatus::Unauthenticated => Err("Please sign in to Keysmith first".to_string()),
     }
 }
 
@@ -688,11 +721,11 @@ fn rpc_clipboard_copy(core: &AppCore, params: &Value) -> Result<Value, String> {
     let value = params
         .get("value")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少 value 参数".to_string())?;
+        .ok_or_else(|| "Missing value parameter".to_string())?;
     let label = params
         .get("label")
         .and_then(|v| v.as_str())
-        .unwrap_or("浏览器扩展内容");
+        .unwrap_or("Browser Extension");
     let sensitive = params
         .get("sensitive")
         .and_then(|v| v.as_bool())
@@ -705,7 +738,7 @@ fn rpc_clipboard_copy(core: &AppCore, params: &Value) -> Result<Value, String> {
 fn find_item_by_id_or_title(core: &AppCore, id_or_title: &str) -> Result<ItemDetail, String> {
     let needle = id_or_title.trim();
     if needle.is_empty() {
-        return Err("缺少条目标识或标题".to_string());
+        return Err("Missing item ID or title".to_string());
     }
     if let Some(exact) = core.item_get(needle).map_err(|e| e.to_string())? {
         return Ok(exact);
@@ -726,11 +759,11 @@ fn find_item_by_id_or_title(core: &AppCore, id_or_title: &str) -> Result<ItemDet
             list.iter()
                 .find(|s| s.title.to_lowercase().contains(&needle_lower))
         })
-        .ok_or_else(|| format!("未找到匹配条目: {needle}"))?;
+        .ok_or_else(|| format!("Matching item not found: {needle}"))?;
 
     core.item_get(&matched.id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "条目不存在".to_string())
+        .ok_or_else(|| "Item not found".to_string())
 }
 
 fn extract_credentials(item: &ItemDetail) -> (Option<String>, Option<String>, Option<String>) {
@@ -831,7 +864,7 @@ async fn rpc_get(core: &AppCore, role: ClientRole, params: &Value) -> Result<Val
         .get("idOrTitle")
         .or_else(|| params.get("itemId"))
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少 idOrTitle 参数".to_string())?;
+        .ok_or_else(|| "Missing idOrTitle parameter".to_string())?;
     let item = find_item_by_id_or_title(core, id_or_title)?;
     let reveal_cli = params
         .get("reveal")
@@ -920,7 +953,7 @@ async fn rpc_get(core: &AppCore, role: ClientRole, params: &Value) -> Result<Val
                 }
             }
         }
-        return Err(format!("条目「{}」中未找到字段「{}」", item.title, field_name));
+        return Err(format!("Field \"{field_name}\" not found in item \"{}\"", item.title));
     }
 
     let (username, password, totp) = extract_credentials(&item);
@@ -949,7 +982,7 @@ async fn rpc_totp(core: &AppCore, params: &Value) -> Result<Value, String> {
         .get("idOrTitle")
         .or_else(|| params.get("itemId"))
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少 idOrTitle 参数".to_string())?;
+        .ok_or_else(|| "Missing idOrTitle parameter".to_string())?;
     let item = find_item_by_id_or_title(core, id_or_title)?;
     if item.payload.reprompt {
         let verify_bio = params
@@ -965,7 +998,7 @@ async fn rpc_totp(core: &AppCore, params: &Value) -> Result<Value, String> {
         }
     }
     let (_, _, totp_opt) = extract_credentials(&item);
-    let secret = totp_opt.ok_or_else(|| format!("条目「{}」未配置 TOTP", item.title))?;
+    let secret = totp_opt.ok_or_else(|| format!("TOTP is not configured on item \"{}\"", item.title))?;
     let code = core.totp_compute(&secret).map_err(|e| e.to_string())?;
     serde_json::to_value(code).map_err(|e| e.to_string())
 }
@@ -1194,7 +1227,7 @@ fn rpc_url_match(core: &AppCore, params: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 url 参数".to_string())?;
+        .ok_or_else(|| "Missing url parameter".to_string())?;
 
     let Some((target_url, target_host)) = parse_url_host(raw_url) else {
         return Ok(json!([]));
@@ -1394,7 +1427,7 @@ fn rpc_check_login_save(core: &AppCore, params: &Value) -> Result<Value, String>
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 url 参数".to_string())?;
+        .ok_or_else(|| "Missing url parameter".to_string())?;
     let username = params
         .get("username")
         .and_then(|v| v.as_str())
@@ -1536,7 +1569,7 @@ async fn rpc_save_or_update_login(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 url 参数".to_string())?;
+        .ok_or_else(|| "Missing url parameter".to_string())?;
     let username = params
         .get("username")
         .and_then(|v| v.as_str())
@@ -1573,7 +1606,7 @@ async fn rpc_save_or_update_login(
         let existing = core
             .item_get(id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("未找到条目: {id}"))?;
+            .ok_or_else(|| format!("Item not found: {id}"))?;
         let mut draft = existing.to_draft();
         if let Some(t) = title_param {
             draft.title = t;
@@ -1636,7 +1669,7 @@ async fn rpc_save_or_update_login(
     }
 
     if username.is_empty() && password.is_empty() {
-        return Err("用户名和密码不能同时为空".to_string());
+        return Err("Username and password cannot both be empty".to_string());
     }
 
     let title = title_param.unwrap_or_else(|| {
@@ -1726,13 +1759,13 @@ fn rpc_check_sso_save(core: &AppCore, params: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 url 参数".to_string())?;
+        .ok_or_else(|| "Missing url parameter".to_string())?;
     let provider = params
         .get("provider")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 provider 参数".to_string())?;
+        .ok_or_else(|| "Missing provider parameter".to_string())?;
 
     let Some((target_url, target_host)) = parse_url_host(raw_url) else {
         return Ok(json!({ "shouldPrompt": false, "reason": "invalid_url" }));
@@ -1817,13 +1850,13 @@ async fn rpc_save_sso_login(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 url 参数".to_string())?;
+        .ok_or_else(|| "Missing url parameter".to_string())?;
     let provider = params
         .get("provider")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 provider 参数".to_string())?
+        .ok_or_else(|| "Missing provider parameter".to_string())?
         .to_string();
     let username = params
         .get("username")
@@ -1856,7 +1889,7 @@ async fn rpc_save_sso_login(
         let existing = core
             .item_get(id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("未找到条目: {id}"))?;
+            .ok_or_else(|| format!("Item not found: {id}"))?;
         let mut draft = existing.to_draft();
         draft.sso_provider = Some(provider.clone());
         if let Some(t) = title_param {
@@ -1993,6 +2026,17 @@ fn extract_str_array(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn passkey_eligible_for_get_request(
+    pk: &keysmith_core::domain::PasskeyCredential,
+    allow_ids: &[String],
+) -> bool {
+    if !allow_ids.is_empty() {
+        passkey_matches_credential_list(pk, allow_ids)
+    } else {
+        pk.discoverable
+    }
+}
+
 fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, String> {
     let rp_id_raw = params
         .get("rpId")
@@ -2045,7 +2089,7 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
         .unwrap_or_default();
 
     if !origin.is_empty() && !rp_id_matches_origin_ext(&resolved_rp_id, origin, &custom_equiv) {
-        return Err(format!("Passkey RP ID ({resolved_rp_id}) 与来源 ({origin}) 不合法或域名不匹配"));
+        return Err(format!("Passkey RP ID ({resolved_rp_id}) does not match origin ({origin})"));
     }
 
     let allow_ids = extract_str_array(params.get("allowCredentials"));
@@ -2064,6 +2108,11 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
     } else {
         parse_url_host(origin)
     };
+    let parsed_rp = if resolved_rp_id.is_empty() {
+        None
+    } else {
+        parse_url_host(&resolved_rp_id)
+    };
 
     let mut passkeys = Vec::new();
     let mut candidates = Vec::new();
@@ -2081,6 +2130,7 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
             continue;
         };
 
+        let mut item_has_matching_rp_passkey = false;
         for pk in &item.payload.passkeys {
             if pk.private_key_pkcs8.trim().is_empty() {
                 continue;
@@ -2095,10 +2145,11 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
             if !rp_matches {
                 continue;
             }
+            item_has_matching_rp_passkey = true;
             if !exclude_ids.is_empty() && passkey_matches_credential_list(pk, &exclude_ids) {
                 excluded = true;
             }
-            if !allow_ids.is_empty() && !passkey_matches_credential_list(pk, &allow_ids) {
+            if !passkey_eligible_for_get_request(pk, &allow_ids) {
                 continue;
             }
             passkeys.push(json!({
@@ -2109,6 +2160,7 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
                 "rpName": pk.rp_name,
                 "userName": pk.user_name,
                 "userDisplayName": pk.user_display_name,
+                "discoverable": pk.discoverable,
                 "createdAt": pk.created_at,
                 "lastUsedAt": pk.last_used_at,
                 "reprompt": item.payload.reprompt,
@@ -2116,13 +2168,19 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
         }
 
         if matches!(item.payload.category, ItemCategory::Login | ItemCategory::Passkey) {
-            let matches_origin = if let Some((ref orig_url, ref orig_host)) = parsed_origin {
-                item_matches_url(&item, origin, orig_url, orig_host, &custom_equiv)
-            } else if let Some((ref rp_url, ref rp_host)) = parse_url_host(&resolved_rp_id) {
-                item_matches_url(&item, &resolved_rp_id, rp_url, rp_host, &custom_equiv)
-            } else {
-                false
-            };
+            let matches_origin = parsed_origin
+                .as_ref()
+                .map(|(orig_url, orig_host)| {
+                    item_matches_url(&item, origin, orig_url, orig_host, &custom_equiv)
+                })
+                .unwrap_or(false)
+                || parsed_rp
+                    .as_ref()
+                    .map(|(rp_url, rp_host)| {
+                        item_matches_url(&item, &resolved_rp_id, rp_url, rp_host, &custom_equiv)
+                    })
+                    .unwrap_or(false)
+                || item_has_matching_rp_passkey;
             if matches_origin {
                 let (username, _, _) = extract_credentials(&item);
                 candidates.push(json!({
@@ -2130,11 +2188,14 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
                     "title": item.title,
                     "username": username,
                     "passkeyCount": item.payload.passkeys.len(),
+                    "favorite": item.favorite,
                     "reprompt": item.payload.reprompt,
                 }));
             }
         }
     }
+
+    candidates.sort_by_key(|c| !c.get("favorite").and_then(|v| v.as_bool()).unwrap_or(false));
 
     Ok(json!({
         "locked": false,
@@ -2151,9 +2212,9 @@ fn validate_passkey_origin_and_tab(
     cross_origin: bool,
 ) -> Result<(), String> {
     let parsed_orig = Url::parse(origin)
-        .map_err(|_| format!("非法的 Passkey 来源 origin: {origin}"))?;
+        .map_err(|_| format!("Invalid Passkey origin: {origin}"))?;
     if !matches!(parsed_orig.scheme(), "http" | "https") {
-        return Err(format!("不支持的 Passkey origin 协议: {origin}"));
+        return Err(format!("Unsupported Passkey origin scheme: {origin}"));
     }
     if !cross_origin && !tab_url.is_empty() {
         if let Ok(parsed_tab) = Url::parse(tab_url) {
@@ -2162,7 +2223,7 @@ fn validate_passkey_origin_and_tab(
                     != parsed_orig.origin().ascii_serialization()
             {
                 return Err(format!(
-                    "非跨源 Passkey 请求的标签页来源 ({}) 与 frame origin ({origin}) 不一致",
+                    "Non-cross-origin Passkey tab origin ({}) does not match frame origin ({origin})",
                     parsed_tab.origin().ascii_serialization()
                 ));
             }
@@ -2183,7 +2244,7 @@ async fn rpc_passkey_create(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 origin 参数".to_string())?
+        .ok_or_else(|| "Missing origin parameter".to_string())?
         .to_string();
     let tab_url = params
         .get("tabUrl")
@@ -2192,7 +2253,7 @@ async fn rpc_passkey_create(
         .unwrap_or("");
     let options = params
         .get("options")
-        .ok_or_else(|| "缺少 WebAuthn options 参数".to_string())?;
+        .ok_or_else(|| "Missing WebAuthn options parameter".to_string())?;
     let cross_origin_flag = params
         .get("crossOrigin")
         .and_then(|v| v.as_bool())
@@ -2207,7 +2268,7 @@ async fn rpc_passkey_create(
         .map(normalize_rp_id)
         .filter(|s| !s.is_empty())
         .or_else(|| parse_url_host(&origin).map(|(_, h)| normalize_rp_id(&h)))
-        .ok_or_else(|| "无法解析 WebAuthn RP ID".to_string())?;
+        .ok_or_else(|| "Unable to resolve WebAuthn RP ID".to_string())?;
     eprintln!(
         "[audit] passkey_create rp_id={} origin={} tab_url={}",
         rp_id, origin, tab_url
@@ -2219,7 +2280,7 @@ async fn rpc_passkey_create(
         .unwrap_or_default();
 
     if !rp_id_matches_origin_ext(&rp_id, &origin, &custom_equiv) {
-        return Err(format!("Passkey RP ID ({rp_id}) 与来源 ({origin}) 不匹配"));
+        return Err(format!("Passkey RP ID ({rp_id}) does not match origin ({origin})"));
     }
 
     let exclude_ids = extract_str_array(options.get("excludeCredentials"));
@@ -2241,7 +2302,7 @@ async fn rpc_passkey_create(
                     return Ok(json!({
                         "handled": true,
                         "errorName": "InvalidStateError",
-                        "error": "此账号已在 Keysmith 中注册过通行密钥",
+                        "error": "A passkey for this account is already registered in Keysmith",
                     }));
                 }
             }
@@ -2256,7 +2317,7 @@ async fn rpc_passkey_create(
         .to_string();
     let user = options
         .get("user")
-        .ok_or_else(|| "缺少 WebAuthn user 字段".to_string())?;
+        .ok_or_else(|| "Missing WebAuthn user field".to_string())?;
     let user_id_b64u = user
         .get("id")
         .and_then(|v| v.as_str())
@@ -2280,7 +2341,7 @@ async fn rpc_passkey_create(
     let challenge_b64u = options
         .get("challenge")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少 WebAuthn challenge".to_string())?
+        .ok_or_else(|| "Missing WebAuthn challenge".to_string())?
         .to_string();
 
     let pub_key_cred_params: Vec<i32> = options
@@ -2358,7 +2419,7 @@ async fn rpc_passkey_create(
         let existing = core
             .item_get(item_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("未找到要绑定的条目: {item_id}"))?;
+            .ok_or_else(|| format!("Target item not found: {item_id}"))?;
         let mut draft = existing.to_draft();
         draft.passkeys.push(created.credential);
         if let Some((orig_url, orig_host)) = parse_url_host(&origin) {
@@ -2462,7 +2523,7 @@ async fn rpc_passkey_assert(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 origin 参数".to_string())?
+        .ok_or_else(|| "Missing origin parameter".to_string())?
         .to_string();
     let tab_url = params
         .get("tabUrl")
@@ -2474,26 +2535,26 @@ async fn rpc_passkey_assert(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 itemId 参数".to_string())?;
+        .ok_or_else(|| "Missing itemId parameter".to_string())?;
     let credential_id = params
         .get("credentialId")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 credentialId 参数".to_string())?;
+        .ok_or_else(|| "Missing credentialId parameter".to_string())?;
     let options = params
         .get("options")
-        .ok_or_else(|| "缺少 WebAuthn options 参数".to_string())?;
+        .ok_or_else(|| "Missing WebAuthn options parameter".to_string())?;
     let challenge_b64u = options
         .get("challenge")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少 WebAuthn challenge".to_string())?
+        .ok_or_else(|| "Missing WebAuthn challenge".to_string())?
         .to_string();
 
     let item = core
         .item_get(item_id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("未找到条目: {item_id}"))?;
+        .ok_or_else(|| format!("Item not found: {item_id}"))?;
 
     if item.payload.reprompt {
         let verify_bio = params
@@ -2517,7 +2578,7 @@ async fn rpc_passkey_assert(
             pk.credential_id == credential_id
                 || passkey_matches_credential_list(pk, &[credential_id.to_string()])
         })
-        .ok_or_else(|| "未找到匹配的 Passkey 凭据".to_string())?;
+        .ok_or_else(|| "Matching passkey credential not found".to_string())?;
 
     let pk = &item.payload.passkeys[pk_idx];
     let rp_id_explicit = options
@@ -2600,6 +2661,9 @@ async fn rpc_passkey_assert(
 }
 
 static SSH_BIO_APPROVAL_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static SSH_UNLOCK_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static SSH_RECENT_UNLOCK_AT: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static SSH_LAST_UNLOCK_FAILURE_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 fn ssh_approval_cache() -> &'static Mutex<HashMap<String, Instant>> {
     SSH_BIO_APPROVAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -2609,33 +2673,229 @@ pub fn clear_ssh_approval_cache() {
     if let Ok(mut map) = ssh_approval_cache().lock() {
         map.clear();
     }
+    if let Some(slot) = SSH_RECENT_UNLOCK_AT.get() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
 }
 
-async fn rpc_ssh_sign_ed25519(core: &Arc<AppCore>, params: &Value) -> Result<Value, String> {
+#[cfg(unix)]
+fn format_peer_process_label(
+    pid: u32,
+    proc_name: Option<&str>,
+    parent_name: Option<&str>,
+) -> Option<String> {
+    let clean_proc = proc_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_parent = parent_name.map(str::trim).filter(|p| {
+        !p.is_empty()
+            && !matches!(*p, "launchd" | "systemd" | "init")
+            && clean_proc.map(|c| c != *p).unwrap_or(true)
+    });
+    match (clean_parent, clean_proc) {
+        (Some(parent), Some(proc_n)) => Some(format!("{parent} → {proc_n} (PID {pid})")),
+        (None, Some(proc_n)) => Some(format!("{proc_n} (PID {pid})")),
+        _ => Some(format!("PID {pid}")),
+    }
+}
+
+#[cfg(unix)]
+fn resolve_peer_process_label(pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pidpath(
+                pid: libc::c_int,
+                buffer: *mut libc::c_void,
+                buffersize: u32,
+            ) -> libc::c_int;
+        }
+        fn macos_proc_name(target_pid: u32) -> Option<String> {
+            let mut buf = [0u8; 4096];
+            let ret = unsafe {
+                proc_pidpath(
+                    target_pid as libc::c_int,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len() as u32,
+                )
+            };
+            if ret <= 0 {
+                return None;
+            }
+            let len = usize::try_from(ret).ok()?.min(buf.len());
+            let path_str = std::str::from_utf8(&buf[..len]).ok()?;
+            Path::new(path_str)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        fn macos_parent_pid(target_pid: u32) -> Option<u32> {
+            let out = std::process::Command::new("/bin/ps")
+                .args(["-o", "ppid=", "-p", &target_pid.to_string()])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+        }
+        let proc_name = macos_proc_name(pid);
+        let parent_name = macos_parent_pid(pid)
+            .filter(|&ppid| ppid > 1)
+            .and_then(macos_proc_name);
+        return format_peer_process_label(pid, proc_name.as_deref(), parent_name.as_deref());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_name = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .or_else(|| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+        let parent_pid = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("PPid:")
+                        .and_then(|rest| rest.trim().parse::<u32>().ok())
+                })
+            });
+        let parent_name = parent_pid
+            .filter(|&ppid| ppid > 1)
+            .and_then(|ppid| {
+                std::fs::read_to_string(format!("/proc/{ppid}/comm"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+        return format_peer_process_label(pid, proc_name.as_deref(), parent_name.as_deref());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Some(format!("PID {pid}"))
+    }
+}
+
+async fn try_biometric_unlock_for_ssh(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+    client_process: Option<&str>,
+) -> Result<bool, String> {
+    let initial = core.session_get_state();
+    if initial.status == AuthStatus::Unlocked {
+        return Ok(false);
+    }
+    if initial.status != AuthStatus::Locked || !initial.biometric_enabled {
+        return Err("Keysmith vault is locked; please unlock first".to_string());
+    }
+
+    let _unlock_guard = SSH_UNLOCK_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    let current = core.session_get_state();
+    if current.status == AuthStatus::Unlocked {
+        return Ok(false);
+    }
+    if current.status != AuthStatus::Locked || !current.biometric_enabled {
+        return Err("Keysmith vault is locked; please unlock first".to_string());
+    }
+
+    {
+        let failure_slot = SSH_LAST_UNLOCK_FAILURE_AT.get_or_init(|| Mutex::new(None));
+        let guard = failure_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *guard {
+            if prev.elapsed() < Duration::from_secs(5) {
+                return Err(
+                    "Biometric unlock recently cancelled; please retry shortly".to_string(),
+                );
+            }
+        }
+    }
+
+    let lang_raw = core
+        .app_settings_get()
+        .map(|s| s.language)
+        .unwrap_or_default();
+    let lang = crate::resolve_menu_locale(&lang_raw);
+    let unlock_reason = format_ssh_unlock_reason(lang, client_process);
+
+    match core
+        .session_unlock_biometric_with_reason(Some(&unlock_reason))
+        .await
+    {
+        Ok(unlocked) => {
+            emit_session_state(app, &unlocked, "biometric");
+            apply_window_preferences(app, &unlocked);
+            if let Some(st) = app.try_state::<AppState>() {
+                poke_signalr(&st);
+            }
+            let recent_slot = SSH_RECENT_UNLOCK_AT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = recent_slot.lock() {
+                *guard = Some((unlocked.account_id.clone(), Instant::now()));
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            let failure_slot = SSH_LAST_UNLOCK_FAILURE_AT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = failure_slot.lock() {
+                *guard = Some(Instant::now());
+            }
+            Err(err.to_string())
+        }
+    }
+}
+
+async fn rpc_ssh_sign_ed25519(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+    params: &Value,
+    peer_process: Option<&str>,
+) -> Result<Value, String> {
     if !core
         .app_settings_get()
         .map(|s| s.ssh_agent_enabled)
         .unwrap_or(false)
     {
-        return Err("Keysmith SSH Agent 已在设置中关闭".to_string());
+        return Err("Keysmith SSH Agent is disabled in Settings".to_string());
     }
-    let session = core.session_get_state();
+    let param_client_process = params
+        .get("clientProcess")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_client_process = param_client_process.or(peer_process);
+
+    let mut session = core.session_get_state();
+    if session.status == AuthStatus::Locked {
+        try_biometric_unlock_for_ssh(app, core, effective_client_process).await?;
+        session = core.session_get_state();
+    }
     if session.status != AuthStatus::Unlocked {
-        return Err("Keysmith 保险库已锁定，请先解锁".to_string());
+        return Err("Keysmith vault is locked; please unlock first".to_string());
     }
     let target_blob = params
         .get("publicKeyBlob")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 publicKeyBlob 参数".to_string())?;
+        .ok_or_else(|| "Missing publicKeyBlob parameter".to_string())?;
     let data_b64 = params
         .get("data")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少 data 参数".to_string())?;
+        .ok_or_else(|| "Missing data parameter".to_string())?;
+    let flags = params
+        .get("flags")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     let raw_data = B64
         .decode(data_b64.trim())
-        .map_err(|e| format!("data Base64 解码失败: {e}"))?;
+        .map_err(|e| format!("Failed to decode base64 data: {e}"))?;
 
     let ssh_items = core
         .item_list(ItemFilter {
@@ -2656,65 +2916,99 @@ async fn rpc_ssh_sign_ed25519(core: &Arc<AppCore>, params: &Value) -> Result<Val
             .iter()
             .flat_map(|s| s.fields.iter())
             .collect();
-        let pub_matches = fields
+        let matched_pub_key = fields
             .iter()
             .filter(|f| f.field_type == FieldType::SshPublicKey)
-            .any(|f| {
+            .find(|f| {
                 f.value
                     .split_whitespace()
                     .nth(1)
                     .map(|blob| blob == target_blob)
                     .unwrap_or(false)
-            });
-        if !pub_matches {
+            })
+            .map(|f| f.value.as_str());
+        let Some(matched_pub_key) = matched_pub_key else {
             continue;
-        }
+        };
         let priv_key = fields
             .iter()
             .find(|f| f.field_type == FieldType::SshPrivateKey && !f.value.trim().is_empty())
             .map(|f| f.value.clone())
-            .ok_or_else(|| format!("SSH 密钥「{}」缺少私钥内容", item.title))?;
+            .ok_or_else(|| format!("SSH key \"{}\" is missing private key material", item.title))?;
 
+        let settings = core.app_settings_get().unwrap_or_default();
+        let approval_policy = settings.ssh_approval_policy.as_str();
         let needs_confirm = session.ssh_biometric_confirm || item.payload.reprompt;
         if needs_confirm {
             let cache_key = format!("{}:{target_blob}", session.account_id);
-            let cached_valid = {
-                let mut map = ssh_approval_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.retain(|_, ts| ts.elapsed() < Duration::from_secs(60));
-                map.contains_key(&cache_key)
-            };
+            let unlocked_just_now = SSH_RECENT_UNLOCK_AT
+                .get()
+                .and_then(|slot| slot.lock().ok())
+                .and_then(|guard| {
+                    guard.as_ref().and_then(|(acc_id, ts)| {
+                        if acc_id == &session.account_id && ts.elapsed() < Duration::from_secs(15) {
+                            Some(())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .is_some();
+            let cached_valid = unlocked_just_now
+                || match approval_policy {
+                    "always" => false,
+                    "until_lock" => ssh_approval_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&cache_key),
+                    _ => {
+                        let mut map = ssh_approval_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.retain(|_, ts| ts.elapsed() < Duration::from_secs(60));
+                        map.contains_key(&cache_key)
+                    }
+                };
             if !cached_valid {
-                let lang = core
-                    .app_settings_get()
-                    .map(|s| s.language)
-                    .unwrap_or_else(|_| "en".to_string());
-                let reason = format!(
-                    "{} ({})",
-                    localized_biometric_reason(&lang, "ssh"),
-                    item.title
+                let fingerprint = ssh_fingerprint_from_public(matched_pub_key).unwrap_or_else(|| {
+                    B64.decode(target_blob)
+                        .map(|b| format!("SHA256:{}", B64_NO_PAD.encode(Sha256::digest(&b))))
+                        .unwrap_or_default()
+                });
+                let lang = crate::resolve_menu_locale(&settings.language);
+                let reason = format_ssh_approval_reason(
+                    lang,
+                    &item.title,
+                    &fingerprint,
+                    effective_client_process,
                 );
                 core.session_verify_user_presence(Some(&reason))
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Ok(mut map) = ssh_approval_cache().lock() {
-                    map.insert(cache_key, Instant::now());
+                if approval_policy != "always" {
+                    if let Ok(mut map) = ssh_approval_cache().lock() {
+                        map.insert(cache_key, Instant::now());
+                    }
                 }
             }
         }
 
-        let sig = core
-            .ssh_sign_ed25519(&priv_key, &raw_data)
+        core.session_touch_activity();
+        let out = core
+            .ssh_sign_openssh(&priv_key, &raw_data, flags)
             .map_err(|e| e.to_string())?;
-        return Ok(json!({ "signature": B64.encode(&sig) }));
+        return Ok(json!({
+            "signature": B64.encode(&out.raw_signature),
+            "signatureBlob": B64.encode(&out.signature_blob),
+            "algorithm": out.algorithm,
+        }));
     }
 
-    Err("未在已解锁保险库中找到匹配的 Ed25519 私钥".to_string())
+    Err("No matching SSH private key found in unlocked vault".to_string())
 }
 
 #[cfg(unix)]
-async fn spawn_embedded_ssh_agent(sock_path: PathBuf, core: Arc<AppCore>) {
+async fn spawn_embedded_ssh_agent(app: AppHandle, sock_path: PathBuf, core: Arc<AppCore>) {
     if let Some(parent) = sock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
         use std::os::unix::fs::PermissionsExt;
@@ -2740,8 +3034,9 @@ async fn spawn_embedded_ssh_agent(sock_path: PathBuf, core: Arc<AppCore>) {
             eprintln!("[security] rejected ssh-agent.sock connection from foreign peer UID");
             continue;
         }
+        let a = app.clone();
         let c = Arc::clone(&core);
-        tokio::spawn(handle_ssh_agent_client(stream, c));
+        tokio::spawn(handle_ssh_agent_client(stream, a, c));
     }
 }
 
@@ -2767,12 +3062,23 @@ fn ssh_read_string<'a>(slice: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 #[cfg(unix)]
-async fn handle_ssh_agent_client(mut stream: tokio::net::UnixStream, core: Arc<AppCore>) {
+async fn handle_ssh_agent_client(
+    mut stream: tokio::net::UnixStream,
+    app: AppHandle,
+    core: Arc<AppCore>,
+) {
     const SSH_AGENT_FAILURE: u8 = 5;
     const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
     const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
     const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
     const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+
+    let peer_process = stream
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(resolve_peer_process_label);
 
     loop {
         let mut len_buf = [0u8; 4];
@@ -2801,6 +3107,17 @@ async fn handle_ssh_agent_client(mut stream: tokio::net::UnixStream, core: Arc<A
                     out.extend_from_slice(&0u32.to_be_bytes());
                     out
                 } else {
+                    if core.session_get_state().status == AuthStatus::Locked {
+                        let _ = try_biometric_unlock_for_ssh(
+                            &app,
+                            &core,
+                            peer_process.as_deref(),
+                        )
+                        .await;
+                    }
+                    if core.session_get_state().status == AuthStatus::Unlocked {
+                        core.session_touch_activity();
+                    }
                     match core.ssh_list_identities() {
                         Ok(idents) => {
                             let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
@@ -2840,10 +3157,28 @@ async fn handle_ssh_agent_client(mut stream: tokio::net::UnixStream, core: Arc<A
                             "publicKeyBlob": B64.encode(key_blob),
                             "data": B64.encode(data),
                             "flags": flags,
+                            "clientProcess": peer_process.as_deref(),
                         });
-                        match rpc_ssh_sign_ed25519(&core, &req_params).await {
+                        match rpc_ssh_sign_ed25519(
+                            &app,
+                            &core,
+                            &req_params,
+                            peer_process.as_deref(),
+                        )
+                        .await
+                        {
                             Ok(val) => {
-                                if let Some(sig_b64) =
+                                if let Some(blob_b64) =
+                                    val.get("signatureBlob").and_then(|v| v.as_str())
+                                {
+                                    if let Ok(sig_blob) = B64.decode(blob_b64) {
+                                        let mut out = vec![SSH_AGENT_SIGN_RESPONSE];
+                                        ssh_write_string(&mut out, &sig_blob);
+                                        out
+                                    } else {
+                                        vec![SSH_AGENT_FAILURE]
+                                    }
+                                } else if let Some(sig_b64) =
                                     val.get("signature").and_then(|v| v.as_str())
                                 {
                                     if let Ok(raw_sig) = B64.decode(sig_b64) {
@@ -3071,5 +3406,66 @@ mod tests {
         assert_eq!(cli_revealed["password"], "super-secret-password");
         assert_eq!(cli_revealed["payload"]["sections"][0]["fields"][0]["value"], "super-secret-password");
         assert!(cli_revealed["payload"]["passkeys"][0].get("privateKeyPkcs8").is_none());
+    }
+
+    #[test]
+    fn passkey_discoverable_filter_respects_allow_credentials() {
+        let make_pk = |cred_id: &str, discoverable: bool| keysmith_core::domain::PasskeyCredential {
+            credential_id: cred_id.to_string(),
+            rp_id: "bitwarden.com".to_string(),
+            rp_name: "Bitwarden".to_string(),
+            user_handle: "dXNlci0x".to_string(),
+            user_name: "user@example.com".to_string(),
+            user_display_name: "User".to_string(),
+            algorithm: -7,
+            private_key_pkcs8: "dummy".to_string(),
+            public_key_spki: "dummy".to_string(),
+            sign_count: 0,
+            discoverable,
+            aaguid: "00000000-0000-0000-0000-000000000000".to_string(),
+            transports: vec!["internal".to_string()],
+            backed_up: true,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            last_used_at: None,
+        };
+
+        let non_discoverable = make_pk("2XkRMA59T1-fIlMFjLB_-Q", false);
+        let discoverable = make_pk("3YkRMA59T1-fIlMFjLB_-Q", true);
+
+        // Passwordless / empty allowCredentials must only surface discoverable passkeys
+        assert!(!passkey_eligible_for_get_request(&non_discoverable, &[]));
+        assert!(passkey_eligible_for_get_request(&discoverable, &[]));
+
+        // Explicit allowCredentials (e.g. 2FA WebAuthn) allows matching non-discoverable keys
+        let allow_non_discoverable = vec!["2XkRMA59T1-fIlMFjLB_-Q".to_string()];
+        assert!(passkey_eligible_for_get_request(
+            &non_discoverable,
+            &allow_non_discoverable
+        ));
+        assert!(!passkey_eligible_for_get_request(
+            &discoverable,
+            &allow_non_discoverable
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_process_label_formats_parent_and_child_cleanly() {
+        assert_eq!(
+            format_peer_process_label(1234, Some("ssh"), Some("git")).as_deref(),
+            Some("git → ssh (PID 1234)")
+        );
+        assert_eq!(
+            format_peer_process_label(55, Some("ssh"), Some("launchd")).as_deref(),
+            Some("ssh (PID 55)")
+        );
+        assert_eq!(
+            format_peer_process_label(77, Some("ssh"), Some("ssh")).as_deref(),
+            Some("ssh (PID 77)")
+        );
+        assert_eq!(
+            format_peer_process_label(99, None, None).as_deref(),
+            Some("PID 99")
+        );
     }
 }

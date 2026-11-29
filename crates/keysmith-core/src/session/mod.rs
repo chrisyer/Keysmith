@@ -43,7 +43,10 @@ use crate::protocol::{
     RegisterKeysRequest, RegisterRequest, SendDto, SendFileDto, VaultwardenClient,
 };
 use crate::search::score_search_query;
-use crate::ssh::{ssh_fingerprint_from_public, ssh_generate_ed25519, ssh_sign_ed25519};
+use crate::ssh::{
+    ssh_fingerprint_from_public, ssh_generate_ed25519, ssh_sign_ed25519, ssh_sign_openssh,
+    SshSignatureOutput,
+};
 use crate::storage::{
     new_device_identifier, Storage, StoredAccount, StoredCipher, StoredGeneratorHistory,
     StoredLocalAttachment, StoredSnapshot, StoredVault,
@@ -162,6 +165,81 @@ pub fn localized_biometric_reason(lang: &str, kind: &str) -> &'static str {
     }
 }
 
+fn sanitize_prompt_segment(raw: &str, max_chars: usize) -> String {
+    let normalized = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_ssh_approval_reason(
+    lang: &str,
+    key_title: &str,
+    fingerprint: &str,
+    client_process: Option<&str>,
+) -> String {
+    let norm = lang.trim();
+    let (header, key_lbl, fp_lbl, proc_lbl) = match norm {
+        "zh-CN" | "zh" => ("批准 SSH 密钥签名请求", "密钥：", "指纹：", "来源："),
+        "zh-TW" | "zh-HK" => ("核准 SSH 金鑰簽章請求", "金鑰：", "指紋：", "來源："),
+        "ja" => ("SSH 鍵署名リクエストを承認", "鍵: ", "指紋: ", "プロセス: "),
+        "ko" => ("SSH 키 서명 요청 승인", "키: ", "지문: ", "프로세스: "),
+        "de" => ("SSH-Signaturanfrage bestätigen", "Schlüssel: ", "Fingerabdruck: ", "Prozess: "),
+        "fr" => ("approuver la demande de signature SSH", "Clé : ", "Empreinte : ", "Processus : "),
+        "es" => ("aprobar la solicitud de firma SSH", "Clave: ", "Huella: ", "Proceso: "),
+        _ => ("approve SSH signing request", "Key: ", "Fingerprint: ", "Process: "),
+    };
+
+    let clean_title = sanitize_prompt_segment(key_title, 48);
+    let clean_fp = sanitize_prompt_segment(fingerprint, 64);
+    let clean_proc = client_process
+        .map(|p| sanitize_prompt_segment(p, 56))
+        .filter(|p| !p.is_empty());
+
+    let mut lines = vec![header.to_string()];
+    if !clean_title.is_empty() {
+        lines.push(format!("{key_lbl}{clean_title}"));
+    }
+    if !clean_fp.is_empty() {
+        lines.push(format!("{fp_lbl}{clean_fp}"));
+    }
+    if let Some(proc) = clean_proc {
+        lines.push(format!("{proc_lbl}{proc}"));
+    }
+    lines.join("\n")
+}
+
+pub fn format_ssh_unlock_reason(lang: &str, client_process: Option<&str>) -> String {
+    let norm = lang.trim();
+    let (header, proc_lbl) = match norm {
+        "zh-CN" | "zh" => ("解锁 Keysmith 保险库以响应 SSH 请求", "来源："),
+        "zh-TW" | "zh-HK" => ("解鎖 Keysmith 保險庫以回應 SSH 請求", "來源："),
+        "ja" => ("SSH リクエストのため Keysmith 保管庫をロック解除", "プロセス: "),
+        "ko" => ("SSH 요청 처리를 위해 Keysmith 금고 잠금 해제", "프로세스: "),
+        "de" => ("Keysmith-Tresor für SSH-Anfrage entsperren", "Prozess: "),
+        "fr" => ("déverrouiller le coffre Keysmith pour la requête SSH", "Processus : "),
+        "es" => ("desbloquear el almacén de Keysmith para la solicitud SSH", "Proceso: "),
+        _ => ("unlock Keysmith Vault for SSH request", "Process: "),
+    };
+    let clean_proc = client_process
+        .map(|p| sanitize_prompt_segment(p, 56))
+        .filter(|p| !p.is_empty());
+    match clean_proc {
+        Some(proc) => format!("{header}\n{proc_lbl}{proc}"),
+        None => header.to_string(),
+    }
+}
+
 struct UnlockedMemory {
     usk: UserSymmetricKey,
     access_token: Option<Zeroizing<String>>,
@@ -277,12 +355,17 @@ impl AppCore {
                 .filter(|s| !s.trim().is_empty())
         });
 
+        let all_settings = storage.get_all_app_settings().unwrap_or_default();
+        let macos_legacy_fallback = all_settings
+            .get("macos_login_keychain_fallback")
+            .map(|s| s == "true")
+            .unwrap_or(false);
+        biometric.set_legacy_keychain_fallback(macos_legacy_fallback);
+
         let client = VaultwardenClient::with_user_agent(user_agent.as_deref());
         if let Some(ref acc) = account {
-            let allow_http = storage
-                .get_all_app_settings()
-                .ok()
-                .and_then(|m| m.get(&format!("allow_insecure_http:{}", acc.id)).cloned())
+            let allow_http = all_settings
+                .get(&format!("allow_insecure_http:{}", acc.id))
                 .map(|v| v == "true")
                 .unwrap_or(false);
             if allow_http {
@@ -1544,6 +1627,13 @@ impl AppCore {
     }
 
     pub async fn session_unlock_biometric(&self) -> Result<SessionState, CoreError> {
+        self.session_unlock_biometric_with_reason(None).await
+    }
+
+    pub async fn session_unlock_biometric_with_reason(
+        &self,
+        custom_reason: Option<&str>,
+    ) -> Result<SessionState, CoreError> {
         let account = {
             let guard = self.read_state()?;
             guard
@@ -1584,10 +1674,13 @@ impl AppCore {
             .app_settings_get()
             .map(|s| s.language)
             .unwrap_or_else(|_| "en".to_string());
-        let prompt_reason = localized_biometric_reason(&prompt_lang, "unlock");
+        let prompt_reason = match custom_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => r.to_string(),
+            None => localized_biometric_reason(&prompt_lang, "unlock").to_string(),
+        };
 
         let unlocked = tokio::task::spawn_blocking(move || {
-            let key_bytes = biometric.load_unlock_key(&account_id, prompt_reason)?;
+            let key_bytes = biometric.load_unlock_key(&account_id, &prompt_reason)?;
             let usk = UserSymmetricKey::from_bytes(&key_bytes)?;
             Self::load_unlocked_from_storage_sync(&storage, &account_id, &server_url, usk)
         })
@@ -4320,6 +4413,15 @@ impl AppCore {
         ssh_sign_ed25519(private_key_openssh, data)
     }
 
+    pub fn ssh_sign_openssh(
+        &self,
+        private_key_openssh: &str,
+        data: &[u8],
+        flags: u32,
+    ) -> Result<SshSignatureOutput, CoreError> {
+        ssh_sign_openssh(private_key_openssh, data, flags)
+    }
+
     pub fn ssh_list_identities(&self) -> Result<Vec<SshIdentity>, CoreError> {
         let guard = self.read_state()?;
         let unlocked = guard
@@ -5701,6 +5803,11 @@ impl AppCore {
             .get("ssh_agent_enabled")
             .map(|s| s == "true")
             .unwrap_or(false);
+        let ssh_approval_policy = raw
+            .get("ssh_approval_policy")
+            .cloned()
+            .filter(|v| matches!(v.as_str(), "always" | "60s" | "until_lock"))
+            .unwrap_or_else(|| "60s".to_string());
         let snapshot_interval_days = raw
             .get("snapshot_interval_days")
             .and_then(|s| s.parse::<u32>().ok())
@@ -5715,6 +5822,10 @@ impl AppCore {
             .cloned()
             .filter(|v| matches!(v.as_str(), "auto" | "manual"))
             .unwrap_or_else(|| "auto".to_string());
+        let macos_login_keychain_fallback = raw
+            .get("macos_login_keychain_fallback")
+            .map(|s| s == "true")
+            .unwrap_or(false);
 
         Ok(AppSettings {
             language,
@@ -5726,9 +5837,11 @@ impl AppCore {
             disabled_autofill_domains,
             auto_copy_totp_on_fill,
             ssh_agent_enabled,
+            ssh_approval_policy,
             snapshot_interval_days,
             snapshot_keep_count,
             sync_mode,
+            macos_login_keychain_fallback,
         })
     }
 
@@ -5802,6 +5915,11 @@ impl AppCore {
             self.storage
                 .set_app_setting("ssh_agent_enabled", if v { "true" } else { "false" })?;
         }
+        if let Some(policy) = patch.ssh_approval_policy {
+            if matches!(policy.as_str(), "always" | "60s" | "until_lock") {
+                self.storage.set_app_setting("ssh_approval_policy", &policy)?;
+            }
+        }
         if let Some(days) = patch.snapshot_interval_days {
             self.storage
                 .set_app_setting("snapshot_interval_days", &days.to_string())?;
@@ -5813,6 +5931,56 @@ impl AppCore {
         if let Some(mode) = patch.sync_mode {
             if matches!(mode.as_str(), "auto" | "manual") {
                 self.storage.set_app_setting("sync_mode", &mode)?;
+            }
+        }
+        if let Some(enabled) = patch.macos_login_keychain_fallback {
+            self.storage.set_app_setting(
+                "macos_login_keychain_fallback",
+                if enabled { "true" } else { "false" },
+            )?;
+            self.biometric.set_legacy_keychain_fallback(enabled);
+            if enabled {
+                if let Ok(guard) = self.read_state() {
+                    if let (Some(acc), Some(unlocked)) =
+                        (guard.account.as_ref(), guard.unlocked.as_ref())
+                    {
+                        if acc.biometric_enabled && self.biometric.is_available() {
+                            let _ = self
+                                .biometric
+                                .save_unlock_key(&acc.id, &*unlocked.usk.to_bytes());
+                        }
+                    }
+                }
+            } else {
+                if let Ok(accounts) = self.storage.list_accounts() {
+                    for acc in accounts {
+                        let _ = self.biometric.delete_legacy_unlock_key(&acc.id);
+                    }
+                }
+                let mut updated_acc: Option<StoredAccount> = None;
+                {
+                    let mut guard = self.write_state()?;
+                    if let (Some(acc), Some(unlocked)) =
+                        (guard.account.clone(), guard.unlocked.as_ref())
+                    {
+                        if acc.biometric_enabled {
+                            if !self.biometric.is_available()
+                                || self
+                                    .biometric
+                                    .save_unlock_key(&acc.id, &*unlocked.usk.to_bytes())
+                                    .is_err()
+                            {
+                                let mut disabled = acc;
+                                disabled.biometric_enabled = false;
+                                updated_acc = Some(disabled.clone());
+                                guard.account = Some(disabled);
+                            }
+                        }
+                    }
+                }
+                if let Some(acc) = updated_acc {
+                    self.storage.upsert_account(&acc)?;
+                }
             }
         }
         self.app_settings_get()

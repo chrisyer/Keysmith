@@ -1,6 +1,6 @@
 [package]
 name = "keysmith-ffi"
-version = "0.1.4"
+version = "0.1.7"
 edition = "2021"
 license = "MPL-2.0"
 description = "UniFFI cross-platform FFI bindings for Keysmith iOS/iPadOS & mobile"

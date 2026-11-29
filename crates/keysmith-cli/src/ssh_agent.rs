@@ -185,6 +185,16 @@ pub async fn handle_agent_message(
     msg_type: u8,
     payload: &[u8],
 ) -> (u8, Vec<u8>) {
+    handle_agent_message_with_client(client, msg_type, payload, None).await
+}
+
+/// Processes a single SSH agent request `(msg_type, payload)` with optional requesting process metadata.
+pub async fn handle_agent_message_with_client(
+    client: &SocketClient,
+    msg_type: u8,
+    payload: &[u8],
+    client_process: Option<&str>,
+) -> (u8, Vec<u8>) {
     match msg_type {
         SSH_AGENTC_REQUEST_IDENTITIES => match client.ssh_list_keys().await {
             Ok(val) => {
@@ -212,11 +222,22 @@ pub async fn handle_agent_message(
             let key_b64 = B64.encode(key_blob);
             let data_b64 = B64.encode(data);
 
-            match client.ssh_sign_ed25519(&key_b64, &data_b64, flags).await {
+            match client
+                .ssh_sign_ed25519_with_client(&key_b64, &data_b64, flags, client_process)
+                .await
+            {
                 Ok(val) => {
+                    if let Some(blob_b64) = val.get("signatureBlob").and_then(|v| v.as_str()) {
+                        let Ok(sig_blob) = B64.decode(blob_b64.trim()) else {
+                            return (SSH_AGENT_FAILURE, Vec::new());
+                        };
+                        let mut resp = Vec::new();
+                        encode_ssh_string(&mut resp, &sig_blob);
+                        return (SSH_AGENT_SIGN_RESPONSE, resp);
+                    }
+
                     let sig_b64_opt = val
-                        .get("signatureBlob")
-                        .or_else(|| val.get("signature"))
+                        .get("signature")
                         .and_then(|v| v.as_str())
                         .or_else(|| val.as_str());
 
@@ -241,10 +262,55 @@ pub async fn handle_agent_message(
 }
 
 #[cfg(unix)]
+fn resolve_cli_peer_process_label(pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if let Some(name) = Path::new(&raw)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(format!("{name} (PID {pid})"));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("{trimmed} (PID {pid})"));
+            }
+        }
+    }
+    Some(format!("PID {pid}"))
+}
+
+#[cfg(unix)]
 async fn serve_connection(mut stream: UnixStream, client: Arc<SocketClient>) {
+    let client_process = stream
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(resolve_cli_peer_process_label);
     let (mut reader, mut writer) = stream.split();
     while let Ok(Some((msg_type, payload))) = read_agent_frame(&mut reader).await {
-        let (resp_type, resp_payload) = handle_agent_message(&client, msg_type, &payload).await;
+        let (resp_type, resp_payload) = handle_agent_message_with_client(
+            &client,
+            msg_type,
+            &payload,
+            client_process.as_deref(),
+        )
+        .await;
         if write_agent_frame(&mut writer, resp_type, &resp_payload)
             .await
             .is_err()
