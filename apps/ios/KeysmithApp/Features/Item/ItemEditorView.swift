@@ -6,12 +6,18 @@ public struct ItemEditorView: View {
     public var onSaved: (KSItemDetail) -> Void
     public var onCancel: () -> Void
 
+    private let baselineDraft: KSItemDraft
     @State private var draft: KSItemDraft
     @State private var newUrlString: String = ""
     @State private var isSaving: Bool = false
+    @State private var showDiscardConfirmation: Bool = false
     @State private var errorMessage: String?
     @State private var scanningFieldLocation: FieldLocation?
     @State private var generatorFieldLocation: FieldLocation?
+
+    private var isDirty: Bool {
+        draft != baselineDraft || !newUrlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private struct FieldLocation: Identifiable {
         let id = UUID()
@@ -32,15 +38,16 @@ public struct ItemEditorView: View {
         self.onSaved = onSaved
         self.onCancel = onCancel
 
+        let resolvedDraft: KSItemDraft
         if let existingItem {
-            _draft = State(initialValue: existingItem.toDraft())
+            resolvedDraft = existingItem.toDraft()
         } else if let initialDraft {
-            _draft = State(initialValue: initialDraft)
+            resolvedDraft = initialDraft
         } else {
             let fallbackVault = defaultVaultId ?? store.vaults.first(where: { $0.isDefault })?.id ?? store.vaults.first?.id ?? "personal"
             let usernameLabel = store.l10n.t(zhCN: "用户名", en: "Username")
             let passwordLabel = store.l10n.t(zhCN: "密码", en: "Password")
-            let initialDraft = KSItemDraft(
+            resolvedDraft = KSItemDraft(
                 vaultId: fallbackVault,
                 title: "",
                 category: .login,
@@ -55,8 +62,9 @@ public struct ItemEditorView: View {
                     )
                 ]
             )
-            _draft = State(initialValue: initialDraft)
         }
+        self.baselineDraft = resolvedDraft
+        _draft = State(initialValue: resolvedDraft)
     }
 
     public var body: some View {
@@ -294,6 +302,7 @@ public struct ItemEditorView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
+        .interactiveDismissDisabled(isDirty)
         .onChange(of: draft.category) { _, newCategory in
             applyTemplateIfEmpty(for: newCategory)
         }
@@ -304,7 +313,11 @@ public struct ItemEditorView: View {
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button(store.l10n.cancel) {
-                    onCancel()
+                    if isDirty {
+                        showDiscardConfirmation = true
+                    } else {
+                        onCancel()
+                    }
                 }
             }
             ToolbarItem(placement: .confirmationAction) {
@@ -313,6 +326,16 @@ public struct ItemEditorView: View {
                 }
                 .disabled(isSaving || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+        }
+        .confirmationDialog(
+            store.l10n.t(zhCN: "放弃未保存的更改？", en: "Discard unsaved changes?"),
+            isPresented: $showDiscardConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button(store.l10n.t(zhCN: "放弃更改", en: "Discard Changes"), role: .destructive) {
+                onCancel()
+            }
+            Button(store.l10n.t(zhCN: "继续编辑", en: "Keep Editing"), role: .cancel) {}
         }
         .sheet(item: $scanningFieldLocation) { loc in
             TotpScannerSheet(
