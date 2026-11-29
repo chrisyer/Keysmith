@@ -19,6 +19,7 @@ futures-util = "0.3"
 hkdf = "0.12"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+keepass = { version = "0.17", features = ["save_kdbx4"] }
 pbkdf2 = { version = "0.12", features = ["simple"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
