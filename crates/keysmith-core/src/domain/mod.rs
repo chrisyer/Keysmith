@@ -899,6 +899,38 @@ pub struct SshAgentStatus {
     pub loaded_key_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigFixResult {
+    pub status: SshAgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub fixed_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSshSigningStatus {
+    pub git_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpg_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<String>,
+    pub commit_gpgsign: bool,
+    pub tag_gpgsign: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_program: Option<String>,
+    pub helper_program_path: String,
+    pub helper_installed: bool,
+    pub allowed_signers_path: String,
+    pub configured_with_keysmith: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_key_title: Option<String>,
+    pub available_keys: Vec<SshIdentity>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SendType {

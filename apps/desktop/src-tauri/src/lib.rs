@@ -71,7 +71,7 @@ fn normalize_locale_code(raw: &str) -> &'static str {
     "en"
 }
 
-fn resolve_menu_locale(lang: &str) -> &'static str {
+pub(crate) fn resolve_menu_locale(lang: &str) -> &'static str {
     let trimmed = lang.trim();
     if trimmed.is_empty() || trimmed == "system" {
         if let Some(sys) = crate::macos::system_preferred_language() {
@@ -1197,6 +1197,10 @@ pub fn run() {
             commands::ssh_agent_socket_path,
             commands::ssh_agent_get_status,
             commands::ssh_agent_configure_ssh_config,
+            commands::ssh_agent_fix_ssh_config_conflict,
+            commands::ssh_git_get_signing_status,
+            commands::ssh_git_configure_signing,
+            commands::ssh_git_clear_signing,
             commands::autofill_auto_type,
             commands::favicon_fetch,
             commands::clipboard_copy_secret,

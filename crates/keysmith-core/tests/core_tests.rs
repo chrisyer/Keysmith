@@ -4274,3 +4274,32 @@ fn ssh_sign_openssh_supports_ed25519_rsa_and_ecdsa_and_approval_policy_persists(
         assert_eq!(core.app_settings_get().unwrap().ssh_approval_policy, policy);
     }
 }
+
+#[test]
+fn ssh_approval_and_unlock_reasons_include_sanitized_context() {
+    use keysmith_core::session::{format_ssh_approval_reason, format_ssh_unlock_reason};
+
+    let zh_full = format_ssh_approval_reason(
+        "zh-CN",
+        "GitHub\nDeploy\tKey",
+        "SHA256:abc123XYZ",
+        Some("git → ssh (PID 4242)"),
+    );
+    assert!(zh_full.contains("批准 SSH 密钥签名请求"));
+    assert!(zh_full.contains("密钥：GitHub Deploy Key"));
+    assert!(zh_full.contains("指纹：SHA256:abc123XYZ"));
+    assert!(zh_full.contains("来源：git → ssh (PID 4242)"));
+
+    let en_no_proc = format_ssh_approval_reason("en", "Work Laptop", "SHA256:deadbeef", None);
+    assert!(en_no_proc.contains("approve SSH signing request"));
+    assert!(en_no_proc.contains("Key: Work Laptop"));
+    assert!(en_no_proc.contains("Fingerprint: SHA256:deadbeef"));
+    assert!(!en_no_proc.contains("Process:"));
+
+    let unlock_zh = format_ssh_unlock_reason("zh-CN", Some("ssh (PID 99)"));
+    assert!(unlock_zh.contains("解锁 Keysmith 保险库以响应 SSH 请求"));
+    assert!(unlock_zh.contains("来源：ssh (PID 99)"));
+
+    let unlock_en = format_ssh_unlock_reason("en", None);
+    assert_eq!(unlock_en, "unlock Keysmith Vault for SSH request");
+}

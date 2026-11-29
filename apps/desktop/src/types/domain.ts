@@ -530,6 +530,35 @@ export interface SshAgentStatus {
   loadedKeyCount: number;
 }
 
+export interface SshIdentity {
+  itemId: string;
+  title: string;
+  publicKey: string;
+  fingerprintSha256: string;
+}
+
+export interface SshConfigFixResult {
+  status: SshAgentStatus;
+  backupPath?: string | null;
+  fixedCount: number;
+}
+
+export interface GitSshSigningStatus {
+  gitAvailable: boolean;
+  gpgFormat?: string | null;
+  signingKey?: string | null;
+  commitGpgsign: boolean;
+  tagGpgsign: boolean;
+  sshProgram?: string | null;
+  helperProgramPath: string;
+  helperInstalled: boolean;
+  allowedSignersPath: string;
+  configuredWithKeysmith: boolean;
+  matchedKeyId?: string | null;
+  matchedKeyTitle?: string | null;
+  availableKeys: SshIdentity[];
+}
+
 export type SendType = 'text' | 'file';
 
 export interface SendItem {

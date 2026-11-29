@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use base64::{
+    engine::general_purpose::STANDARD as B64,
+    engine::general_purpose::STANDARD_NO_PAD as B64_NO_PAD, Engine as _,
+};
 use keysmith_core::domain::codec::new_uuid;
 use keysmith_core::domain::{
     domains_are_equivalent, extract_domain, is_domain_autofill_disabled, mask_card_number,
@@ -16,12 +19,14 @@ use keysmith_core::passkey::{
     passkey_matches_credential_list, rp_id_matches_origin_ext, PasskeyAssertParams,
     PasskeyCreateParams,
 };
-use keysmith_core::session::localized_biometric_reason;
+use keysmith_core::session::{format_ssh_approval_reason, format_ssh_unlock_reason};
+use keysmith_core::ssh::ssh_fingerprint_from_public;
 use keysmith_core::AppCore;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -321,9 +326,15 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
                 eprintln!("[security] rejected keysmith.sock connection from foreign peer UID");
                 continue;
             }
+            let peer_process = stream
+                .peer_cred()
+                .ok()
+                .and_then(|c| c.pid())
+                .and_then(|p| u32::try_from(p).ok())
+                .and_then(resolve_peer_process_label);
             let a = app.clone();
             let c = Arc::clone(&core);
-            tokio::spawn(handle_connection(stream, a, c));
+            tokio::spawn(handle_connection(stream, a, c, peer_process));
         }
     });
 
@@ -356,7 +367,7 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
             let connected = server;
             let a = app.clone();
             let c = Arc::clone(&core);
-            tokio::spawn(handle_connection(connected, a, c));
+            tokio::spawn(handle_connection(connected, a, c, None));
 
             server = match create_pipe_instance(false) {
                 Ok(s) => s,
@@ -369,8 +380,12 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
     });
 }
 
-async fn handle_connection<S>(stream: S, app: AppHandle, core: Arc<AppCore>)
-where
+async fn handle_connection<S>(
+    stream: S,
+    app: AppHandle,
+    core: Arc<AppCore>,
+    peer_process: Option<String>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -386,7 +401,16 @@ where
                 let id = req.id;
                 match authenticate_ipc_token(req.auth_token.as_deref()) {
                     Some(role) if is_method_allowed(role, &req.method) => {
-                        match dispatch_rpc(&app, &core, role, &req.method, &req.params).await {
+                        match dispatch_rpc(
+                            &app,
+                            &core,
+                            role,
+                            &req.method,
+                            &req.params,
+                            peer_process.as_deref(),
+                        )
+                        .await
+                        {
                             Ok(val) => RpcResponse {
                                 id,
                                 ok: true,
@@ -444,6 +468,7 @@ async fn dispatch_rpc(
     role: ClientRole,
     method: &str,
     params: &Value,
+    peer_process: Option<&str>,
 ) -> Result<Value, String> {
     if !matches!(
         method,
@@ -582,7 +607,7 @@ async fn dispatch_rpc(
                 .collect();
             Ok(json!({ "keys": keys }))
         }
-        "ssh_sign_ed25519" => rpc_ssh_sign_ed25519(app, core, params).await,
+        "ssh_sign_ed25519" => rpc_ssh_sign_ed25519(app, core, params, peer_process).await,
         "passkey_match" => rpc_passkey_match(core, params),
         other => Err(format!("Unsupported RPC method: {other}")),
     }
@@ -2655,7 +2680,111 @@ pub fn clear_ssh_approval_cache() {
     }
 }
 
-async fn try_biometric_unlock_for_ssh(app: &AppHandle, core: &Arc<AppCore>) -> Result<bool, String> {
+#[cfg(unix)]
+fn format_peer_process_label(
+    pid: u32,
+    proc_name: Option<&str>,
+    parent_name: Option<&str>,
+) -> Option<String> {
+    let clean_proc = proc_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_parent = parent_name.map(str::trim).filter(|p| {
+        !p.is_empty()
+            && !matches!(*p, "launchd" | "systemd" | "init")
+            && clean_proc.map(|c| c != *p).unwrap_or(true)
+    });
+    match (clean_parent, clean_proc) {
+        (Some(parent), Some(proc_n)) => Some(format!("{parent} → {proc_n} (PID {pid})")),
+        (None, Some(proc_n)) => Some(format!("{proc_n} (PID {pid})")),
+        _ => Some(format!("PID {pid}")),
+    }
+}
+
+#[cfg(unix)]
+fn resolve_peer_process_label(pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pidpath(
+                pid: libc::c_int,
+                buffer: *mut libc::c_void,
+                buffersize: u32,
+            ) -> libc::c_int;
+        }
+        fn macos_proc_name(target_pid: u32) -> Option<String> {
+            let mut buf = [0u8; 4096];
+            let ret = unsafe {
+                proc_pidpath(
+                    target_pid as libc::c_int,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len() as u32,
+                )
+            };
+            if ret <= 0 {
+                return None;
+            }
+            let len = usize::try_from(ret).ok()?.min(buf.len());
+            let path_str = std::str::from_utf8(&buf[..len]).ok()?;
+            Path::new(path_str)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        fn macos_parent_pid(target_pid: u32) -> Option<u32> {
+            let out = std::process::Command::new("/bin/ps")
+                .args(["-o", "ppid=", "-p", &target_pid.to_string()])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+        }
+        let proc_name = macos_proc_name(pid);
+        let parent_name = macos_parent_pid(pid)
+            .filter(|&ppid| ppid > 1)
+            .and_then(macos_proc_name);
+        return format_peer_process_label(pid, proc_name.as_deref(), parent_name.as_deref());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_name = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .or_else(|| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+        let parent_pid = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("PPid:")
+                        .and_then(|rest| rest.trim().parse::<u32>().ok())
+                })
+            });
+        let parent_name = parent_pid
+            .filter(|&ppid| ppid > 1)
+            .and_then(|ppid| {
+                std::fs::read_to_string(format!("/proc/{ppid}/comm"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+        return format_peer_process_label(pid, proc_name.as_deref(), parent_name.as_deref());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Some(format!("PID {pid}"))
+    }
+}
+
+async fn try_biometric_unlock_for_ssh(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+    client_process: Option<&str>,
+) -> Result<bool, String> {
     let initial = core.session_get_state();
     if initial.status == AuthStatus::Unlocked {
         return Ok(false);
@@ -2689,7 +2818,17 @@ async fn try_biometric_unlock_for_ssh(app: &AppHandle, core: &Arc<AppCore>) -> R
         }
     }
 
-    match core.session_unlock_biometric().await {
+    let lang_raw = core
+        .app_settings_get()
+        .map(|s| s.language)
+        .unwrap_or_default();
+    let lang = crate::resolve_menu_locale(&lang_raw);
+    let unlock_reason = format_ssh_unlock_reason(lang, client_process);
+
+    match core
+        .session_unlock_biometric_with_reason(Some(&unlock_reason))
+        .await
+    {
         Ok(unlocked) => {
             emit_session_state(app, &unlocked, "biometric");
             apply_window_preferences(app, &unlocked);
@@ -2716,6 +2855,7 @@ async fn rpc_ssh_sign_ed25519(
     app: &AppHandle,
     core: &Arc<AppCore>,
     params: &Value,
+    peer_process: Option<&str>,
 ) -> Result<Value, String> {
     if !core
         .app_settings_get()
@@ -2724,9 +2864,16 @@ async fn rpc_ssh_sign_ed25519(
     {
         return Err("Keysmith SSH Agent is disabled in Settings".to_string());
     }
+    let param_client_process = params
+        .get("clientProcess")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_client_process = param_client_process.or(peer_process);
+
     let mut session = core.session_get_state();
     if session.status == AuthStatus::Locked {
-        try_biometric_unlock_for_ssh(app, core).await?;
+        try_biometric_unlock_for_ssh(app, core, effective_client_process).await?;
         session = core.session_get_state();
     }
     if session.status != AuthStatus::Unlocked {
@@ -2769,19 +2916,20 @@ async fn rpc_ssh_sign_ed25519(
             .iter()
             .flat_map(|s| s.fields.iter())
             .collect();
-        let pub_matches = fields
+        let matched_pub_key = fields
             .iter()
             .filter(|f| f.field_type == FieldType::SshPublicKey)
-            .any(|f| {
+            .find(|f| {
                 f.value
                     .split_whitespace()
                     .nth(1)
                     .map(|blob| blob == target_blob)
                     .unwrap_or(false)
-            });
-        if !pub_matches {
+            })
+            .map(|f| f.value.as_str());
+        let Some(matched_pub_key) = matched_pub_key else {
             continue;
-        }
+        };
         let priv_key = fields
             .iter()
             .find(|f| f.field_type == FieldType::SshPrivateKey && !f.value.trim().is_empty())
@@ -2822,10 +2970,17 @@ async fn rpc_ssh_sign_ed25519(
                     }
                 };
             if !cached_valid {
-                let reason = format!(
-                    "{} ({})",
-                    localized_biometric_reason(&settings.language, "ssh"),
-                    item.title
+                let fingerprint = ssh_fingerprint_from_public(matched_pub_key).unwrap_or_else(|| {
+                    B64.decode(target_blob)
+                        .map(|b| format!("SHA256:{}", B64_NO_PAD.encode(Sha256::digest(&b))))
+                        .unwrap_or_default()
+                });
+                let lang = crate::resolve_menu_locale(&settings.language);
+                let reason = format_ssh_approval_reason(
+                    lang,
+                    &item.title,
+                    &fingerprint,
+                    effective_client_process,
                 );
                 core.session_verify_user_presence(Some(&reason))
                     .await
@@ -2918,6 +3073,13 @@ async fn handle_ssh_agent_client(
     const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
     const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 
+    let peer_process = stream
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(resolve_peer_process_label);
+
     loop {
         let mut len_buf = [0u8; 4];
         if stream.read_exact(&mut len_buf).await.is_err() {
@@ -2946,7 +3108,12 @@ async fn handle_ssh_agent_client(
                     out
                 } else {
                     if core.session_get_state().status == AuthStatus::Locked {
-                        let _ = try_biometric_unlock_for_ssh(&app, &core).await;
+                        let _ = try_biometric_unlock_for_ssh(
+                            &app,
+                            &core,
+                            peer_process.as_deref(),
+                        )
+                        .await;
                     }
                     if core.session_get_state().status == AuthStatus::Unlocked {
                         core.session_touch_activity();
@@ -2990,8 +3157,16 @@ async fn handle_ssh_agent_client(
                             "publicKeyBlob": B64.encode(key_blob),
                             "data": B64.encode(data),
                             "flags": flags,
+                            "clientProcess": peer_process.as_deref(),
                         });
-                        match rpc_ssh_sign_ed25519(&app, &core, &req_params).await {
+                        match rpc_ssh_sign_ed25519(
+                            &app,
+                            &core,
+                            &req_params,
+                            peer_process.as_deref(),
+                        )
+                        .await
+                        {
                             Ok(val) => {
                                 if let Some(blob_b64) =
                                     val.get("signatureBlob").and_then(|v| v.as_str())
@@ -3271,5 +3446,26 @@ mod tests {
             &discoverable,
             &allow_non_discoverable
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_process_label_formats_parent_and_child_cleanly() {
+        assert_eq!(
+            format_peer_process_label(1234, Some("ssh"), Some("git")).as_deref(),
+            Some("git → ssh (PID 1234)")
+        );
+        assert_eq!(
+            format_peer_process_label(55, Some("ssh"), Some("launchd")).as_deref(),
+            Some("ssh (PID 55)")
+        );
+        assert_eq!(
+            format_peer_process_label(77, Some("ssh"), Some("ssh")).as_deref(),
+            Some("ssh (PID 77)")
+        );
+        assert_eq!(
+            format_peer_process_label(99, None, None).as_deref(),
+            Some("PID 99")
+        );
     }
 }

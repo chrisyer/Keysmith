@@ -164,6 +164,81 @@ pub fn localized_biometric_reason(lang: &str, kind: &str) -> &'static str {
     }
 }
 
+fn sanitize_prompt_segment(raw: &str, max_chars: usize) -> String {
+    let normalized = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_ssh_approval_reason(
+    lang: &str,
+    key_title: &str,
+    fingerprint: &str,
+    client_process: Option<&str>,
+) -> String {
+    let norm = lang.trim();
+    let (header, key_lbl, fp_lbl, proc_lbl) = match norm {
+        "zh-CN" | "zh" => ("批准 SSH 密钥签名请求", "密钥：", "指纹：", "来源："),
+        "zh-TW" | "zh-HK" => ("核准 SSH 金鑰簽章請求", "金鑰：", "指紋：", "來源："),
+        "ja" => ("SSH 鍵署名リクエストを承認", "鍵: ", "指紋: ", "プロセス: "),
+        "ko" => ("SSH 키 서명 요청 승인", "키: ", "지문: ", "프로세스: "),
+        "de" => ("SSH-Signaturanfrage bestätigen", "Schlüssel: ", "Fingerabdruck: ", "Prozess: "),
+        "fr" => ("approuver la demande de signature SSH", "Clé : ", "Empreinte : ", "Processus : "),
+        "es" => ("aprobar la solicitud de firma SSH", "Clave: ", "Huella: ", "Proceso: "),
+        _ => ("approve SSH signing request", "Key: ", "Fingerprint: ", "Process: "),
+    };
+
+    let clean_title = sanitize_prompt_segment(key_title, 48);
+    let clean_fp = sanitize_prompt_segment(fingerprint, 64);
+    let clean_proc = client_process
+        .map(|p| sanitize_prompt_segment(p, 56))
+        .filter(|p| !p.is_empty());
+
+    let mut lines = vec![header.to_string()];
+    if !clean_title.is_empty() {
+        lines.push(format!("{key_lbl}{clean_title}"));
+    }
+    if !clean_fp.is_empty() {
+        lines.push(format!("{fp_lbl}{clean_fp}"));
+    }
+    if let Some(proc) = clean_proc {
+        lines.push(format!("{proc_lbl}{proc}"));
+    }
+    lines.join("\n")
+}
+
+pub fn format_ssh_unlock_reason(lang: &str, client_process: Option<&str>) -> String {
+    let norm = lang.trim();
+    let (header, proc_lbl) = match norm {
+        "zh-CN" | "zh" => ("解锁 Keysmith 保险库以响应 SSH 请求", "来源："),
+        "zh-TW" | "zh-HK" => ("解鎖 Keysmith 保險庫以回應 SSH 請求", "來源："),
+        "ja" => ("SSH リクエストのため Keysmith 保管庫をロック解除", "プロセス: "),
+        "ko" => ("SSH 요청 처리를 위해 Keysmith 금고 잠금 해제", "프로세스: "),
+        "de" => ("Keysmith-Tresor für SSH-Anfrage entsperren", "Prozess: "),
+        "fr" => ("déverrouiller le coffre Keysmith pour la requête SSH", "Processus : "),
+        "es" => ("desbloquear el almacén de Keysmith para la solicitud SSH", "Proceso: "),
+        _ => ("unlock Keysmith Vault for SSH request", "Process: "),
+    };
+    let clean_proc = client_process
+        .map(|p| sanitize_prompt_segment(p, 56))
+        .filter(|p| !p.is_empty());
+    match clean_proc {
+        Some(proc) => format!("{header}\n{proc_lbl}{proc}"),
+        None => header.to_string(),
+    }
+}
+
 struct UnlockedMemory {
     usk: UserSymmetricKey,
     access_token: Option<Zeroizing<String>>,
@@ -1476,6 +1551,13 @@ impl AppCore {
     }
 
     pub async fn session_unlock_biometric(&self) -> Result<SessionState, CoreError> {
+        self.session_unlock_biometric_with_reason(None).await
+    }
+
+    pub async fn session_unlock_biometric_with_reason(
+        &self,
+        custom_reason: Option<&str>,
+    ) -> Result<SessionState, CoreError> {
         let account = {
             let guard = self.read_state()?;
             guard
@@ -1516,10 +1598,13 @@ impl AppCore {
             .app_settings_get()
             .map(|s| s.language)
             .unwrap_or_else(|_| "en".to_string());
-        let prompt_reason = localized_biometric_reason(&prompt_lang, "unlock");
+        let prompt_reason = match custom_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => r.to_string(),
+            None => localized_biometric_reason(&prompt_lang, "unlock").to_string(),
+        };
 
         let unlocked = tokio::task::spawn_blocking(move || {
-            let key_bytes = biometric.load_unlock_key(&account_id, prompt_reason)?;
+            let key_bytes = biometric.load_unlock_key(&account_id, &prompt_reason)?;
             let usk = UserSymmetricKey::from_bytes(&key_bytes)?;
             Self::load_unlocked_from_storage_sync(&storage, &account_id, &server_url, usk)
         })

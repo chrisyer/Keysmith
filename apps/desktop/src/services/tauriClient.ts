@@ -33,6 +33,8 @@ import type {
   SessionPreferencesPatch,
   SessionState,
   SshAgentStatus,
+  SshConfigFixResult,
+  GitSshSigningStatus,
   SshKeyPair,
   SyncStatus,
   TotpCode,
@@ -219,6 +221,10 @@ export interface KeysmithClient {
   sshAgentSocketPath(): Promise<string>;
   sshAgentGetStatus(): Promise<SshAgentStatus>;
   sshAgentConfigureSshConfig(enable: boolean): Promise<SshAgentStatus>;
+  sshAgentFixSshConfigConflict(): Promise<SshConfigFixResult>;
+  sshGitGetSigningStatus(): Promise<GitSshSigningStatus>;
+  sshGitConfigureSigning(publicKey: string, signTags?: boolean): Promise<GitSshSigningStatus>;
+  sshGitClearSigning(): Promise<GitSshSigningStatus>;
   autofillAutoType(
     itemId: string,
     mode?: 'credentials' | 'username' | 'password' | 'totp',
@@ -643,6 +649,25 @@ class KeysmithTauriClient implements KeysmithClient {
 
   sshAgentConfigureSshConfig(enable: boolean): Promise<SshAgentStatus> {
     return invokeCore<SshAgentStatus>('ssh_agent_configure_ssh_config', { enable });
+  }
+
+  sshAgentFixSshConfigConflict(): Promise<SshConfigFixResult> {
+    return invokeCore<SshConfigFixResult>('ssh_agent_fix_ssh_config_conflict');
+  }
+
+  sshGitGetSigningStatus(): Promise<GitSshSigningStatus> {
+    return invokeCore<GitSshSigningStatus>('ssh_git_get_signing_status');
+  }
+
+  sshGitConfigureSigning(publicKey: string, signTags?: boolean): Promise<GitSshSigningStatus> {
+    return invokeCore<GitSshSigningStatus>('ssh_git_configure_signing', {
+      publicKey,
+      signTags: signTags ?? null,
+    });
+  }
+
+  sshGitClearSigning(): Promise<GitSshSigningStatus> {
+    return invokeCore<GitSshSigningStatus>('ssh_git_clear_signing');
   }
 
   autofillAutoType(
@@ -1922,6 +1947,88 @@ class KeysmithPrototypeClient implements KeysmithClient {
   async sshAgentConfigureSshConfig(enable: boolean): Promise<SshAgentStatus> {
     this.demoSshConfigured = enable;
     return this.sshAgentGetStatus();
+  }
+
+  async sshAgentFixSshConfigConflict(): Promise<SshConfigFixResult> {
+    this.demoSshConfigured = true;
+    return {
+      status: await this.sshAgentGetStatus(),
+      backupPath: '~/.ssh/config.keysmith-backup-demo',
+      fixedCount: 0,
+    };
+  }
+
+  private demoGitSigning: {
+    gpgFormat: string | null;
+    signingKey: string | null;
+    commitGpgsign: boolean;
+    tagGpgsign: boolean;
+  } = {
+    gpgFormat: null,
+    signingKey: null,
+    commitGpgsign: false,
+    tagGpgsign: false,
+  };
+
+  async sshGitGetSigningStatus(): Promise<GitSshSigningStatus> {
+    const keys = this.items
+      .filter((i) => !i.deletedAt && !i.archived && i.category === 'ssh_key')
+      .map((i) => {
+        const pub =
+          i.sections
+            .flatMap((s) => s.fields)
+            .find((f) => f.fieldType === 'ssh_public_key')?.value ?? '';
+        const fp =
+          i.sections
+            .flatMap((s) => s.fields)
+            .find((f) => f.value.startsWith('SHA256:'))?.value ?? 'SHA256:demo';
+        return { itemId: i.id, title: i.title, publicKey: pub, fingerprintSha256: fp };
+      })
+      .filter((k) => Boolean(k.publicKey.trim()));
+    const matched = keys.find(
+      (k) =>
+        this.demoGitSigning.signingKey &&
+        this.demoGitSigning.signingKey.includes(k.publicKey.trim().split(/\s+/)[1] ?? ''),
+    );
+    return {
+      gitAvailable: true,
+      gpgFormat: this.demoGitSigning.gpgFormat,
+      signingKey: this.demoGitSigning.signingKey,
+      commitGpgsign: this.demoGitSigning.commitGpgsign,
+      tagGpgsign: this.demoGitSigning.tagGpgsign,
+      sshProgram: this.demoGitSigning.commitGpgsign ? '~/.ssh/keysmith-git-ssh-sign' : null,
+      helperProgramPath: '~/.ssh/keysmith-git-ssh-sign',
+      helperInstalled: this.demoGitSigning.commitGpgsign,
+      allowedSignersPath: '~/.ssh/allowed_signers',
+      configuredWithKeysmith:
+        this.demoGitSigning.gpgFormat === 'ssh' && this.demoGitSigning.commitGpgsign,
+      matchedKeyId: matched?.itemId ?? null,
+      matchedKeyTitle: matched?.title ?? null,
+      availableKeys: keys,
+    };
+  }
+
+  async sshGitConfigureSigning(
+    publicKey: string,
+    signTags?: boolean,
+  ): Promise<GitSshSigningStatus> {
+    this.demoGitSigning = {
+      gpgFormat: 'ssh',
+      signingKey: `key::${publicKey.trim()}`,
+      commitGpgsign: true,
+      tagGpgsign: Boolean(signTags),
+    };
+    return this.sshGitGetSigningStatus();
+  }
+
+  async sshGitClearSigning(): Promise<GitSshSigningStatus> {
+    this.demoGitSigning = {
+      gpgFormat: null,
+      signingKey: null,
+      commitGpgsign: false,
+      tagGpgsign: false,
+    };
+    return this.sshGitGetSigningStatus();
   }
 
   async autofillAutoType(

@@ -274,6 +274,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
   const [previewAtt, setPreviewAtt] = useState<AttachmentDownloadResult | null>(null);
   const [notesRawMode, setNotesRawMode] = useState(false);
   const [sshSocketPath, setSshSocketPath] = useState('');
+  const [gitConfigBusy, setGitConfigBusy] = useState(false);
   const [repromptPw, setRepromptPw] = useState('');
   const [repromptBusy, setRepromptBusy] = useState(false);
   const [repromptErr, setRepromptErr] = useState<string | null>(null);
@@ -1362,20 +1363,49 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                   {dict.detail.sshCopySshConfig}
                 </button>
                 {pubKeyField && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopy(
-                        `git config --global gpg.format ssh && git config --global user.signingkey "${pubKeyField.value.trim()}" && git config --global commit.gpgsign true`,
-                        dict.detail.sshCopyGitConfig,
-                        false,
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium cursor-pointer"
-                  >
-                    <Check size={12} />
-                    {dict.detail.sshCopyGitConfig}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={gitConfigBusy}
+                      onClick={async () => {
+                        setGitConfigBusy(true);
+                        try {
+                          await tauriClient.sshGitConfigureSigning(pubKeyField.value.trim(), false);
+                          showToast({
+                            label: dict.detail.sshWizardTitle,
+                            text: dict.detail.sshAppliedGitConfigToast,
+                            kind: 'info',
+                          });
+                        } catch (err) {
+                          showToast({
+                            label: dict.detail.sshWizardTitle,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        } finally {
+                          setGitConfigBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                    >
+                      <Check size={12} />
+                      {dict.detail.sshApplyGitConfig}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(
+                          `git config --global gpg.format ssh && git config --global user.signingkey "key::${pubKeyField.value.trim()}" && git config --global commit.gpgsign true`,
+                          dict.detail.sshCopyGitConfig,
+                          false,
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Copy size={12} />
+                      {dict.detail.sshCopyGitConfig}
+                    </button>
+                  </>
                 )}
               </div>
             </div>

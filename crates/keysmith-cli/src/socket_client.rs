@@ -290,15 +290,28 @@ impl SocketClient {
         data_b64: &str,
         flags: u32,
     ) -> Result<Value> {
-        self.call(
-            "ssh_sign_ed25519",
-            json!({
-                "publicKeyBlob": public_key_blob_b64,
-                "data": data_b64,
-                "flags": flags
-            }),
-        )
-        .await
+        self.ssh_sign_ed25519_with_client(public_key_blob_b64, data_b64, flags, None)
+            .await
+    }
+
+    pub async fn ssh_sign_ed25519_with_client(
+        &self,
+        public_key_blob_b64: &str,
+        data_b64: &str,
+        flags: u32,
+        client_process: Option<&str>,
+    ) -> Result<Value> {
+        let mut params = json!({
+            "publicKeyBlob": public_key_blob_b64,
+            "data": data_b64,
+            "flags": flags
+        });
+        if let Some(proc_label) = client_process.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("clientProcess".to_string(), json!(proc_label));
+            }
+        }
+        self.call("ssh_sign_ed25519", params).await
     }
 
     pub async fn passkey_match(&self, params: Value) -> Result<Value> {
