@@ -9,6 +9,8 @@ if (!rawVersion || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(rawVersion)) {
 }
 const version = rawVersion;
 const root = process.cwd();
+const tauriConfPath = path.join(root, 'apps/desktop/src-tauri/tauri.conf.json');
+const oldVersion = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8')).version;
 
 function replaceJsonVersion(relPath) {
   const full = path.join(root, relPath);
@@ -32,6 +34,17 @@ function replaceCargoPackageVersion(relPath) {
   console.log(`Updated ${relPath} -> ${version}`);
 }
 
+function replaceAllSemverOccurrences(relPath, filterFn) {
+  const full = path.join(root, relPath);
+  if (!fs.existsSync(full) || !oldVersion || oldVersion === version) return;
+  const text = fs.readFileSync(full, 'utf8');
+  const next = filterFn ? filterFn(text) : text.replaceAll(oldVersion, version);
+  if (next !== text) {
+    fs.writeFileSync(full, next, 'utf8');
+    console.log(`Updated ${relPath} (${oldVersion} -> ${version})`);
+  }
+}
+
 replaceJsonVersion('apps/desktop/src-tauri/tauri.conf.json');
 replaceJsonVersion('apps/desktop/package.json');
 replaceJsonVersion('apps/browser-extension/manifest.json');
@@ -39,6 +52,28 @@ replaceJsonVersion('apps/browser-extension/manifest.firefox.json');
 replaceCargoPackageVersion('crates/keysmith-core/Cargo.toml');
 replaceCargoPackageVersion('crates/keysmith-cli/Cargo.toml');
 replaceCargoPackageVersion('apps/desktop/src-tauri/Cargo.toml');
+
+const lockPath = path.join(root, 'package-lock.json');
+if (fs.existsSync(lockPath)) {
+  const lockText = fs.readFileSync(lockPath, 'utf8');
+  const nextLock = lockText.replace(
+    /("apps\/desktop":\s*\{[^}]*"version":\s*")[^"]+(")/m,
+    `$1${version}$2`,
+  );
+  if (nextLock !== lockText) {
+    fs.writeFileSync(lockPath, nextLock, 'utf8');
+    console.log(`Updated package-lock.json (apps/desktop -> ${version})`);
+  }
+}
+
+replaceAllSemverOccurrences('README.md', (text) =>
+  text.replaceAll(
+    `raw.githubusercontent.com/chrisyer/Keysmith/v${oldVersion}/install.sh`,
+    `raw.githubusercontent.com/chrisyer/Keysmith/v${version}/install.sh`,
+  ),
+);
+replaceAllSemverOccurrences('website/app.js');
+replaceAllSemverOccurrences('website/index.html');
 
 const aboutPath = 'apps/desktop/src/features/modals/AboutModal.tsx';
 const aboutFull = path.join(root, aboutPath);
