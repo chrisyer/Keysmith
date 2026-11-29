@@ -1,4 +1,5 @@
 pub mod emergency_kit;
+pub mod kdbx;
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -21,6 +22,10 @@ use crate::domain::{
 use crate::error::CoreError;
 
 pub use emergency_kit::{generate_emergency_kit_pdf, EmergencyKitInput};
+pub use kdbx::{
+    export_items_to_kdbx, is_kdbx_bytes, parse_kdbx_bytes, KdbxExportReport, KdbxExportResult,
+    KdbxLossEntry,
+};
 
 pub struct ParsedImportData {
     pub vaults: Vec<String>,
@@ -44,7 +49,7 @@ fn decode_input_bytes(data: &str, is_base64: bool) -> Result<Vec<u8>, CoreError>
     }
 }
 
-fn new_id(prefix: &str) -> String {
+pub(super) fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", &uuid::Uuid::new_v4().to_string()[..8])
 }
 
@@ -73,6 +78,7 @@ pub fn parse_import_payload_with_auth(
             parse_keysmith_encrypted_json(&text, passphrase, usk)
         }
         "1pux" => parse_1pux(&bytes),
+        "kdbx" => parse_kdbx_bytes(&bytes, passphrase, None),
         "bitwarden_json" => {
             let text = String::from_utf8(bytes)
                 .map_err(|_| CoreError::Validation("JSON 文件必须是 UTF-8 编码".to_string()))?;
