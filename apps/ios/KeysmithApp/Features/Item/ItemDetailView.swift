@@ -18,7 +18,14 @@ public struct ItemDetailView: View {
     @State private var recentlyCopiedFieldID: String?
     @State private var expandedMultilineFieldIDs: Set<String> = []
     @State private var showNavTitle: Bool = false
+    @State private var sendPrefillTarget: SendPrefillPayload?
     @Environment(\.openURL) private var openURL
+
+    private struct SendPrefillPayload: Identifiable {
+        let id = UUID()
+        let name: String
+        let text: String
+    }
 
     private struct LargeTypePayload: Identifiable {
         let id = UUID()
@@ -121,6 +128,17 @@ public struct ItemDetailView: View {
                                 }
                             }
                         } else {
+                            Button {
+                                shareViaSend(detail)
+                            } label: {
+                                Label(
+                                    store.l10n.t(zhCN: "通过 Send 分享", zhTW: "透過 Send 分享", en: "Share via Send"),
+                                    systemImage: "paperplane"
+                                )
+                            }
+
+                            Divider()
+
                             Button(store.l10n.t(zhCN: "移入废纸篓", en: "Move to Trash"), role: .destructive) {
                                 Task {
                                     try? await store.trashItem(id: detail.id)
@@ -133,6 +151,9 @@ public struct ItemDetailView: View {
                     }
                 }
             }
+        }
+        .sheet(item: $sendPrefillTarget) { prefill in
+            CreateTextSendSheet(store: store, initialName: prefill.name, initialText: prefill.text)
         }
         .sheet(item: $largeTypeTarget) { payload in
             LargeTypeSheet(
@@ -162,6 +183,32 @@ public struct ItemDetailView: View {
         isLoading = true
         defer { isLoading = false }
         detail = try? await store.getItemDetail(id: itemId)
+    }
+
+    private func shareViaSend(_ detail: KSItemDetail) {
+        if detail.reprompt && !repromptUnlocked {
+            store.showToast(store.l10n.t(
+                zhCN: "请先验证身份后再通过 Send 分享",
+                en: "Verify your identity before sharing via Send"
+            ))
+            return
+        }
+        var lines: [String] = []
+        for sec in detail.sections {
+            for field in sec.fields {
+                let trimmed = field.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    lines.append("\(field.label): \(field.value)")
+                }
+            }
+        }
+        let notesTrimmed = detail.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !notesTrimmed.isEmpty {
+            if !lines.isEmpty { lines.append("") }
+            lines.append(notesTrimmed)
+        }
+        let prefillText = lines.isEmpty ? detail.title : lines.joined(separator: "\n")
+        sendPrefillTarget = SendPrefillPayload(name: detail.title, text: prefillText)
     }
 
     private func headerCard(_ detail: KSItemDetail) -> some View {

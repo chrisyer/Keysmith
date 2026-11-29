@@ -8,6 +8,7 @@ public struct iPadWorkspaceView: View {
         case favorites
         case passkeys
         case tools
+        case send
         case vault(String)
         case category(KSItemCategory)
         case trash
@@ -19,6 +20,7 @@ public struct iPadWorkspaceView: View {
         case newDraft(KSItemDraft)
         case settings
         case tools
+        case send
     }
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -46,7 +48,7 @@ public struct iPadWorkspaceView: View {
 
         return base.filter { item in
             switch sidebarSelection {
-            case .all, .none, .tools, .trash:
+            case .all, .none, .tools, .send, .trash:
                 break
             case .favorites:
                 if !item.favorite { return false }
@@ -75,6 +77,7 @@ public struct iPadWorkspaceView: View {
         case .favorites: return store.l10n.t(zhCN: "我的收藏", en: "Favorites")
         case .passkeys: return store.l10n.t(zhCN: "通行密钥 Passkeys", en: "Passkeys")
         case .tools: return store.l10n.tabTools
+        case .send: return store.l10n.t(zhCN: "Send 分享", zhTW: "Send 分享", en: "Send")
         case .vault(let id): return store.vaults.first(where: { $0.id == id })?.name ?? store.l10n.allVaults
         case .category(let cat): return store.l10n.categoryTitle(cat)
         case .trash: return store.l10n.t(zhCN: "废纸篓", en: "Trash")
@@ -110,6 +113,11 @@ public struct iPadWorkspaceView: View {
                 store.isShowingTotpScannerFromDeepLink = false
             }
             consumePendingRoute()
+        }
+        .task {
+            if store.sends.isEmpty && store.session.status == .unlocked {
+                await store.loadSends()
+            }
         }
         .onChange(of: store.isShowingSettingsModal) { _, newValue in
             if newValue {
@@ -220,6 +228,12 @@ public struct iPadWorkspaceView: View {
                     icon: "shield.lefthalf.filled",
                     count: store.watchtowerReport?.totalRiskItems ?? 0,
                     tag: .tools
+                )
+                sidebarRow(
+                    title: store.l10n.t(zhCN: "Send 分享", zhTW: "Send 分享", en: "Send"),
+                    icon: "paperplane.fill",
+                    count: store.sends.count,
+                    tag: .send
                 )
                 sidebarRow(
                     title: store.l10n.t(zhCN: "废纸篓", en: "Trash"),
@@ -458,11 +472,12 @@ public struct iPadWorkspaceView: View {
                 }
 
                 Button {
-                    isShowingScannerSheet = true
+                    sidebarSelection = .send
+                    rightPaneMode = .send
                 } label: {
-                    Image(systemName: "qrcode.viewfinder")
+                    Image(systemName: "paperplane")
                 }
-                .accessibilityLabel(store.l10n.t(zhCN: "扫描 2FA 二维码", en: "Scan 2FA QR"))
+                .accessibilityLabel(store.l10n.t(zhCN: "Send 加密分享", zhTW: "Send 加密分享", en: "Send"))
 
                 Button {
                     rightPaneMode = .editor(nil)
@@ -492,7 +507,9 @@ public struct iPadWorkspaceView: View {
             rebuildSections()
             if newSelection == .tools {
                 rightPaneMode = .tools
-            } else if rightPaneMode == .tools {
+            } else if newSelection == .send {
+                rightPaneMode = .send
+            } else if rightPaneMode == .tools || rightPaneMode == .send {
                 rightPaneMode = .item
             }
         }
@@ -523,6 +540,11 @@ public struct iPadWorkspaceView: View {
                     isShowingScannerSheet = true
                 }
             )
+
+        case .send:
+            NavigationStack {
+                SendManagerView(store: store, isEmbeddedInNavigationStack: true)
+            }
 
         case .editor(let existing):
             NavigationStack {

@@ -15,6 +15,7 @@ public struct iPhoneMainTabView: View {
     @State private var isShowingNewItemSheet: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
     @State private var isShowingScannerSheet: Bool = false
+    @State private var isShowingSendSheet: Bool = false
 
     private struct IdentifiableDraft: Identifiable {
         let id = UUID()
@@ -35,6 +36,7 @@ public struct iPhoneMainTabView: View {
                         onSelectItem: { homeNavPath.append($0) },
                         onNewItem: { isShowingNewItemSheet = true },
                         onScanTotp: { isShowingScannerSheet = true },
+                        onOpenSend: { isShowingSendSheet = true },
                         onOpenSettings: { isShowingSettingsSheet = true },
                         onJumpToItems: { preset in
                             itemsFilterPreset = preset
@@ -156,6 +158,11 @@ public struct iPhoneMainTabView: View {
         .sheet(isPresented: $isShowingSettingsSheet) {
             SettingsView(store: store, isEmbeddedInSplitView: false) {
                 isShowingSettingsSheet = false
+            }
+        }
+        .sheet(isPresented: $isShowingSendSheet) {
+            SendManagerView(store: store, isEmbeddedInNavigationStack: false) {
+                isShowingSendSheet = false
             }
         }
         .sheet(isPresented: $isShowingScannerSheet) {

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Security Center tab combining the Watchtower security dashboard
-/// and encrypted Send share manager.
+/// and quick security tools.
 public struct ToolsTabView: View {
     @Bindable var store: KeysmithStore
     let isEmbeddedInNavigationStack: Bool
@@ -9,7 +9,6 @@ public struct ToolsTabView: View {
     let onSelectItem: ((String) -> Void)?
     let onScanTotp: (() -> Void)?
 
-    @State private var showCreateSendSheet = false
     @State private var showGeneratorSheet = false
     @State private var checkHibpOnScan = false
     @State private var isScanningWatchtower = false
@@ -39,9 +38,6 @@ public struct ToolsTabView: View {
                 }
             }
         }
-        .sheet(isPresented: $showCreateSendSheet) {
-            CreateTextSendSheet(store: store)
-        }
         .sheet(isPresented: $showGeneratorSheet) {
             KeysmithPasswordGeneratorSheet(store: store)
         }
@@ -52,7 +48,6 @@ public struct ToolsTabView: View {
             VStack(spacing: 16) {
                 quickToolsCard
                 watchtowerCard
-                sendCard
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -60,7 +55,6 @@ public struct ToolsTabView: View {
         .background(Color(.systemGroupedBackground))
         .refreshable {
             await store.runWatchtowerScan(checkHibp: checkHibpOnScan)
-            await store.loadSends()
         }
         .navigationTitle(store.l10n.tabTools)
         .toolbar {
@@ -75,7 +69,6 @@ public struct ToolsTabView: View {
             if store.watchtowerReport == nil && store.session.status == .unlocked {
                 await store.runWatchtowerScan(checkHibp: false)
             }
-            await store.loadSends()
         }
     }
 
@@ -402,48 +395,110 @@ public struct ToolsTabView: View {
         }
     }
 
-    // MARK: - Send Encrypted Share Manager
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .fill(Color(.secondarySystemGroupedBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
+            )
+    }
+}
 
-    private var sendCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(
-                    store.l10n.t(zhCN: "Send 加密分享", zhTW: "Send 加密分享", en: "Encrypted Sends"),
-                    systemImage: "paperplane.circle.fill"
-                )
-                .font(.headline)
+// MARK: - Standalone Send Encrypted Share Manager
 
-                Spacer()
+public struct SendManagerView: View {
+    @Bindable public var store: KeysmithStore
+    public let isEmbeddedInNavigationStack: Bool
+    public var onDismiss: (() -> Void)?
 
-                Button {
-                    showCreateSendSheet = true
-                } label: {
-                    Label(store.l10n.newItem, systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(KeysmithColors.accent)
-            }
+    @State private var showCreateSendSheet = false
 
-            if store.sends.isEmpty {
-                Text(store.l10n.t(
-                    zhCN: "暂无有效 Send 分享链接。可创建端到端加密文本并设置过期时间或访问密码。",
-                    en: "No active Sends. Create an end-to-end encrypted text share with expiration or password protection."
-                ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 6)
+    public init(
+        store: KeysmithStore,
+        isEmbeddedInNavigationStack: Bool = false,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.store = store
+        self.isEmbeddedInNavigationStack = isEmbeddedInNavigationStack
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        Group {
+            if isEmbeddedInNavigationStack {
+                mainContent
             } else {
-                VStack(spacing: 10) {
+                NavigationStack {
+                    mainContent
+                }
+            }
+        }
+        .sheet(isPresented: $showCreateSendSheet) {
+            CreateTextSendSheet(store: store)
+        }
+    }
+
+    private var mainContent: some View {
+        ScrollView {
+            if store.sends.isEmpty {
+                VStack(spacing: 16) {
+                    ContentUnavailableView(
+                        store.l10n.t(zhCN: "暂无有效 Send 分享链接", zhTW: "暫無有效 Send 分享連結", en: "No Active Sends"),
+                        systemImage: "paperplane.circle.fill",
+                        description: Text(store.l10n.t(
+                            zhCN: "可创建端到端加密文本并设置过期时间或访问密码，链接打开即阅后即焚。",
+                            en: "Create an end-to-end encrypted text share with expiration or password protection."
+                        ))
+                    )
+                    .frame(minHeight: 240)
+
+                    Button {
+                        showCreateSendSheet = true
+                    } label: {
+                        Label(store.l10n.t(zhCN: "新建 Send 分享", en: "New Send"), systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(KeysmithColors.accent)
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity)
+            } else {
+                VStack(spacing: 12) {
                     ForEach(store.sends) { send in
                         sendRow(send)
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
         }
-        .padding(16)
-        .background(cardBackground)
+        .background(Color(.systemGroupedBackground))
+        .refreshable {
+            await store.loadSends()
+        }
+        .task {
+            await store.loadSends()
+        }
+        .navigationTitle(store.l10n.t(zhCN: "Send 加密分享", zhTW: "Send 加密分享", en: "Send"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let onDismiss {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(store.l10n.close, action: onDismiss)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showCreateSendSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .fontWeight(.semibold)
+                }
+                .accessibilityLabel(store.l10n.t(zhCN: "新建 Send 分享", en: "New Send"))
+            }
+        }
     }
 
     private func sendRow(_ send: KSSendItem) -> some View {
@@ -513,20 +568,15 @@ public struct ToolsTabView: View {
                 .controlSize(.small)
             }
         }
-        .padding(12)
+        .padding(14)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
+                )
         )
-    }
-
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(Color(.secondarySystemGroupedBackground))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
-            )
     }
 
     private func shortDate(_ iso: String) -> String {
@@ -539,12 +589,12 @@ public struct ToolsTabView: View {
 
 // MARK: - Create Text Send Sheet
 
-private struct CreateTextSendSheet: View {
-    @Bindable var store: KeysmithStore
+public struct CreateTextSendSheet: View {
+    @Bindable public var store: KeysmithStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name = ""
-    @State private var text = ""
+    @State private var name: String
+    @State private var text: String
     @State private var hidden = true
     @State private var password = ""
     @State private var maxAccessEnabled = false
@@ -554,7 +604,13 @@ private struct CreateTextSendSheet: View {
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
-    var body: some View {
+    public init(store: KeysmithStore, initialName: String = "", initialText: String = "") {
+        self.store = store
+        self._name = State(initialValue: initialName)
+        self._text = State(initialValue: initialText)
+    }
+
+    public var body: some View {
         NavigationStack {
             Form {
                 Section(store.l10n.t(zhCN: "分享内容", en: "Content")) {

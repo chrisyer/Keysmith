@@ -13,6 +13,7 @@ public struct iPhoneHomeView: View {
     public var onSelectItem: (String) -> Void
     public var onNewItem: () -> Void
     public var onScanTotp: (() -> Void)?
+    public var onOpenSend: (() -> Void)?
     public var onOpenSettings: () -> Void
     public var onJumpToItems: (KSItemsFilterPreset) -> Void
 
@@ -26,6 +27,7 @@ public struct iPhoneHomeView: View {
         onSelectItem: @escaping (String) -> Void,
         onNewItem: @escaping () -> Void,
         onScanTotp: (() -> Void)? = nil,
+        onOpenSend: (() -> Void)? = nil,
         onOpenSettings: @escaping () -> Void,
         onJumpToItems: @escaping (KSItemsFilterPreset) -> Void
     ) {
@@ -34,6 +36,7 @@ public struct iPhoneHomeView: View {
         self.onSelectItem = onSelectItem
         self.onNewItem = onNewItem
         self.onScanTotp = onScanTotp
+        self.onOpenSend = onOpenSend
         self.onOpenSettings = onOpenSettings
         self.onJumpToItems = onJumpToItems
     }
@@ -141,11 +144,11 @@ public struct iPhoneHomeView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if let onScanTotp {
-                    Button(action: onScanTotp) {
-                        Image(systemName: "qrcode.viewfinder")
+                if let onOpenSend {
+                    Button(action: onOpenSend) {
+                        Image(systemName: "paperplane")
                     }
-                    .accessibilityLabel(store.l10n.t(zhCN: "扫描 2FA 二维码", en: "Scan 2FA QR"))
+                    .accessibilityLabel(store.l10n.t(zhCN: "Send 加密分享", zhTW: "Send 加密分享", en: "Send"))
                 }
 
                 Button(action: onNewItem) {
