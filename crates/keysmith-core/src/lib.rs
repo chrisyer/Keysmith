@@ -3,6 +3,7 @@ pub mod domain;
 pub mod error;
 pub mod generator;
 pub mod importers;
+pub mod local_vault;
 pub mod passkey;
 pub mod protocol;
 pub mod search;
