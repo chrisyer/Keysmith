@@ -176,41 +176,6 @@ export function AuthScreen() {
   const nonLoopbackHttp = isNonLoopbackHttpUrl(serverUrl);
   const canCancelBack = addingAccount || savedAccounts.length > 0 || localProfiles.length > 0;
 
-  useEffect(() => {
-    if (pendingLocalAuthTarget) {
-      if (pendingLocalAuthTarget.kind === 'create_local') {
-        setModeTab('create_local');
-      } else if (pendingLocalAuthTarget.kind === 'open_local') {
-        setModeTab('open_local');
-        if (pendingLocalAuthTarget.path) {
-          setOpenPath(pendingLocalAuthTarget.path);
-        }
-      } else if (pendingLocalAuthTarget.kind === 'kdbx_import') {
-        setPendingKdbxImportAfterCreate(true);
-        setModeTab('create_local');
-      }
-      setPendingLocalAuthTarget(null);
-    }
-  }, [pendingLocalAuthTarget, setPendingLocalAuthTarget]);
-
-  useEffect(() => {
-    if (inTauri && !serverUrl && appSettings.lastServerUrl) {
-      setServerUrl(appSettings.lastServerUrl);
-    }
-  }, [inTauri, appSettings.lastServerUrl, serverUrl]);
-
-  useEffect(() => {
-    if (!addingAccount) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        cancelAddingAccount();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [addingAccount, cancelAddingAccount]);
-
   const inspectOpenTarget = useCallback(
     async (target: string) => {
       const clean = target.trim();
@@ -242,6 +207,42 @@ export function AuthScreen() {
     },
     [dict],
   );
+
+  useEffect(() => {
+    if (pendingLocalAuthTarget) {
+      if (pendingLocalAuthTarget.kind === 'create_local') {
+        setModeTab('create_local');
+      } else if (pendingLocalAuthTarget.kind === 'open_local') {
+        setModeTab('open_local');
+        if (pendingLocalAuthTarget.path) {
+          setOpenPath(pendingLocalAuthTarget.path);
+          void inspectOpenTarget(pendingLocalAuthTarget.path);
+        }
+      } else if (pendingLocalAuthTarget.kind === 'kdbx_import') {
+        setPendingKdbxImportAfterCreate(true);
+        setModeTab('create_local');
+      }
+      setPendingLocalAuthTarget(null);
+    }
+  }, [pendingLocalAuthTarget, setPendingLocalAuthTarget, inspectOpenTarget]);
+
+  useEffect(() => {
+    if (inTauri && !serverUrl && appSettings.lastServerUrl) {
+      setServerUrl(appSettings.lastServerUrl);
+    }
+  }, [inTauri, appSettings.lastServerUrl, serverUrl]);
+
+  useEffect(() => {
+    if (!addingAccount) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelAddingAccount();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [addingAccount, cancelAddingAccount]);
 
   const checkServer = useCallback(
     async (targetUrl = serverUrl, allowHttp = allowInsecureHttp) => {

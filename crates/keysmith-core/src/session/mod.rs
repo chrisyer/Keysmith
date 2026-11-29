@@ -327,7 +327,7 @@ impl AppCore {
         self.cloud.refresh_access_token().await
     }
 
-    // --- Auth & Server (Category C: Cloud-only) ---
+    // --- Auth & Server (transitions into Cloud mode; works from Local mode too) ---
 
     pub async fn auth_check_server(&self, server_url: &str) -> Result<ServerCheckResult, CoreError> {
         self.auth_check_server_with_policy(server_url, false).await
@@ -338,7 +338,6 @@ impl AppCore {
         server_url: &str,
         allow_insecure_http: bool,
     ) -> Result<ServerCheckResult, CoreError> {
-        self.require_cloud()?;
         self.cloud
             .auth_check_server_with_policy(server_url, allow_insecure_http)
             .await
@@ -354,7 +353,6 @@ impl AppCore {
         email: &str,
         allow_insecure_http: bool,
     ) -> Result<KdfConfig, CoreError> {
-        self.require_cloud()?;
         self.cloud
             .auth_prelogin_with_policy(server_url, email, allow_insecure_http)
             .await
@@ -379,7 +377,6 @@ impl AppCore {
         two_factor_code: Option<&str>,
         allow_insecure_http: bool,
     ) -> Result<SessionState, CoreError> {
-        self.require_cloud()?;
         self.cloud
             .auth_login_with_policy(
                 server_url,
@@ -412,7 +409,6 @@ impl AppCore {
         kdf_config: Option<KdfConfig>,
         allow_insecure_http: bool,
     ) -> Result<SessionState, CoreError> {
-        self.require_cloud()?;
         self.cloud
             .auth_register_with_policy(
                 server_url,
@@ -1617,20 +1613,8 @@ mod tests {
         );
         assert!(core.signalr_credentials_with_policy().is_none());
 
-        // Category C cloud-only operations fail with InvalidState("本地库不支持该操作")
+        // Category C cloud-only operations (acting on an active cloud session) fail with InvalidState("本地库不支持该操作")
         let checks: Vec<Result<(), CoreError>> = vec![
-            core.auth_check_server("https://example.com")
-                .await
-                .map(|_| ()),
-            core.auth_prelogin("https://example.com", "a@b.com")
-                .await
-                .map(|_| ()),
-            core.auth_login("https://example.com", "a@b.com", "pw", None)
-                .await
-                .map(|_| ()),
-            core.auth_register("https://example.com", "a@b.com", "n", "Password123!", None)
-                .await
-                .map(|_| ()),
             core.auth_logout(false).await,
             core.refresh_access_token().await.map(|_| ()),
             core.sync_now().await.map(|_| ()),
@@ -2022,5 +2006,108 @@ mod tests {
         assert!(target.exists(), "removing profile must never delete sync target");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_mode_allows_cloud_auth_and_transitions_to_cloud_on_login() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let kdf = KdfConfig {
+            kdf: 0,
+            kdf_iterations: 5_000,
+            kdf_memory: None,
+            kdf_parallelism: None,
+        };
+        let mk = crate::crypto::derive_master_key("CloudPass123!", "u@example.com", &kdf).unwrap();
+        let smk = crate::crypto::stretch_master_key(&mk).unwrap();
+        let usk = crate::crypto::UserSymmetricKey::generate();
+        let protected = crate::crypto::protect_user_symmetric_key(&usk, &smk).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let protected_clone = protected.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+
+                let (status, body) = if req.starts_with("GET /api/config") {
+                    (
+                        "200 OK",
+                        r#"{"version":"2025.1.0","settings":{"disableUserRegistration":false}}"#
+                            .to_string(),
+                    )
+                } else if req.starts_with("POST /identity/accounts/prelogin") {
+                    (
+                        "200 OK",
+                        r#"{"kdf":0,"kdfIterations":5000,"kdfMemory":null,"kdfParallelism":null}"#
+                            .to_string(),
+                    )
+                } else if req.starts_with("POST /identity/connect/token") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "access_token": "tok-access",
+                            "expires_in": 3600,
+                            "token_type": "Bearer",
+                            "refresh_token": "tok-refresh",
+                            "Key": protected_clone
+                        })
+                        .to_string(),
+                    )
+                } else if req.starts_with("GET /api/sync") {
+                    (
+                        "200 OK",
+                        r#"{"profile":{"id":"cloud-acc-1","email":"u@example.com","name":"Cloud User"},"folders":[],"collections":[],"ciphers":[],"organizations":[],"sends":[]}"#
+                            .to_string(),
+                    )
+                } else if req.starts_with("GET /api/accounts/revision-date") {
+                    ("200 OK", "1700000000000".to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let core = make_local_mode_core();
+        assert_eq!(core.session_get_state().mode, AccountMode::Local);
+
+        // 1. Stateless server probe & prelogin succeed while in Local mode without altering local session
+        let check = core.auth_check_server(&base_url).await.unwrap();
+        assert!(check.ok);
+        assert_eq!(check.version, "2025.1.0");
+        let prelogin = core.auth_prelogin(&base_url, "u@example.com").await.unwrap();
+        assert_eq!(prelogin.kdf_iterations, 5_000);
+        assert_eq!(core.session_get_state().mode, AccountMode::Local);
+
+        // 2. Failed login (e.g. validation error before network) preserves active Local mode
+        let bad_login = core.auth_login(&base_url, "", "CloudPass123!", None).await;
+        assert!(bad_login.is_err());
+        assert_eq!(core.session_get_state().mode, AccountMode::Local);
+        assert!(core.session_get_state().local.is_some());
+
+        // 3. Successful Cloud login from Local mode transitions cleanly to AccountMode::Cloud
+        let cloud_session = core
+            .auth_login(&base_url, "u@example.com", "CloudPass123!", None)
+            .await
+            .unwrap();
+        assert_eq!(cloud_session.mode, AccountMode::Cloud);
+        assert_eq!(cloud_session.status, crate::domain::AuthStatus::Unlocked);
+        assert!(cloud_session.local.is_none());
+        assert_eq!(cloud_session.email, "u@example.com");
+        assert_eq!(cloud_session.account_id, "cloud-acc-1");
+
+        drop(server_task);
     }
 }

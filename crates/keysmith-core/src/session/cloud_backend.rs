@@ -45,7 +45,8 @@ use crate::storage::{
 use crate::traits::BiometricKeyStore;
 
 use super::backend::{
-    BackendState, BoxFuture, CloudState, CoreState, ItemOp, UnlockedMemory, VaultBackend,
+    BackendState, BoxFuture, CloudState, CoreState, ItemOp, LocalSessionPrefs, UnlockedMemory,
+    VaultBackend,
 };
 use super::localized_biometric_reason;
 use super::working_set::WorkingSet;
@@ -763,7 +764,6 @@ impl CloudBackend {
         server_url: &str,
         allow_insecure_http: bool,
     ) -> Result<ServerCheckResult, CoreError> {
-        self.require_cloud()?;
         let (version, disable_user_registration) = self
             .client
             .check_server_with_policy(server_url, allow_insecure_http)
@@ -781,7 +781,6 @@ impl CloudBackend {
         email: &str,
         allow_insecure_http: bool,
     ) -> Result<KdfConfig, CoreError> {
-        self.require_cloud()?;
         if email.trim().is_empty() {
             return Err(CoreError::Validation("请输入邮箱地址".to_string()));
         }
@@ -801,7 +800,6 @@ impl CloudBackend {
         two_factor_code: Option<&str>,
         allow_insecure_http: bool,
     ) -> Result<SessionState, CoreError> {
-        self.require_cloud()?;
         let normalized_email = normalize_email(email);
         if normalized_email.is_empty() || master_password.is_empty() {
             return Err(CoreError::Validation("请输入邮箱与主密码".to_string()));
@@ -946,6 +944,7 @@ impl CloudBackend {
         let mut guard = self.write_state()?;
         guard.mode = AccountMode::Cloud;
         guard.local_info = None;
+        guard.local_prefs = LocalSessionPrefs::default();
         guard.account = Some(account);
         guard.unlocked = Some(unlocked);
         guard.last_activity = Instant::now();
@@ -969,7 +968,6 @@ impl CloudBackend {
         kdf_config: Option<KdfConfig>,
         allow_insecure_http: bool,
     ) -> Result<SessionState, CoreError> {
-        self.require_cloud()?;
         let normalized_email = normalize_email(email);
         if normalized_email.is_empty()
             || master_password.chars().count() < 12
@@ -1143,6 +1141,7 @@ impl CloudBackend {
         guard.unlocked = None;
         guard.mode = AccountMode::Cloud;
         guard.local_info = None;
+        guard.local_prefs = LocalSessionPrefs::default();
         guard.account = Some(target.clone());
         guard.last_activity = Instant::now();
         guard.last_server_revision = next_rev;
