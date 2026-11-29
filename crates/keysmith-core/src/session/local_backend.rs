@@ -831,6 +831,20 @@ impl LocalBackend {
         remote_key_file_bytes_base64: Option<String>,
     ) -> Result<LocalSyncResult, CoreError> {
         let _lock = self.sync_lock.lock().await;
+        self.sync_now_locked(
+            remote_password,
+            remote_key_file_path,
+            remote_key_file_bytes_base64,
+        )
+        .await
+    }
+
+    async fn sync_now_locked(
+        &self,
+        remote_password: Option<String>,
+        remote_key_file_path: Option<String>,
+        remote_key_file_bytes_base64: Option<String>,
+    ) -> Result<LocalSyncResult, CoreError> {
         let (
             app_data_dir,
             coord,
@@ -979,121 +993,119 @@ impl LocalBackend {
         conflict_key_file_path: Option<String>,
         conflict_key_file_bytes_base64: Option<String>,
     ) -> Result<LocalSyncResult, CoreError> {
+        let _lock = self.sync_lock.lock().await;
+        let (
+            app_data_dir,
+            coord,
+            vault_id,
+            vault_id_hex,
+            outer_header,
+            km,
+            mut doc,
+            mut atts,
+            mut unknown_atts,
+            device_label,
+        ) = {
+            let guard = self.read_state()?;
+            let unlocked = guard
+                .unlocked
+                .as_ref()
+                .ok_or_else(|| CoreError::InvalidState("保险库已锁定，请先解锁".to_string()))?;
+            let local = unlocked.backend.local()?;
+            (
+                guard.local_app_data_dir.clone(),
+                Arc::clone(&guard.local_coordinator),
+                local.vault_id_bytes,
+                local.info.vault_id.clone(),
+                local.outer_header.clone(),
+                local.km.clone(),
+                local.document.clone(),
+                local.attachments.clone(),
+                local.unknown_attachments.clone(),
+                local.device_label.clone(),
+            )
+        };
+
+        let path_bufs: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect();
+
+        let storage = self.storage.clone();
+        let biometric = Arc::clone(&self.biometric);
+        let (conflict_count, merged_doc, merged_atts, merged_unknown, trashed_paths) =
+            tokio::task::spawn_blocking(move || {
+                let ctx = LocalSyncContext {
+                    app_data_dir: &app_data_dir,
+                    storage: &storage,
+                    coordinator: coord.as_ref(),
+                    biometric: biometric.as_ref(),
+                    device_label: &device_label,
+                };
+                let kf_opt = resolve_key_file(
+                    conflict_key_file_path.as_deref(),
+                    conflict_key_file_bytes_base64.as_deref(),
+                    coord.as_ref(),
+                )?;
+                let creds = conflict_password
+                    .as_deref()
+                    .filter(|pw| !pw.is_empty())
+                    .map(|pw| (pw, kf_opt.as_ref().map(|z| &**z)));
+                let (cc, trashed) = merge_conflict_copies(
+                    &ctx,
+                    vault_id,
+                    &vault_id_hex,
+                    &outer_header,
+                    &km,
+                    &mut doc,
+                    &mut atts,
+                    &mut unknown_atts,
+                    &path_bufs,
+                    creds,
+                )?;
+                Ok::<_, CoreError>((cc, doc, atts, unknown_atts, trashed))
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("合并冲突副本失败: {e}")))??;
+
         {
-            let _lock = self.sync_lock.lock().await;
-            let (
-                app_data_dir,
-                coord,
-                vault_id,
-                vault_id_hex,
-                outer_header,
-                km,
-                mut doc,
-                mut atts,
-                mut unknown_atts,
-                device_label,
-            ) = {
-                let guard = self.read_state()?;
-                let unlocked = guard
-                    .unlocked
-                    .as_ref()
-                    .ok_or_else(|| CoreError::InvalidState("保险库已锁定，请先解锁".to_string()))?;
-                let local = unlocked.backend.local()?;
-                (
-                    guard.local_app_data_dir.clone(),
-                    Arc::clone(&guard.local_coordinator),
-                    local.vault_id_bytes,
-                    local.info.vault_id.clone(),
-                    local.outer_header.clone(),
-                    local.km.clone(),
-                    local.document.clone(),
-                    local.attachments.clone(),
-                    local.unknown_attachments.clone(),
-                    local.device_label.clone(),
-                )
-            };
+            let mut guard = self.write_state()?;
+            let travel_mode = guard.local_prefs.travel_mode;
+            let mut next_local_info = None;
+            if let Some(unlocked) = &mut guard.unlocked {
+                if let Ok(local) = unlocked.backend.local_mut() {
+                    local.document = merged_doc;
+                    local.attachments = merged_atts;
+                    local.unknown_attachments = merged_unknown;
+                    local.pending_push = true;
+                    local
+                        .pending_conflict_copies
+                        .retain(|p| !trashed_paths.contains(p));
+                    local.info.revision = local.document.revision;
+                    local.info.conflict_copy_count = local.pending_conflict_copies.len();
+                    next_local_info = Some(local.info.clone());
 
-            let path_bufs: Vec<PathBuf> = paths
-                .into_iter()
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .collect();
-
-            let storage = self.storage.clone();
-            let biometric = Arc::clone(&self.biometric);
-            let (conflict_count, merged_doc, merged_atts, merged_unknown, trashed_paths) =
-                tokio::task::spawn_blocking(move || {
-                    let ctx = LocalSyncContext {
-                        app_data_dir: &app_data_dir,
-                        storage: &storage,
-                        coordinator: coord.as_ref(),
-                        biometric: biometric.as_ref(),
-                        device_label: &device_label,
-                    };
-                    let kf_opt = resolve_key_file(
-                        conflict_key_file_path.as_deref(),
-                        conflict_key_file_bytes_base64.as_deref(),
-                        coord.as_ref(),
-                    )?;
-                    let creds = conflict_password
-                        .as_deref()
-                        .filter(|pw| !pw.is_empty())
-                        .map(|pw| (pw, kf_opt.as_ref().map(|z| &**z)));
-                    let (cc, trashed) = merge_conflict_copies(
-                        &ctx,
-                        vault_id,
-                        &vault_id_hex,
-                        &outer_header,
-                        &km,
-                        &mut doc,
-                        &mut atts,
-                        &mut unknown_atts,
-                        &path_bufs,
-                        creds,
-                    )?;
-                    Ok::<_, CoreError>((cc, doc, atts, unknown_atts, trashed))
-                })
-                .await
-                .map_err(|e| CoreError::Internal(format!("合并冲突副本失败: {e}")))??;
-
-            {
-                let mut guard = self.write_state()?;
-                let travel_mode = guard.local_prefs.travel_mode;
-                let mut next_local_info = None;
-                if let Some(unlocked) = &mut guard.unlocked {
-                    if let Ok(local) = unlocked.backend.local_mut() {
-                        local.document = merged_doc;
-                        local.attachments = merged_atts;
-                        local.unknown_attachments = merged_unknown;
-                        local.pending_push = true;
-                        local
-                            .pending_conflict_copies
-                            .retain(|p| !trashed_paths.contains(p));
-                        local.info.revision = local.document.revision;
-                        local.info.conflict_copy_count = local.pending_conflict_copies.len();
-                        next_local_info = Some(local.info.clone());
-
-                        let prev_hibp = unlocked.working.hibp_breached.take();
-                        let prev_at = unlocked.working.hibp_checked_at.take();
-                        unlocked.working = rebuild_working_set(
-                            &local.document,
-                            travel_mode,
-                            prev_hibp,
-                            prev_at,
-                        );
-                    }
-                }
-                if let Some(info) = next_local_info {
-                    guard.local_info = Some(info);
+                    let prev_hibp = unlocked.working.hibp_breached.take();
+                    let prev_at = unlocked.working.hibp_checked_at.take();
+                    unlocked.working = rebuild_working_set(
+                        &local.document,
+                        travel_mode,
+                        prev_hibp,
+                        prev_at,
+                    );
                 }
             }
-
-            let mut sync_res = self.sync_now(None, None, None).await?;
-            sync_res.merged = true;
-            sync_res.conflict_count = sync_res.conflict_count.saturating_add(conflict_count);
-            return Ok(sync_res);
+            if let Some(info) = next_local_info {
+                guard.local_info = Some(info);
+            }
         }
+
+        let mut sync_res = self.sync_now_locked(None, None, None).await?;
+        sync_res.merged = true;
+        sync_res.conflict_count = sync_res.conflict_count.saturating_add(conflict_count);
+        Ok(sync_res)
     }
 
     pub async fn set_target(&self, path: &str) -> Result<SessionState, CoreError> {
