@@ -4,15 +4,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use keysmith_core::crypto::KdfConfig;
 use keysmith_core::domain::{
-    AccountProfileResponse, AppSettings, AppSettingsPatch, AppUpdateInfo,
+    AccountMode, AccountProfileResponse, AppSettings, AppSettingsPatch, AppUpdateInfo,
     AttachmentDownloadResult, AuthStatus, ExportResult, FieldPurpose, FieldType,
     GeneratorHistoryEntry, GeneratorOptions, GeneratorResult, GitSshSigningStatus, ImportSummary,
     ItemAttachment, ItemDetail, ItemDraft, ItemFilter, ItemStats, ItemSummary, LocalSnapshotInfo,
-    OrganizationInfo, SendCreateFileInput, SendCreateTextInput, SendItem, SendUpdateInput,
-    ServerCheckResult, SessionPreferencesPatch, SessionState, SshAgentStatus, SshConfigFixResult,
-    SshKeyPair, SyncStateKind, SyncStatus, TotpCode, Vault, WatchtowerFlagsPatch, WatchtowerReport,
+    LocalSyncResult, LocalVaultChangeCredentialsInput, LocalVaultCreateInput, LocalVaultHeaderInfo,
+    LocalVaultOpenInput, LocalVaultProfile, OrganizationInfo, SendCreateFileInput,
+    SendCreateTextInput, SendItem, SendUpdateInput, ServerCheckResult, SessionPreferencesPatch,
+    SessionState, SshAgentStatus, SshConfigFixResult, SshKeyPair, SyncStateKind, SyncStatus,
+    TotpCode, Vault, WatchtowerFlagsPatch, WatchtowerReport,
 };
 use keysmith_core::error::CoreError;
+use keysmith_core::local_vault::schema::LocalItemHistoryEntry;
 use keysmith_core::protocol::check_github_latest_release;
 use keysmith_core::AppCore;
 use serde::Serialize;
@@ -45,6 +48,7 @@ pub struct AppState {
     pub sync_poke: watch::Sender<u64>,
     pub saved_main_logical_size: Mutex<Option<(f64, f64)>>,
     pub main_window_compact: AtomicBool,
+    pub pending_open_path: Mutex<Option<String>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -59,6 +63,7 @@ fn now_epoch_ms() -> u64 {
 pub struct AccountSummaryDto {
     pub id: String,
     pub account_id: String,
+    pub mode: AccountMode,
     pub email: String,
     pub display_name: String,
     pub server_url: String,
@@ -513,6 +518,7 @@ pub async fn account_list(state: State<'_, AppState>) -> Result<Vec<AccountSumma
         .map(|a| AccountSummaryDto {
             account_id: a.id.clone(),
             id: a.id,
+            mode: a.mode,
             email: a.email,
             display_name: a.display_name,
             server_url: a.server_url,
@@ -2449,6 +2455,435 @@ pub async fn app_settings_update(
     }
     let _ = app.emit(EVENT_UI_SETTINGS_CHANGED, &updated);
     Ok(updated)
+}
+
+// --- Local Vault (§9.2 & UI helpers) ---
+
+#[tauri::command]
+pub async fn local_vault_inspect_header(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<LocalVaultHeaderInfo, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.local_vault_inspect_header(&path)).await?
+}
+
+#[tauri::command]
+pub async fn local_vault_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: LocalVaultCreateInput,
+) -> Result<SessionState, CoreError> {
+    crate::ipc_socket::clear_ssh_approval_cache();
+    destroy_floating_windows_and_wipe(&app);
+    let session = state.core.local_vault_create(input).await?;
+    emit_session_state(&app, &session, "local_create");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    emit_data_changed(&app, true, Vec::new(), Vec::new());
+    apply_window_preferences(&app, &session);
+    let _ = update_global_shortcut(&app, &session.quick_access_shortcut);
+    poke_signalr(&state);
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn local_vault_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: LocalVaultOpenInput,
+) -> Result<SessionState, CoreError> {
+    crate::ipc_socket::clear_ssh_approval_cache();
+    destroy_floating_windows_and_wipe(&app);
+    let session = state.core.local_vault_open(input).await?;
+    emit_session_state(&app, &session, "local_open");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    emit_data_changed(&app, true, Vec::new(), Vec::new());
+    apply_window_preferences(&app, &session);
+    let _ = update_global_shortcut(&app, &session.quick_access_shortcut);
+    poke_signalr(&state);
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn local_vault_unlock_biometric(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    custom_reason: Option<String>,
+) -> Result<SessionState, CoreError> {
+    let session = state
+        .core
+        .local_vault_unlock_biometric(vault_id.as_deref(), custom_reason.as_deref())
+        .await?;
+    emit_session_state(&app, &session, "biometric");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    emit_data_changed(&app, true, Vec::new(), Vec::new());
+    apply_window_preferences(&app, &session);
+    let _ = update_global_shortcut(&app, &session.quick_access_shortcut);
+    poke_signalr(&state);
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn local_vault_change_credentials(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: LocalVaultChangeCredentialsInput,
+) -> Result<SessionState, CoreError> {
+    let session = state.core.local_vault_change_credentials(input).await?;
+    emit_session_state(&app, &session, "local_change_credentials");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn local_vault_sync_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remote_password: Option<String>,
+    remote_key_file_path: Option<String>,
+    remote_key_file_bytes_base64: Option<String>,
+) -> Result<LocalSyncResult, CoreError> {
+    let result = state
+        .core
+        .local_vault_sync_now(
+            remote_password,
+            remote_key_file_path,
+            remote_key_file_bytes_base64,
+        )
+        .await?;
+    if result.merged {
+        emit_data_changed(&app, true, Vec::new(), Vec::new());
+    }
+    emit_session_state(&app, &state.core.session_get_state(), "local_sync");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn local_vault_merge_conflict_copies(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    conflict_password: Option<String>,
+    conflict_key_file_path: Option<String>,
+    conflict_key_file_bytes_base64: Option<String>,
+) -> Result<LocalSyncResult, CoreError> {
+    let result = state
+        .core
+        .local_vault_merge_conflict_copies(
+            paths,
+            conflict_password,
+            conflict_key_file_path,
+            conflict_key_file_bytes_base64,
+        )
+        .await?;
+    emit_data_changed(&app, true, Vec::new(), Vec::new());
+    emit_session_state(&app, &state.core.session_get_state(), "local_merge_conflicts");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn local_vault_set_target(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<SessionState, CoreError> {
+    let session = state.core.local_vault_set_target(&path).await?;
+    emit_session_state(&app, &session, "local_set_target");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn local_vault_apply_journal(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LocalSyncResult, CoreError> {
+    let result = state.core.local_vault_apply_journal().await?;
+    if result.merged {
+        emit_data_changed(&app, true, Vec::new(), Vec::new());
+    }
+    emit_session_state(&app, &state.core.session_get_state(), "local_apply_journal");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn local_vault_list_profiles(
+    state: State<'_, AppState>,
+) -> Result<Vec<LocalVaultProfile>, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.local_vault_list_profiles()).await?
+}
+
+#[tauri::command]
+pub async fn local_vault_remove_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: String,
+) -> Result<(), CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.local_vault_remove_profile(&vault_id)).await??;
+    let next_state = state.core.session_get_state();
+    emit_session_state(&app, &next_state, "local_remove_profile");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn local_vault_export_emergency_kit(
+    state: State<'_, AppState>,
+) -> Result<ExportResult, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.local_vault_export_emergency_kit()).await?
+}
+
+#[tauri::command]
+pub async fn local_vault_get_item_history(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<LocalItemHistoryEntry>, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.local_vault_get_item_history(&item_id)).await?
+}
+
+#[tauri::command]
+pub async fn local_vault_list_conflict_copies(
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.local_vault_list_conflict_copies()).await?
+}
+
+#[tauri::command]
+pub async fn local_vault_take_pending_open_path(
+    state: State<'_, AppState>,
+) -> Result<Option<String>, CoreError> {
+    let guard = state
+        .pending_open_path
+        .lock()
+        .map_err(|_| CoreError::Internal("pending_open_path 锁损坏".to_string()))?;
+    let mut guard = guard;
+    Ok(guard.take())
+}
+
+#[tauri::command]
+pub async fn local_vault_pick_file(
+    title: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, CoreError> {
+    run_blocking(move || pick_native_file(title.as_deref(), extensions.as_deref())).await?
+}
+
+#[tauri::command]
+pub async fn local_vault_save_file(
+    title: Option<String>,
+    default_name: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, CoreError> {
+    run_blocking(move || {
+        save_native_file(
+            title.as_deref(),
+            default_name.as_deref(),
+            extensions.as_deref(),
+        )
+    })
+    .await?
+}
+
+fn pick_native_file(
+    title: Option<&str>,
+    extensions: Option<&[String]>,
+) -> Result<Option<String>, CoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = title.unwrap_or("Select File").replace('"', "\\\"");
+        let type_clause = match extensions {
+            Some(exts) if !exts.is_empty() => {
+                let items: Vec<String> = exts
+                    .iter()
+                    .map(|e| format!("\"{}\"", e.trim_start_matches('.').replace('"', "")))
+                    .collect();
+                format!(" of type {{{}}}", items.join(", "))
+            }
+            _ => String::new(),
+        };
+        let script = format!(
+            "POSIX path of (choose file with prompt \"{prompt}\"{type_clause})"
+        );
+        let out = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| CoreError::Internal(format!("打开文件选择对话框失败: {e}")))?;
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(if path.is_empty() { None } else { Some(path) });
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("-128") || err.contains("User canceled") {
+            return Ok(None);
+        }
+        return Err(CoreError::Internal(format!(
+            "文件选择对话框出错: {}",
+            err.trim()
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let filter = build_windows_dialog_filter(extensions);
+        let title_str = title.unwrap_or("Select File").replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{title_str}'; $d.Filter = '{filter}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| CoreError::Internal(format!("打开文件选择对话框失败: {e}")))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if path.is_empty() { None } else { Some(path) });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let title_str = title.unwrap_or("Select File");
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args(["--file-selection", &format!("--title={title_str}")])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if path.is_empty() { None } else { Some(path) });
+            }
+            return Ok(None);
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getopenfilename", ".", "--title", title_str])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if path.is_empty() { None } else { Some(path) });
+            }
+            return Ok(None);
+        }
+        let _ = extensions;
+        Err(CoreError::Validation(
+            "未检测到系统文件选择器 (zenity 或 kdialog)，请直接输入路径".to_string(),
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (title, extensions);
+        Ok(None)
+    }
+}
+
+fn save_native_file(
+    title: Option<&str>,
+    default_name: Option<&str>,
+    extensions: Option<&[String]>,
+) -> Result<Option<String>, CoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = title.unwrap_or("Save File").replace('"', "\\\"");
+        let default_clause = match default_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => format!(" default name \"{}\"", name.replace('"', "")),
+            None => String::new(),
+        };
+        let script = format!(
+            "POSIX path of (choose file name with prompt \"{prompt}\"{default_clause})"
+        );
+        let out = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| CoreError::Internal(format!("打开保存文件对话框失败: {e}")))?;
+        if out.status.success() {
+            let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Some(ext) = extensions.and_then(|e| e.first()) {
+                let clean_ext = ext.trim_start_matches('.');
+                if !clean_ext.is_empty() && !path.is_empty() && !path.ends_with(&format!(".{clean_ext}")) {
+                    path.push('.');
+                    path.push_str(clean_ext);
+                }
+            }
+            return Ok(if path.is_empty() { None } else { Some(path) });
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("-128") || err.contains("User canceled") {
+            return Ok(None);
+        }
+        return Err(CoreError::Internal(format!(
+            "保存文件对话框出错: {}",
+            err.trim()
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let filter = build_windows_dialog_filter(extensions);
+        let title_str = title.unwrap_or("Save File").replace('\'', "''");
+        let name_str = default_name.unwrap_or("vault.keysmith").replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '{title_str}'; $d.FileName = '{name_str}'; $d.Filter = '{filter}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| CoreError::Internal(format!("打开保存文件对话框失败: {e}")))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if path.is_empty() { None } else { Some(path) });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let title_str = title.unwrap_or("Save File");
+        let filename_arg = default_name.unwrap_or("vault.keysmith");
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                &format!("--title={title_str}"),
+                &format!("--filename={filename_arg}"),
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if path.is_empty() { None } else { Some(path) });
+            }
+            return Ok(None);
+        }
+        let _ = extensions;
+        Err(CoreError::Validation(
+            "未检测到系统保存文件选择器 (zenity)，请直接输入路径".to_string(),
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (title, default_name, extensions);
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_dialog_filter(extensions: Option<&[String]>) -> String {
+    match extensions {
+        Some(exts) if !exts.is_empty() => {
+            let patterns: Vec<String> = exts
+                .iter()
+                .map(|e| format!("*.{}", e.trim_start_matches('.')))
+                .collect();
+            let joined = patterns.join(";");
+            format!("Supported Files ({joined})|{joined}|All Files (*.*)|*.*")
+        }
+        _ => "All Files (*.*)|*.*".to_string(),
+    }
 }
 
 #[cfg(test)]

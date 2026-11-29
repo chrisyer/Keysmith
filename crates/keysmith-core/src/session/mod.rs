@@ -1,7 +1,9 @@
 mod backend;
 mod cloud_backend;
+mod local_backend;
 mod working_set;
 
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -12,13 +14,16 @@ use crate::domain::{
     AccountMode, AccountProfileResponse, AccountSummary, AppSettings, AppSettingsPatch,
     AttachmentDownloadResult, ExportResult, GeneratorHistoryEntry, GeneratorOptions,
     GeneratorResult, ImportSummary, ItemAttachment, ItemDetail, ItemDraft, ItemFilter, ItemStats,
-    ItemSummary, LocalSnapshotInfo, OrganizationInfo, SendCreateFileInput, SendCreateTextInput,
-    SendItem, SendUpdateInput, ServerCheckResult, SessionPreferencesPatch, SessionState,
-    SshIdentity, SshKeyPair, SyncStateKind, SyncStatus, TotpCode, Vault, WatchtowerFlagsPatch,
-    WatchtowerReport,
+    ItemSummary, LocalSnapshotInfo, LocalSyncResult, LocalVaultChangeCredentialsInput,
+    LocalVaultCreateInput, LocalVaultHeaderInfo, LocalVaultOpenInput, LocalVaultProfile,
+    OrganizationInfo, SendCreateFileInput, SendCreateTextInput, SendItem, SendUpdateInput,
+    ServerCheckResult, SessionPreferencesPatch, SessionState, SshIdentity, SshKeyPair,
+    SyncStateKind, SyncStatus, TotpCode, Vault, WatchtowerFlagsPatch, WatchtowerReport,
 };
 use crate::error::CoreError;
 use crate::generator::{generate_masked_email, generate_secret};
+use crate::local_vault::io::{LocalFileCoordinator, StdFileCoordinator};
+use crate::local_vault::schema::LocalItemHistoryEntry;
 use crate::protocol::VaultwardenClient;
 use crate::ssh::{ssh_generate_ed25519, ssh_sign_ed25519, ssh_sign_openssh, SshSignatureOutput};
 use crate::storage::{Storage, StoredAccount};
@@ -26,8 +31,9 @@ use crate::totp::{compute_totp, parse_totp_qr_image};
 use crate::traits::{BiometricKeyStore, ClipboardManager};
 use crate::watchtower::check_hibp_breached_sha1_hashes;
 
-use backend::CoreState;
+use backend::{CoreState, LocalSessionPrefs};
 use cloud_backend::{build_session_state, default_unauthenticated_session_state, load_app_settings, CloudBackend};
+use local_backend::{build_local_session_state, LocalBackend};
 
 pub fn localized_biometric_reason(lang: &str, kind: &str) -> &'static str {
     let norm = lang.trim();
@@ -150,6 +156,7 @@ pub struct AppCore {
     clipboard: Arc<dyn ClipboardManager>,
     state: Arc<RwLock<CoreState>>,
     cloud: CloudBackend,
+    local: LocalBackend,
 }
 
 impl AppCore {
@@ -201,10 +208,20 @@ impl AppCore {
             }
         }
 
+        let local_app_data_dir = storage.db_dir().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "keysmith-local-mem-{}",
+                crate::domain::codec::new_uuid()
+            ))
+        });
+
         let state = Arc::new(RwLock::new(CoreState {
             mode: AccountMode::Cloud,
             account,
             local_info: None,
+            local_prefs: LocalSessionPrefs::default(),
+            local_app_data_dir,
+            local_coordinator: Arc::new(StdFileCoordinator),
             unlocked: None,
             sync_status: SyncStatus {
                 state: SyncStateKind::Idle,
@@ -217,12 +234,20 @@ impl AppCore {
             last_server_revision,
         }));
         let sync_lock = Arc::new(AsyncMutex::new(()));
+        let local_sync_lock = Arc::new(AsyncMutex::new(()));
         let cloud = CloudBackend {
             storage: storage.clone(),
             client: client.clone(),
             biometric: Arc::clone(&biometric),
             state: Arc::clone(&state),
             sync_lock,
+        };
+        let local = LocalBackend {
+            storage: storage.clone(),
+            client: client.clone(),
+            biometric: Arc::clone(&biometric),
+            state: Arc::clone(&state),
+            sync_lock: local_sync_lock,
         };
 
         Ok(Self {
@@ -232,7 +257,26 @@ impl AppCore {
             clipboard,
             state,
             cloud,
+            local,
         })
+    }
+
+    pub fn set_local_file_coordinator(&self, coordinator: Arc<dyn LocalFileCoordinator>) {
+        if let Ok(mut guard) = self.write_state() {
+            guard.local_coordinator = coordinator;
+        }
+    }
+
+    pub fn set_local_app_data_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.write_state() {
+            guard.local_app_data_dir = dir;
+        }
+    }
+
+    fn is_local_mode(&self) -> bool {
+        self.read_state()
+            .map(|g| g.mode == AccountMode::Local)
+            .unwrap_or(false)
     }
 
     fn read_state(&self) -> Result<std::sync::RwLockReadGuard<'_, CoreState>, CoreError> {
@@ -269,6 +313,12 @@ impl AppCore {
     }
 
     pub fn is_auto_sync_enabled(&self) -> bool {
+        if self.is_local_mode() {
+            return self
+                .app_settings_get()
+                .map(|s| s.sync_mode != "manual")
+                .unwrap_or(true);
+        }
         self.cloud.is_auto_sync_enabled()
     }
 
@@ -383,7 +433,13 @@ impl AppCore {
     // --- Multi-account ---
 
     pub fn account_list(&self) -> Result<Vec<AccountSummary>, CoreError> {
-        self.cloud.account_list()
+        let mut accounts = self.cloud.account_list()?;
+        if self.is_local_mode() {
+            for acc in &mut accounts {
+                acc.is_active = false;
+            }
+        }
+        Ok(accounts)
     }
 
     pub fn account_switch(&self, account_id: &str) -> Result<SessionState, CoreError> {
@@ -394,7 +450,13 @@ impl AppCore {
 
     pub fn session_get_state(&self) -> SessionState {
         match self.read_state() {
-            Ok(guard) => build_session_state(&guard, self.biometric.is_available()),
+            Ok(guard) => {
+                if guard.mode == AccountMode::Local {
+                    build_local_session_state(&guard, self.biometric.is_available())
+                } else {
+                    build_session_state(&guard, self.biometric.is_available())
+                }
+            }
             Err(_) => default_unauthenticated_session_state(),
         }
     }
@@ -403,6 +465,9 @@ impl AppCore {
         &self,
         patch: SessionPreferencesPatch,
     ) -> Result<SessionState, CoreError> {
+        if self.is_local_mode() {
+            return self.local.session_update_preferences(patch);
+        }
         self.cloud.session_update_preferences(patch)
     }
 
@@ -410,6 +475,9 @@ impl AppCore {
         &self,
         master_password: &str,
     ) -> Result<SessionState, CoreError> {
+        if self.is_local_mode() {
+            return self.local.session_unlock_password(master_password).await;
+        }
         self.cloud.session_unlock_password(master_password).await
     }
 
@@ -421,6 +489,9 @@ impl AppCore {
         &self,
         custom_reason: Option<&str>,
     ) -> Result<SessionState, CoreError> {
+        if self.is_local_mode() {
+            return self.local.unlock_biometric(None, custom_reason).await;
+        }
         self.cloud
             .session_unlock_biometric_with_reason(custom_reason)
             .await
@@ -474,7 +545,7 @@ impl AppCore {
                 return Err(CoreError::InvalidState("Vault is locked".to_string()));
             }
             if guard.mode == AccountMode::Local {
-                false
+                guard.local_prefs.biometric_enabled
             } else {
                 let acc = guard
                     .account
@@ -525,11 +596,15 @@ impl AppCore {
         if guard.unlocked.is_none() {
             return Ok(false);
         }
-        let mins = guard
-            .account
-            .as_ref()
-            .map(|a| a.auto_lock_minutes)
-            .unwrap_or(15);
+        let mins = if guard.mode == AccountMode::Local {
+            guard.local_prefs.auto_lock_minutes
+        } else {
+            guard
+                .account
+                .as_ref()
+                .map(|a| a.auto_lock_minutes)
+                .unwrap_or(15)
+        };
         if mins == 0 {
             return Ok(false);
         }
@@ -557,18 +632,30 @@ impl AppCore {
         color: Option<&str>,
         icon: Option<&str>,
     ) -> Result<Vault, CoreError> {
+        if self.is_local_mode() {
+            return self.local.vault_create(name, color, icon);
+        }
         self.cloud.vault_create(name, color, icon).await
     }
 
     pub async fn vault_rename(&self, id: &str, name: &str) -> Result<Vault, CoreError> {
+        if self.is_local_mode() {
+            return self.local.vault_rename(id, name);
+        }
         self.cloud.vault_rename(id, name).await
     }
 
     pub async fn vault_set_travel_safe(&self, id: &str, travel_safe: bool) -> Result<Vault, CoreError> {
+        if self.is_local_mode() {
+            return self.local.vault_set_travel_safe(id, travel_safe);
+        }
         self.cloud.vault_set_travel_safe(id, travel_safe).await
     }
 
     pub async fn vault_delete(&self, id: &str) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return self.local.vault_delete(id);
+        }
         self.cloud.vault_delete(id).await
     }
 
@@ -602,14 +689,23 @@ impl AppCore {
     }
 
     pub async fn item_create(&self, draft: ItemDraft) -> Result<ItemDetail, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_create(draft);
+        }
         self.cloud.item_create(draft).await
     }
 
     pub async fn item_update(&self, id: &str, draft: ItemDraft) -> Result<ItemDetail, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_update(id, draft);
+        }
         self.cloud.item_update(id, draft).await
     }
 
     pub async fn item_duplicate(&self, id: &str) -> Result<ItemDetail, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_duplicate(id);
+        }
         self.cloud.item_duplicate(id).await
     }
 
@@ -618,6 +714,9 @@ impl AppCore {
         id: &str,
         archived: bool,
     ) -> Result<ItemDetail, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_set_archived(id, archived);
+        }
         self.cloud.item_set_archived(id, archived).await
     }
 
@@ -626,14 +725,23 @@ impl AppCore {
         ids: &[String],
         target_vault_id: &str,
     ) -> Result<usize, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_move_vault(ids, target_vault_id);
+        }
         self.cloud.item_move_vault(ids, target_vault_id).await
     }
 
     pub async fn item_batch_trash(&self, ids: &[String]) -> Result<usize, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_batch_trash(ids);
+        }
         self.cloud.item_batch_trash(ids).await
     }
 
     pub async fn item_batch_add_tag(&self, ids: &[String], tag: &str) -> Result<usize, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_batch_add_tag(ids, tag);
+        }
         self.cloud.item_batch_add_tag(ids, tag).await
     }
 
@@ -642,6 +750,9 @@ impl AppCore {
         id: &str,
         patch: WatchtowerFlagsPatch,
     ) -> Result<ItemDetail, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_update_watchtower_flags(id, patch);
+        }
         self.cloud.item_update_watchtower_flags(id, patch).await
     }
 
@@ -650,26 +761,44 @@ impl AppCore {
         id: &str,
         favorite: bool,
     ) -> Result<ItemDetail, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_toggle_favorite(id, favorite);
+        }
         self.cloud.item_toggle_favorite(id, favorite).await
     }
 
     pub async fn item_trash(&self, id: &str) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_trash(id);
+        }
         self.cloud.item_trash(id).await
     }
 
     pub async fn item_restore(&self, id: &str) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_restore(id);
+        }
         self.cloud.item_restore(id).await
     }
 
     pub async fn item_delete_permanent(&self, id: &str) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_delete_permanent(id);
+        }
         self.cloud.item_delete_permanent(id).await
     }
 
     pub async fn item_empty_trash(&self) -> Result<usize, CoreError> {
+        if self.is_local_mode() {
+            return self.local.item_empty_trash();
+        }
         self.cloud.item_empty_trash().await
     }
 
     pub async fn purge_expired_trash(&self) -> Result<usize, CoreError> {
+        if self.is_local_mode() {
+            return self.local.purge_expired_trash();
+        }
         self.cloud.purge_expired_trash().await
     }
 
@@ -728,6 +857,9 @@ impl AppCore {
     }
 
     pub fn generator_history_list(&self) -> Result<Vec<GeneratorHistoryEntry>, CoreError> {
+        if self.is_local_mode() {
+            return self.local.generator_history_list();
+        }
         self.cloud.generator_history_list()
     }
 
@@ -738,11 +870,19 @@ impl AppCore {
         entropy_bits: u32,
         source: Option<&str>,
     ) -> Result<GeneratorHistoryEntry, CoreError> {
+        if self.is_local_mode() {
+            return self
+                .local
+                .generator_history_record(value, mode, entropy_bits, source);
+        }
         self.cloud
             .generator_history_record(value, mode, entropy_bits, source)
     }
 
     pub fn generator_history_clear(&self) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return self.local.generator_history_clear();
+        }
         self.cloud.generator_history_clear()
     }
 
@@ -754,6 +894,11 @@ impl AppCore {
         file_name: &str,
         data_base64: &str,
     ) -> Result<ItemAttachment, CoreError> {
+        if self.is_local_mode() {
+            return self
+                .local
+                .attachment_upload(item_id, file_name, data_base64);
+        }
         self.cloud
             .attachment_upload(item_id, file_name, data_base64)
             .await
@@ -764,6 +909,9 @@ impl AppCore {
         item_id: &str,
         attachment_id: &str,
     ) -> Result<AttachmentDownloadResult, CoreError> {
+        if self.is_local_mode() {
+            return self.local.attachment_download(item_id, attachment_id);
+        }
         self.cloud
             .attachment_download(item_id, attachment_id)
             .await
@@ -774,6 +922,9 @@ impl AppCore {
         item_id: &str,
         attachment_id: &str,
     ) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return self.local.attachment_delete(item_id, attachment_id);
+        }
         self.cloud.attachment_delete(item_id, attachment_id).await
     }
 
@@ -812,6 +963,9 @@ impl AppCore {
     // --- Favicon ---
 
     pub async fn favicon_fetch(&self, host: &str) -> Result<Option<String>, CoreError> {
+        if self.is_local_mode() {
+            return self.local.favicon_fetch(host).await;
+        }
         self.cloud.favicon_fetch(host).await
     }
 
@@ -836,6 +990,15 @@ impl AppCore {
         target_vault_id: Option<&str>,
         import_passphrase: Option<&str>,
     ) -> Result<ImportSummary, CoreError> {
+        if self.is_local_mode() {
+            return self.local.vault_import_with_passphrase(
+                format,
+                data,
+                is_base64,
+                target_vault_id,
+                import_passphrase,
+            );
+        }
         self.cloud
             .vault_import_with_passphrase(
                 format,
@@ -848,24 +1011,39 @@ impl AppCore {
     }
 
     pub fn vault_export_emergency_kit(&self) -> Result<ExportResult, CoreError> {
+        if self.is_local_mode() {
+            return self.local.export_emergency_kit();
+        }
         self.cloud.vault_export_emergency_kit()
     }
 
     // --- Local Encrypted Snapshots ---
 
     pub fn snapshot_list(&self) -> Result<Vec<LocalSnapshotInfo>, CoreError> {
+        if self.is_local_mode() {
+            return self.local.snapshot_list();
+        }
         self.cloud.snapshot_list()
     }
 
     pub fn snapshot_create(&self) -> Result<LocalSnapshotInfo, CoreError> {
+        if self.is_local_mode() {
+            return self.local.snapshot_create();
+        }
         self.cloud.snapshot_create()
     }
 
     pub async fn snapshot_restore(&self, snapshot_id: &str) -> Result<ImportSummary, CoreError> {
+        if self.is_local_mode() {
+            return self.local.snapshot_restore(snapshot_id);
+        }
         self.cloud.snapshot_restore(snapshot_id).await
     }
 
     pub fn snapshot_delete(&self, snapshot_id: &str) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return self.local.snapshot_delete(snapshot_id);
+        }
         self.cloud.snapshot_delete(snapshot_id)
     }
 
@@ -890,6 +1068,12 @@ impl AppCore {
         master_password: &str,
         export_passphrase: Option<&str>,
     ) -> Result<ExportResult, CoreError> {
+        if self.is_local_mode() {
+            return self
+                .local
+                .vault_export(format, master_password, export_passphrase)
+                .await;
+        }
         self.cloud
             .vault_export(format, master_password, export_passphrase)
             .await
@@ -934,11 +1118,15 @@ impl AppCore {
     ) -> Result<(), CoreError> {
         let clear_after = {
             let guard = self.read_state()?;
-            guard
-                .account
-                .as_ref()
-                .map(|a| a.clipboard_clear_seconds)
-                .unwrap_or(30)
+            if guard.mode == AccountMode::Local {
+                guard.local_prefs.clipboard_clear_seconds
+            } else {
+                guard
+                    .account
+                    .as_ref()
+                    .map(|a| a.clipboard_clear_seconds)
+                    .unwrap_or(30)
+            }
         };
         self.clipboard
             .copy_secret(text, label, is_sensitive, clear_after)
@@ -1165,6 +1353,107 @@ impl AppCore {
     pub fn checkpoint_storage(&self) -> Result<(), CoreError> {
         self.storage.wal_checkpoint()
     }
+
+    // --- Local Vault (§9.2) ---
+
+    pub fn local_vault_inspect_header(
+        &self,
+        path: &str,
+    ) -> Result<LocalVaultHeaderInfo, CoreError> {
+        self.local.inspect_header(path)
+    }
+
+    pub async fn local_vault_create(
+        &self,
+        input: LocalVaultCreateInput,
+    ) -> Result<SessionState, CoreError> {
+        self.local.create(input).await
+    }
+
+    pub async fn local_vault_open(
+        &self,
+        input: LocalVaultOpenInput,
+    ) -> Result<SessionState, CoreError> {
+        self.local.open(input).await
+    }
+
+    pub async fn local_vault_unlock_biometric(
+        &self,
+        vault_id: Option<&str>,
+        custom_reason: Option<&str>,
+    ) -> Result<SessionState, CoreError> {
+        self.local.unlock_biometric(vault_id, custom_reason).await
+    }
+
+    pub async fn local_vault_change_credentials(
+        &self,
+        input: LocalVaultChangeCredentialsInput,
+    ) -> Result<SessionState, CoreError> {
+        self.local.change_credentials(input).await
+    }
+
+    pub async fn local_vault_sync_now(
+        &self,
+        remote_password: Option<String>,
+        remote_key_file_path: Option<String>,
+        remote_key_file_bytes_base64: Option<String>,
+    ) -> Result<LocalSyncResult, CoreError> {
+        self.local
+            .sync_now(
+                remote_password,
+                remote_key_file_path,
+                remote_key_file_bytes_base64,
+            )
+            .await
+    }
+
+    pub async fn local_vault_merge_conflict_copies(
+        &self,
+        paths: Vec<String>,
+        conflict_password: Option<String>,
+        conflict_key_file_path: Option<String>,
+        conflict_key_file_bytes_base64: Option<String>,
+    ) -> Result<LocalSyncResult, CoreError> {
+        self.local
+            .merge_conflict_copies(
+                paths,
+                conflict_password,
+                conflict_key_file_path,
+                conflict_key_file_bytes_base64,
+            )
+            .await
+    }
+
+    pub async fn local_vault_set_target(&self, path: &str) -> Result<SessionState, CoreError> {
+        self.local.set_target(path).await
+    }
+
+    pub async fn local_vault_apply_journal(&self) -> Result<LocalSyncResult, CoreError> {
+        self.local.apply_journal().await
+    }
+
+    pub fn local_vault_list_profiles(&self) -> Result<Vec<LocalVaultProfile>, CoreError> {
+        self.local.list_profiles()
+    }
+
+    pub fn local_vault_remove_profile(&self, vault_id: &str) -> Result<(), CoreError> {
+        self.local.remove_profile(vault_id)
+    }
+
+    pub fn local_vault_export_emergency_kit(&self) -> Result<ExportResult, CoreError> {
+        self.local.export_emergency_kit()
+    }
+
+    pub fn local_vault_get_item_history(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<LocalItemHistoryEntry>, CoreError> {
+        self.local.get_item_history(item_id)
+    }
+
+    pub fn local_vault_list_conflict_copies(&self) -> Result<Vec<String>, CoreError> {
+        self.local.list_conflict_copies()
+    }
 }
 
 #[cfg(test)]
@@ -1260,9 +1549,46 @@ mod tests {
         let mut guard = core.write_state().unwrap();
         guard.mode = AccountMode::Local;
         guard.local_info = Some(local_info.clone());
+        let dummy_doc = crate::local_vault::schema::LocalVaultDocument::new(
+            local_info.vault_id.clone(),
+            local_info.display_name.clone(),
+            "2026-11-29T00:00:00.000Z",
+        );
+        let dummy_kdf = crate::local_vault::crypto::LocalKdfParams::new_random(1, 16, 1).unwrap();
+        let dummy_km = crate::local_vault::crypto::LocalTransformedKey::from_bytes(&[7u8; 32]).unwrap();
+        let dummy_vault_id =
+            crate::local_vault::format::parse_vault_id_str(&local_info.vault_id).unwrap();
+        let dummy_bytes = crate::local_vault::format::encode_ksl1(
+            dummy_vault_id,
+            crate::local_vault::format::FORMAT_MINOR_V1_0,
+            crate::local_vault::format::CompressionAlgorithm::Gzip,
+            false,
+            &dummy_kdf,
+            &dummy_km,
+            &dummy_doc.to_json_bytes().unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let dummy_header =
+            crate::local_vault::format::inspect_header_reader(dummy_bytes.as_slice()).unwrap();
         guard.unlocked = Some(UnlockedMemory {
             working,
-            backend: BackendState::Local(LocalState { info: local_info }),
+            backend: BackendState::Local(LocalState {
+                info: local_info,
+                vault_id_bytes: dummy_vault_id,
+                km: dummy_km,
+                outer_header: dummy_header,
+                document: dummy_doc,
+                attachments: Vec::new(),
+                unknown_attachments: Vec::new(),
+                target_path: std::path::PathBuf::from("/tmp/personal.keysmith"),
+                last_target_sha256: None,
+                pending_push: false,
+                pending_conflict_copies: Vec::new(),
+                needs_password: false,
+                device_label: "Test".to_string(),
+            }),
         });
         drop(guard);
         core
@@ -1494,5 +1820,207 @@ mod tests {
             auto_lock_minutes: None,
             clipboard_clear_seconds: None,
         };
+    }
+
+    struct MemBiometricStore {
+        keys: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+    impl MemBiometricStore {
+        fn new() -> Self {
+            Self {
+                keys: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+    }
+    impl BiometricKeyStore for MemBiometricStore {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn save_unlock_key(&self, account_id: &str, key: &[u8]) -> Result<(), CoreError> {
+            self.keys
+                .lock()
+                .unwrap()
+                .insert(account_id.to_string(), key.to_vec());
+            Ok(())
+        }
+        fn load_unlock_key(
+            &self,
+            account_id: &str,
+            _reason: &str,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, CoreError> {
+            self.keys
+                .lock()
+                .unwrap()
+                .get(account_id)
+                .cloned()
+                .map(zeroize::Zeroizing::new)
+                .ok_or_else(|| CoreError::Biometric("not found".to_string()))
+        }
+        fn delete_unlock_key(&self, account_id: &str) -> Result<(), CoreError> {
+            self.keys.lock().unwrap().remove(account_id);
+            Ok(())
+        }
+        fn verify_user(&self, _reason: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn local_vault_app_core_crud_travel_mode_biometric_attachments_and_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "keysmith-appcore-local-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_dir = dir.join("app_data");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let target = dir.join("vaults").join("primary.keysmith");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let bio = Arc::new(MemBiometricStore::new());
+        let storage = Storage::open(&app_dir.join("keysmith.db")).unwrap();
+        let core = AppCore::with_storage(
+            storage,
+            Arc::clone(&bio) as Arc<dyn BiometricKeyStore>,
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+
+        // 1. Create local vault
+        let session = core
+            .local_vault_create(LocalVaultCreateInput {
+                target_path: target.to_string_lossy().to_string(),
+                name: "Local Primary".to_string(),
+                master_password: "local-master-password".to_string(),
+                key_file_path: None,
+                generate_key_file_path: None,
+                kdf_iterations: Some(1),
+                kdf_memory_mib: Some(16),
+                kdf_parallelism: Some(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.mode, AccountMode::Local);
+        assert_eq!(session.status, crate::domain::AuthStatus::Unlocked);
+        assert!(!session.favicon_enabled);
+        let vault_id_hex = session.local.as_ref().unwrap().vault_id.clone();
+
+        // §2.5 Favicon fetching is OFF by default in local mode
+        assert_eq!(core.favicon_fetch("github.com").await.unwrap(), None);
+
+        // 2. Category B: Create a second vault (not travel-safe) and items in both vaults
+        let secret_vault = core
+            .vault_create("Private Vault", Some("#111111"), Some("lock"))
+            .await
+            .unwrap();
+        assert!(!secret_vault.travel_safe);
+
+        let safe_item = core
+            .item_create(ItemDraft {
+                vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+                title: "Public Travel Item".to_string(),
+                category: ItemCategory::Login,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hidden_item = core
+            .item_create(ItemDraft {
+                vault_id: secret_vault.id.clone(),
+                title: "Hidden Secret Item".to_string(),
+                category: ItemCategory::Login,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Attachment upload/download & generator history
+        let att = core
+            .attachment_upload(&safe_item.id, "note.txt", &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"hello attachment"))
+            .await
+            .unwrap();
+        let dl = core.attachment_download(&safe_item.id, &att.id).await.unwrap();
+        assert_eq!(dl.file_name, "note.txt");
+        core.generator_history_record("GenPass!123", "password", 72, Some("test"))
+            .unwrap();
+        assert_eq!(core.generator_history_list().unwrap().len(), 1);
+
+        // Emergency Kit PDF works in local mode
+        let kit = core.vault_export_emergency_kit().unwrap();
+        assert!(kit.file_name.ends_with(".pdf"));
+        let kit_bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &kit.content).unwrap();
+        assert!(kit_bytes.starts_with(b"%PDF-1.4"));
+
+        // 3. §2.2.4 Travel mode acts strictly as a view filter; saving in travel mode preserves hidden items on disk!
+        let travel_session = core
+            .session_update_preferences(crate::domain::SessionPreferencesPatch {
+                travel_mode: Some(true),
+                biometric_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(travel_session.travel_mode);
+        assert!(travel_session.biometric_enabled);
+        assert_eq!(core.vault_list().unwrap().len(), 1);
+        assert_eq!(core.item_list(ItemFilter::default()).unwrap().len(), 1);
+        assert!(core.item_get(&hidden_item.id).unwrap().is_none());
+
+        // Edit the visible item while travel mode is ON and sync to target
+        let mut edit_draft = safe_item.to_draft();
+        edit_draft.title = "Updated Travel Item".to_string();
+        core.item_update(&safe_item.id, edit_draft).await.unwrap();
+        assert_eq!(
+            core.local_vault_get_item_history(&safe_item.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        let sync_res = core.local_vault_sync_now(None, None, None).await.unwrap();
+        assert_eq!(sync_res.sync_state, LocalSyncState::Synced);
+
+        // Verify biometric key stored under local:<vaultIdHex> is 32 bytes (not 64!)
+        let stored_bio_key = bio
+            .keys
+            .lock()
+            .unwrap()
+            .get(&format!("local:{vault_id_hex}"))
+            .cloned()
+            .unwrap();
+        assert_eq!(stored_bio_key.len(), 32);
+
+        // Turn travel mode off -> hidden item is still there!
+        core.session_update_preferences(crate::domain::SessionPreferencesPatch {
+            travel_mode: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(core.vault_list().unwrap().len(), 2);
+        assert!(core.item_get(&hidden_item.id).unwrap().is_some());
+
+        // 4. Lock & unlock via biometric (32B Km) -> hidden item intact from disk!
+        core.session_lock("manual").unwrap();
+        assert_eq!(
+            core.session_get_state().status,
+            crate::domain::AuthStatus::Locked
+        );
+        let bio_unlocked = core
+            .local_vault_unlock_biometric(Some(&vault_id_hex), None)
+            .await
+            .unwrap();
+        assert_eq!(bio_unlocked.status, crate::domain::AuthStatus::Unlocked);
+        assert!(core.item_get(&hidden_item.id).unwrap().is_some());
+
+        // 5. Inspect header & remove profile (keeps target file intact!)
+        let hdr = core
+            .local_vault_inspect_header(&target.to_string_lossy())
+            .unwrap();
+        assert_eq!(hdr.vault_id, vault_id_hex);
+        assert_eq!(core.local_vault_list_profiles().unwrap().len(), 1);
+        core.local_vault_remove_profile(&vault_id_hex).unwrap();
+        assert!(core.local_vault_list_profiles().unwrap().is_empty());
+        assert!(target.exists(), "removing profile must never delete sync target");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

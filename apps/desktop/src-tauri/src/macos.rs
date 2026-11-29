@@ -170,7 +170,8 @@ impl ClipboardManager for MacosClipboard {
     }
 }
 
-/// macOS Keychain + LocalAuthentication (Touch ID) store for the 64-byte `UserSymmetricKey`.
+/// macOS Keychain + LocalAuthentication (Touch ID) store for unlock keys
+/// (64-byte `UserSymmetricKey` for Cloud accounts and 32-byte `Km` for Local vaults).
 #[derive(Debug, Default)]
 pub struct MacosBiometricKeyStore {
     allow_login_keychain_fallback: AtomicBool,

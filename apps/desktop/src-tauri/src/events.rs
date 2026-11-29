@@ -15,6 +15,7 @@ pub const EVENT_UI_NEW_ITEM: &str = "ui:new_item";
 pub const EVENT_UI_FOCUS_SEARCH: &str = "ui:focus_search";
 pub const EVENT_UI_SYNC_VAULT: &str = "ui:sync_vault";
 pub const EVENT_UI_WINDOW_SHOWN: &str = "ui:window_shown";
+pub const EVENT_UI_OPEN_LOCAL_VAULT: &str = "ui:open_local_vault";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,4 +64,10 @@ pub struct UiFocusItemPayload {
 #[serde(rename_all = "camelCase")]
 pub struct UiOpenAboutPayload {
     pub check_updates: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiOpenLocalVaultPayload {
+    pub path: String,
 }
