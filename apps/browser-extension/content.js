@@ -554,8 +554,8 @@
     if (!target) {
       return { ok: false, error: t('errNoMatchedAuth') };
     }
-    markProgrammaticFill(target);
     setNativeValue(target, username);
+    rememberStepUsername(username);
     return { ok: true, filled: 1 };
   }
 
@@ -571,9 +571,9 @@
       return { ok: false, error: t('errNoPasswordInput') };
     }
     for (const pwInput of candidates) {
-      markProgrammaticFill(pwInput);
       setNativeValue(pwInput, password);
     }
+    recordTypedCredential(candidates[0]);
     return { ok: true, filled: candidates.length };
   }
 
@@ -2002,16 +2002,12 @@
       type: 'CHECK_LOGIN_SAVE',
       url: creds.url,
       origin: creds.origin,
+      title: creds.title,
       username: creds.username,
       password: creds.password
     });
 
     if (check?.ok && check.result?.shouldPrompt) {
-      await sendMsg({
-        type: 'PENDING_SAVE_SET',
-        origin: creds.origin,
-        payload: { info: check.result, creds }
-      });
       showSaveLoginBanner(check.result, creds);
     }
   }
@@ -2983,11 +2979,19 @@
           }
         }
 
+        const AUTH_SUBMIT_LABEL_RE =
+          /log.?in|sign.?in|sign.?up|register|create|continue|next|join|get.?started|submit|继续|下一步|登录|注册|创建|提交/i;
         const btn = e.target?.closest?.(
-          'button[type="submit"], input[type="submit"], button:not([type])'
+          'button[type="submit"], input[type="submit"], button:not([type]), button[type="button"], [role="button"]'
         );
-        if (btn && (btn.form || /log.?in|sign.?in|submit|继续|登录|注册|提交/i.test(btn.textContent || btn.value || ''))) {
-          setTimeout(() => handleFormSubmitTrigger(btn), 40);
+        if (btn) {
+          const isFormSubmit =
+            Boolean(btn.form) &&
+            btn.matches('button[type="submit"], input[type="submit"], button:not([type])');
+          const btnLabel = (btn.textContent || btn.value || btn.getAttribute?.('aria-label') || '').trim();
+          if (isFormSubmit || AUTH_SUBMIT_LABEL_RE.test(btnLabel)) {
+            setTimeout(() => handleFormSubmitTrigger(btn), 40);
+          }
         }
         if (
           activeDropdownInput &&

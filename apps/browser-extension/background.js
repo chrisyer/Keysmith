@@ -763,13 +763,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ connected: true, ok: true, result: { shouldPrompt: false, reason: 'never_save' } });
           break;
         }
-        sendResponse(
-          await rpcRaw('check_login_save', {
-            url: message.url || '',
-            username: message.username || '',
-            password: message.password || ''
-          })
-        );
+        const checkRes = await rpcRaw('check_login_save', {
+          url: message.url || '',
+          username: message.username || '',
+          password: message.password || ''
+        });
+        if (checkRes?.ok && checkRes.result?.shouldPrompt && origin && message.password) {
+          try {
+            await chrome.storage.session.set({
+              [`pendingSave:${origin}`]: {
+                info: checkRes.result,
+                creds: {
+                  url: message.url || origin,
+                  origin,
+                  title: message.title || '',
+                  username: message.username || '',
+                  password: message.password
+                },
+                savedAt: Date.now()
+              }
+            });
+          } catch {
+            // Ignore session storage errors
+          }
+        }
+        sendResponse(checkRes);
         break;
       }
       case 'SAVE_LOGIN': {
