@@ -31,8 +31,8 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::importers::{
-    build_export_content, decrypt_and_parse_keysmith_bundle, generate_emergency_kit_pdf,
-    parse_import_payload_with_options, EmergencyKitInput,
+    build_export_content, build_export_content_with_options, decrypt_and_parse_keysmith_bundle,
+    generate_emergency_kit_pdf, parse_import_payload_with_options, EmergencyKitInput,
 };
 use crate::protocol::{
     validate_favicon_host, CipherDto, CollectionDto, FolderDto, OrganizationDto,
@@ -4058,6 +4058,7 @@ impl CloudBackend {
         target_vault_id: Option<&str>,
         import_passphrase: Option<&str>,
         import_key_file_bytes: Option<&[u8]>,
+        selected_indices: Option<&[usize]>,
     ) -> Result<ImportSummary, CoreError> {
         let usk = {
             let guard = self.read_state()?;
@@ -4077,6 +4078,34 @@ impl CloudBackend {
             import_key_file_bytes,
             Some(&usk),
         )?;
+
+        let (selected_items, referenced_vaults): (Vec<(Option<String>, ItemDraft)>, Option<HashSet<String>>) =
+            if let Some(indices) = selected_indices {
+                if indices.is_empty() {
+                    return Err(CoreError::Validation("请至少选择一个要导入的条目".to_string()));
+                }
+                let index_set: HashSet<usize> = indices.iter().copied().collect();
+                let filtered: Vec<(Option<String>, ItemDraft)> = parsed
+                    .items
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, _)| index_set.contains(idx))
+                    .map(|(_, entry)| entry)
+                    .collect();
+                if filtered.is_empty() {
+                    return Err(CoreError::Validation(
+                        "所选条目无效，请重新解析文件".to_string(),
+                    ));
+                }
+                let refs: HashSet<String> = filtered
+                    .iter()
+                    .filter_map(|(v, _)| v.as_ref().map(|s| s.to_lowercase()))
+                    .collect();
+                (filtered, Some(refs))
+            } else {
+                (parsed.items, None)
+            };
+
         let mut vault_name_to_id: HashMap<String, String> = {
             let guard = self.read_state()?;
             guard
@@ -4096,6 +4125,11 @@ impl CloudBackend {
         if target_vault_id.is_none() {
             for vname in parsed.vaults {
                 let key = vname.to_lowercase();
+                if let Some(ref refs) = referenced_vaults {
+                    if !refs.contains(&key) {
+                        continue;
+                    }
+                }
                 if !vault_name_to_id.contains_key(&key) {
                     if let Ok(created) = self.vault_create(&vname, None, None).await {
                         vault_name_to_id.insert(key, created.id);
@@ -4109,7 +4143,7 @@ impl CloudBackend {
         let mut skipped_items = parsed.skipped_items;
         let mut warnings = parsed.warnings;
 
-        for (opt_vname, mut draft) in parsed.items {
+        for (opt_vname, mut draft) in selected_items {
             draft.vault_id = if let Some(tid) = target_vault_id {
                 tid.to_string()
             } else if let Some(vn) = opt_vname {
@@ -4177,11 +4211,13 @@ impl CloudBackend {
         })
     }
 
-    pub async fn vault_export(
+    pub async fn vault_export_with_options(
         &self,
         format: &str,
         master_password: &str,
         export_passphrase: Option<&str>,
+        vault_ids: Option<Vec<String>>,
+        export_key_file_bytes: Option<Vec<u8>>,
     ) -> Result<ExportResult, CoreError> {
         if master_password.is_empty() {
             return Err(CoreError::Validation(
@@ -4224,14 +4260,23 @@ impl CloudBackend {
             unprotect_user_symmetric_key(&protected, &smk)
                 .map_err(|_| CoreError::auth("主密码校验失败，无法导出"))?;
             let kdbx_fallback = if fmt.trim().eq_ignore_ascii_case("kdbx") {
-                pass_owned
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or(Some(pw_owned.as_str()))
+                match pass_owned.as_deref().filter(|s| !s.is_empty()) {
+                    Some(p) => Some(p),
+                    None if export_key_file_bytes.as_deref().is_some_and(|b| !b.is_empty()) => None,
+                    None => Some(pw_owned.as_str()),
+                }
             } else {
                 pass_owned.as_deref()
             };
-            build_export_content(&fmt, &vaults, &items, &usk, kdbx_fallback)
+            build_export_content_with_options(
+                &fmt,
+                &vaults,
+                &items,
+                &usk,
+                kdbx_fallback,
+                export_key_file_bytes.as_deref(),
+                vault_ids.as_deref(),
+            )
         })
         .await
         .map_err(|e| CoreError::Internal(format!("导出任务执行失败: {e}")))??;

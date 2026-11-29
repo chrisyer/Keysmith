@@ -1212,6 +1212,7 @@ pub fn run() {
             commands::vault_rename,
             commands::vault_delete,
             commands::vault_set_travel_safe,
+            commands::vault_import_preview,
             commands::vault_import,
             commands::vault_export,
             commands::vault_export_emergency_kit,

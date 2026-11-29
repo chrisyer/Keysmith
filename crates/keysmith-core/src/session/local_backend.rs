@@ -20,9 +20,9 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::importers::emergency_kit::{generate_local_emergency_kit_pdf, LocalEmergencyKitInput};
-use crate::importers::{build_export_content, parse_import_payload_with_options};
+use crate::importers::{build_export_content_with_options, parse_import_payload_with_options};
 use crate::local_vault::crypto::{
-    derive_local_transformed_key, local_vault_error, LocalTransformedKey,
+    derive_local_transformed_key, local_vault_error, parse_key_file_bytes, LocalTransformedKey,
 };
 use crate::local_vault::format::{
     decode_ksl1_bytes, inspect_header_reader, LocalVaultAuth,
@@ -2459,6 +2459,7 @@ impl LocalBackend {
         target_vault_id: Option<&str>,
         import_passphrase: Option<&str>,
         import_key_file_bytes: Option<&[u8]>,
+        selected_indices: Option<&[usize]>,
     ) -> Result<ImportSummary, CoreError> {
         {
             let guard = self.read_state()?;
@@ -2475,6 +2476,33 @@ impl LocalBackend {
             import_key_file_bytes,
             None,
         )?;
+
+        let (selected_items, referenced_vaults): (Vec<(Option<String>, ItemDraft)>, Option<HashSet<String>>) =
+            if let Some(indices) = selected_indices {
+                if indices.is_empty() {
+                    return Err(CoreError::Validation("请至少选择一个要导入的条目".to_string()));
+                }
+                let index_set: HashSet<usize> = indices.iter().copied().collect();
+                let filtered: Vec<(Option<String>, ItemDraft)> = parsed
+                    .items
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, _)| index_set.contains(idx))
+                    .map(|(_, entry)| entry)
+                    .collect();
+                if filtered.is_empty() {
+                    return Err(CoreError::Validation(
+                        "所选条目无效，请重新解析文件".to_string(),
+                    ));
+                }
+                let refs: HashSet<String> = filtered
+                    .iter()
+                    .filter_map(|(v, _)| v.as_ref().map(|s| s.to_lowercase()))
+                    .collect();
+                (filtered, Some(refs))
+            } else {
+                (parsed.items, None)
+            };
 
         let mut vault_name_to_id: std::collections::HashMap<String, String> = {
             let guard = self.read_state()?;
@@ -2496,6 +2524,11 @@ impl LocalBackend {
         if target_vault_id.is_none() {
             for vname in parsed.vaults {
                 let key = vname.to_lowercase();
+                if let Some(ref refs) = referenced_vaults {
+                    if !refs.contains(&key) {
+                        continue;
+                    }
+                }
                 if !vault_name_to_id.contains_key(&key) {
                     if let Ok(created) = self.vault_create(&vname, None, None) {
                         vault_name_to_id.insert(key, created.id);
@@ -2509,7 +2542,7 @@ impl LocalBackend {
         let mut skipped_items = parsed.skipped_items;
         let mut warnings = parsed.warnings;
 
-        for (opt_vname, mut draft) in parsed.items {
+        for (opt_vname, mut draft) in selected_items {
             draft.vault_id = if let Some(tid) = target_vault_id {
                 tid.to_string()
             } else if let Some(vn) = opt_vname {
@@ -2538,11 +2571,14 @@ impl LocalBackend {
         })
     }
 
-    pub async fn vault_export(
+    pub async fn vault_export_with_options(
         &self,
         format: &str,
         master_password: &str,
         export_passphrase: Option<&str>,
+        vault_ids: Option<Vec<String>>,
+        verify_key_file_bytes: Option<Vec<u8>>,
+        export_key_file_bytes: Option<Vec<u8>>,
     ) -> Result<ExportResult, CoreError> {
         if master_password.is_empty() {
             return Err(CoreError::Validation(
@@ -2567,28 +2603,56 @@ impl LocalBackend {
 
         let pw_owned = master_password.to_string();
         let fmt = format.to_string();
-        let pass_owned = export_passphrase
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(master_password.to_string()));
+        let is_kdbx = fmt.trim().eq_ignore_ascii_case("kdbx");
+        let pass_owned = if is_kdbx {
+            match export_passphrase.filter(|s| !s.is_empty()) {
+                Some(p) => Some(p.to_string()),
+                None if export_key_file_bytes.as_deref().is_some_and(|b| !b.is_empty()) => None,
+                None => Some(master_password.to_string()),
+            }
+        } else {
+            export_passphrase
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(master_password.to_string()))
+        };
 
         let (file_name, content) = tokio::task::spawn_blocking(move || {
-            if outer_header.requires_key_file {
-                return Err(local_vault_error(
-                    LocalVaultErrorCode::KeyFileRequired,
-                    "该本地库启用了密钥文件保护，无法仅凭主密码验证导出",
-                ));
-            }
-            let derived =
-                derive_local_transformed_key(&pw_owned, None, &outer_header.kdf_params)?;
+            let verify_kf_hash = if outer_header.requires_key_file {
+                let raw_kf = verify_key_file_bytes
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| {
+                        local_vault_error(
+                            LocalVaultErrorCode::KeyFileRequired,
+                            "该本地库启用了密钥文件保护，验证身份时需要提供当前密钥文件",
+                        )
+                    })?;
+                Some(parse_key_file_bytes(raw_kf)?)
+            } else {
+                None
+            };
+            let derived = derive_local_transformed_key(
+                &pw_owned,
+                verify_kf_hash.as_deref(),
+                &outer_header.kdf_params,
+            )?;
             if !bool::from(subtle::ConstantTimeEq::ct_eq(
                 derived.as_bytes().as_slice(),
                 km.as_bytes().as_slice(),
             )) {
-                return Err(CoreError::auth("主密码校验失败，无法导出"));
+                return Err(CoreError::auth("主密码或密钥文件校验失败，无法导出"));
             }
             let dummy_usk = UserSymmetricKey::generate();
-            build_export_content(&fmt, &vaults, &items, &dummy_usk, pass_owned.as_deref())
+            build_export_content_with_options(
+                &fmt,
+                &vaults,
+                &items,
+                &dummy_usk,
+                pass_owned.as_deref(),
+                export_key_file_bytes.as_deref(),
+                vault_ids.as_deref(),
+            )
         })
         .await
         .map_err(|e| CoreError::Internal(format!("导出任务执行失败: {e}")))??;

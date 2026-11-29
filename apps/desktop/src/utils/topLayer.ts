@@ -50,6 +50,49 @@ export async function closeTopLayer(element: HTMLDialogElement | null): Promise<
   }
 }
 
+const openModalStack: HTMLDialogElement[] = [];
+const topModalListeners = new Set<() => void>();
+
+function notifyTopModalListeners(): void {
+  for (const listener of topModalListeners) {
+    listener();
+  }
+}
+
+export function registerOpenModalDialog(dialog: HTMLDialogElement): void {
+  const idx = openModalStack.indexOf(dialog);
+  if (idx !== -1) {
+    openModalStack.splice(idx, 1);
+  }
+  openModalStack.push(dialog);
+  notifyTopModalListeners();
+}
+
+export function unregisterOpenModalDialog(dialog: HTMLDialogElement): void {
+  const idx = openModalStack.indexOf(dialog);
+  if (idx !== -1) {
+    openModalStack.splice(idx, 1);
+    notifyTopModalListeners();
+  }
+}
+
+export function getTopModalDialog(): HTMLDialogElement | null {
+  for (let i = openModalStack.length - 1; i >= 0; i -= 1) {
+    const dlg = openModalStack[i];
+    if (dlg.isConnected && dlg.open) {
+      return dlg;
+    }
+  }
+  return null;
+}
+
+export function subscribeTopModalDialog(listener: () => void): () => void {
+  topModalListeners.add(listener);
+  return () => {
+    topModalListeners.delete(listener);
+  };
+}
+
 export function attachClosedByFallback(dialog: HTMLDialogElement, onRequestClose: () => void): () => void {
   if ('closedBy' in HTMLDialogElement.prototype) {
     return () => {};
@@ -58,6 +101,9 @@ export function attachClosedByFallback(dialog: HTMLDialogElement, onRequestClose
   let pressedOutside = false;
 
   const isOutside = (e: PointerEvent) => {
+    if ((e.target as Element | null)?.closest?.('#ks-toast-popover')) {
+      return false;
+    }
     const r = dialog.getBoundingClientRect();
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };

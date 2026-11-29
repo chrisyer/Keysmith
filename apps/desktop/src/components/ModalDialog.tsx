@@ -1,5 +1,10 @@
 import { useEffect, useRef, type ReactNode } from 'react';
-import { attachClosedByFallback, closeTopLayer } from '../utils/topLayer';
+import {
+  attachClosedByFallback,
+  closeTopLayer,
+  registerOpenModalDialog,
+  unregisterOpenModalDialog,
+} from '../utils/topLayer';
 
 interface ModalDialogProps {
   open: boolean;
@@ -30,13 +35,25 @@ export function ModalDialog({
     if (open && !dialog.open) {
       dialog.removeAttribute('data-closing');
       dialog.showModal();
+      registerOpenModalDialog(dialog);
     } else if (!open && dialog.open && !closingViaParentRef.current) {
+      unregisterOpenModalDialog(dialog);
       closingViaParentRef.current = true;
       void closeTopLayer(dialog).finally(() => {
         closingViaParentRef.current = false;
       });
+    } else if (!open) {
+      unregisterOpenModalDialog(dialog);
     }
   }, [open]);
+
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    return () => {
+      unregisterOpenModalDialog(dialog);
+    };
+  }, []);
 
   useEffect(() => {
     const dialog = ref.current;
@@ -48,12 +65,14 @@ export function ModalDialog({
         return;
       }
       e.preventDefault();
+      unregisterOpenModalDialog(dialog);
       void closeTopLayer(dialog).then(() => {
         onClose();
       });
     };
 
     const handleClose = () => {
+      unregisterOpenModalDialog(dialog);
       dialog.returnValue = '';
       if (open) onClose();
     };

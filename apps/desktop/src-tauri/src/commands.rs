@@ -6,17 +6,18 @@ use keysmith_core::crypto::KdfConfig;
 use keysmith_core::domain::{
     AccountMode, AccountProfileResponse, AppSettings, AppSettingsPatch, AppUpdateInfo,
     AttachmentDownloadResult, AuthStatus, ExportResult, FieldPurpose, FieldType,
-    GeneratorHistoryEntry, GeneratorOptions, GeneratorResult, GitSshSigningStatus, ImportSummary,
-    ItemAttachment, ItemDetail, ItemDraft, ItemFilter, ItemStats, ItemSummary, LocalSnapshotInfo,
-    LocalSyncResult, LocalVaultChangeCredentialsInput, LocalVaultCreateInput, LocalVaultHeaderInfo,
-    LocalVaultOpenInput, LocalVaultProfile, OrganizationInfo, SendCreateFileInput,
-    SendCreateTextInput, SendItem, SendUpdateInput, ServerCheckResult, SessionPreferencesPatch,
-    SessionState, SshAgentStatus, SshConfigFixResult, SshKeyPair, SyncStateKind, SyncStatus,
-    TotpCode, Vault, WatchtowerFlagsPatch, WatchtowerReport,
+    GeneratorHistoryEntry, GeneratorOptions, GeneratorResult, GitSshSigningStatus,
+    ImportPreviewResult, ImportSummary, ItemAttachment, ItemDetail, ItemDraft, ItemFilter,
+    ItemStats, ItemSummary, LocalSnapshotInfo, LocalSyncResult, LocalVaultChangeCredentialsInput,
+    LocalVaultCreateInput, LocalVaultHeaderInfo, LocalVaultOpenInput, LocalVaultProfile,
+    OrganizationInfo, SendCreateFileInput, SendCreateTextInput, SendItem, SendUpdateInput,
+    ServerCheckResult, SessionPreferencesPatch, SessionState, SshAgentStatus, SshConfigFixResult,
+    SshKeyPair, SyncStateKind, SyncStatus, TotpCode, Vault, WatchtowerFlagsPatch, WatchtowerReport,
 };
 use keysmith_core::error::CoreError;
 use keysmith_core::local_vault::schema::LocalItemHistoryEntry;
 use keysmith_core::protocol::check_github_latest_release;
+use keysmith_core::session::VaultExportOptions;
 use keysmith_core::AppCore;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -716,6 +717,32 @@ pub async fn vault_set_travel_safe(
 }
 
 #[tauri::command]
+pub async fn vault_import_preview(
+    state: State<'_, AppState>,
+    format: String,
+    data: String,
+    is_base64: bool,
+    import_passphrase: Option<String>,
+    import_key_file_path: Option<String>,
+    import_key_file_bytes_base64: Option<String>,
+    source_file_path: Option<String>,
+) -> Result<ImportPreviewResult, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || {
+        core.vault_import_preview(
+            &format,
+            &data,
+            is_base64,
+            import_passphrase.as_deref(),
+            import_key_file_path.as_deref(),
+            import_key_file_bytes_base64.as_deref(),
+            source_file_path.as_deref(),
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
 pub async fn vault_import(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -727,6 +754,7 @@ pub async fn vault_import(
     import_key_file_path: Option<String>,
     import_key_file_bytes_base64: Option<String>,
     source_file_path: Option<String>,
+    selected_indices: Option<Vec<usize>>,
 ) -> Result<ImportSummary, CoreError> {
     let summary = state
         .core
@@ -739,6 +767,7 @@ pub async fn vault_import(
             import_key_file_path.as_deref(),
             import_key_file_bytes_base64.as_deref(),
             source_file_path.as_deref(),
+            selected_indices.as_deref(),
         )
         .await?;
     emit_data_changed(&app, true, Vec::new(), Vec::new());
@@ -752,10 +781,26 @@ pub async fn vault_export(
     format: String,
     master_password: String,
     export_passphrase: Option<String>,
+    vault_ids: Option<Vec<String>>,
+    verify_key_file_path: Option<String>,
+    verify_key_file_bytes_base64: Option<String>,
+    export_key_file_path: Option<String>,
+    export_key_file_bytes_base64: Option<String>,
 ) -> Result<ExportResult, CoreError> {
     state
         .core
-        .vault_export(&format, &master_password, export_passphrase.as_deref())
+        .vault_export_with_options(
+            &format,
+            &master_password,
+            export_passphrase.as_deref(),
+            VaultExportOptions {
+                vault_ids,
+                verify_key_file_path,
+                verify_key_file_bytes_base64,
+                export_key_file_path,
+                export_key_file_bytes_base64,
+            },
+        )
         .await
 }
 

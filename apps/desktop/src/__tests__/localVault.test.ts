@@ -201,4 +201,82 @@ describe('Local Vault client, error codes, and store mode isolation', () => {
 
     await useSessionStore.getState().removeLocalProfile(vaultId);
   });
+
+  it('supports import preview selection and folder-filtered vault export', async () => {
+    await useSessionStore.getState().createLocalVault({
+      targetPath: '/tmp/import-export-test.keysmith',
+      name: 'Import Export Test',
+      masterPassword: 'keysmith',
+      kdfIterations: 4,
+      kdfMemoryMib: 64,
+      kdfParallelism: 4,
+    });
+    const localId = useSessionStore.getState().local!.vaultId;
+
+    const payload = JSON.stringify({
+      folders: [
+        { id: 'f-work', name: 'WorkFolder' },
+        { id: 'f-fin', name: 'FinanceFolder' },
+      ],
+      items: [
+        {
+          name: 'Work Git',
+          folderId: 'f-work',
+          login: {
+            username: 'dev@work.io',
+            password: 'pw1',
+            uris: [{ uri: 'https://git.work.io' }],
+          },
+        },
+        {
+          name: 'Bank Login',
+          folderId: 'f-fin',
+          login: {
+            username: 'alice@bank.com',
+            password: 'pw2',
+            totp: 'JBSWY3DPEHPK3PXP',
+          },
+        },
+      ],
+    });
+
+    const preview = await tauriClient.vaultImportPreview('bitwarden_json', payload, false);
+    expect(preview.items).toHaveLength(2);
+    expect(preview.vaults).toEqual(['WorkFolder', 'FinanceFolder']);
+    expect(preview.items[1]?.hasTotp).toBe(true);
+
+    const workIndex = preview.items.find((i) => i.title === 'Work Git')!.index;
+    await expect(
+      tauriClient.vaultImport('bitwarden_json', payload, false, null, undefined, {
+        selectedIndices: [],
+      }),
+    ).rejects.toThrow();
+
+    const imported = await tauriClient.vaultImport('bitwarden_json', payload, false, null, undefined, {
+      selectedIndices: [workIndex],
+    });
+    expect(imported.importedItems).toBe(1);
+    expect(imported.importedVaults).toBe(1);
+
+    const vaults = await tauriClient.vaultList();
+    const workVault = vaults.find((v) => v.name === 'WorkFolder');
+    expect(workVault).toBeDefined();
+    expect(vaults.some((v) => v.name === 'FinanceFolder')).toBe(false);
+
+    const exported = await tauriClient.vaultExport('bitwarden_json', 'keysmith', undefined, {
+      vaultIds: [workVault!.id],
+    });
+    const parsedExport = JSON.parse(exported.content) as {
+      vaults: Array<{ id: string }>;
+      items: Array<{ title: string; vaultId: string }>;
+    };
+    expect(parsedExport.vaults.map((v) => v.id)).toEqual([workVault!.id]);
+    expect(parsedExport.items.map((i) => i.title)).toEqual(['Work Git']);
+
+    await expect(
+      tauriClient.vaultExport('bitwarden_json', 'keysmith', undefined, { vaultIds: [] }),
+    ).rejects.toThrow();
+
+    await useSessionStore.getState().removeLocalProfile(localId);
+  });
 });

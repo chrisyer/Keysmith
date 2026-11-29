@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyFileInput, type KeyFileSelection } from '../../components/KeyFileInput';
+import { ImportPreviewPanel } from '../../components/ImportPreviewPanel';
 import {
   isCustomWindowChrome,
   useWindowMaximized,
@@ -42,7 +43,11 @@ import {
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
-import type { LocalVaultHeaderInfo, LocalVaultProfile } from '../../types/domain';
+import type {
+  ImportPreviewResult,
+  LocalVaultHeaderInfo,
+  LocalVaultProfile,
+} from '../../types/domain';
 import {
   detectKdbxFileHeader,
   readFileAsBase64,
@@ -216,6 +221,12 @@ export function AuthScreen() {
   const [createImportPassphrase, setCreateImportPassphrase] = useState('');
   const [createImportShowPw, setCreateImportShowPw] = useState(false);
   const [createImportKdbxKeyFile, setCreateImportKdbxKeyFile] = useState<KeyFileSelection>({ path: '' });
+  const [createImportPreviewing, setCreateImportPreviewing] = useState(false);
+  const [createImportPreview, setCreateImportPreview] = useState<ImportPreviewResult | null>(null);
+  const [createImportSelectedIndices, setCreateImportSelectedIndices] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const [createImportPreviewError, setCreateImportPreviewError] = useState<string | null>(null);
   const createImportFileInputRef = useRef<HTMLInputElement>(null);
 
   // Recent profile delete confirm
@@ -473,6 +484,10 @@ export function AuthScreen() {
       setError(dict.auth.passwordMismatch);
       return;
     }
+    if (hasPendingCreateImport && createImportPreview && createImportSelectedIndices.size === 0) {
+      setError(dict.settings.importPreviewEmpty);
+      return;
+    }
     setLoading(true);
     try {
       await createLocalVault({
@@ -510,14 +525,18 @@ export function AuthScreen() {
               ? createImportPassphrase
               : undefined;
 
-          const importOptions =
-            createImportFormat === 'kdbx'
+          const importOptions = {
+            ...(createImportFormat === 'kdbx'
               ? {
                   sourceFilePath,
                   importKeyFilePath: createImportKdbxKeyFile.path.trim() || undefined,
                   importKeyFileBytesBase64: createImportKdbxKeyFile.bytesBase64 || undefined,
                 }
-              : undefined;
+              : {}),
+            ...(createImportPreview
+              ? { selectedIndices: Array.from(createImportSelectedIndices) }
+              : {}),
+          };
 
           const summary = await tauriClient.vaultImport(
             createImportFormat,
@@ -525,7 +544,7 @@ export function AuthScreen() {
             isBinary,
             null,
             passphrase,
-            importOptions,
+            Object.keys(importOptions).length > 0 ? importOptions : undefined,
           );
           await refreshAll(getFilter());
           showToast({
@@ -601,6 +620,12 @@ export function AuthScreen() {
     }
   };
 
+  const resetCreateImportPreview = () => {
+    setCreateImportPreview(null);
+    setCreateImportSelectedIndices(new Set());
+    setCreateImportPreviewError(null);
+  };
+
   const handlePickCreateImportFile = async () => {
     setError(null);
     if (createImportFormat === 'kdbx') {
@@ -613,6 +638,7 @@ export function AuthScreen() {
         if (picked) {
           setCreateImportKdbxPath(picked);
           setCreateImportFile(null);
+          resetCreateImportPreview();
           if (!createName.trim()) {
             const derived = vaultNameFromPathOrFile(picked);
             if (derived) setCreateName(derived);
@@ -634,6 +660,7 @@ export function AuthScreen() {
     setError(null);
     setCreateImportFile(file);
     setCreateImportKdbxPath('');
+    resetCreateImportPreview();
     const inferred = inferImportFormatFromName(file.name);
     if (inferred) {
       setCreateImportFormat(inferred);
@@ -651,6 +678,54 @@ export function AuthScreen() {
     setCreateImportKdbxPath('');
     setCreateImportPassphrase('');
     setCreateImportKdbxKeyFile({ path: '' });
+    resetCreateImportPreview();
+  };
+
+  const handlePreviewCreateImport = async () => {
+    if (!hasPendingCreateImport) return;
+    setCreateImportPreviewing(true);
+    setCreateImportPreviewError(null);
+    setError(null);
+    try {
+      const isBinary = createImportFormat === '1pux' || createImportFormat === 'kdbx';
+      let payloadData = '';
+      let sourceFilePath: string | undefined;
+
+      if (createImportFile) {
+        payloadData = isBinary
+          ? await readFileAsBase64(createImportFile)
+          : await readFileAsText(createImportFile);
+      } else if (createImportFormat === 'kdbx' && createImportKdbxPath.trim()) {
+        sourceFilePath = createImportKdbxPath.trim();
+      }
+
+      const passphrase =
+        createImportFormat === 'kdbx' || createImportFormat === 'keysmith_encrypted_json'
+          ? createImportPassphrase
+          : undefined;
+
+      const preview = await tauriClient.vaultImportPreview(
+        createImportFormat,
+        payloadData,
+        isBinary,
+        passphrase,
+        createImportFormat === 'kdbx'
+          ? {
+              sourceFilePath,
+              importKeyFilePath: createImportKdbxKeyFile.path.trim() || undefined,
+              importKeyFileBytesBase64: createImportKdbxKeyFile.bytesBase64 || undefined,
+            }
+          : undefined,
+      );
+      setCreateImportPreview(preview);
+      setCreateImportSelectedIndices(new Set(preview.items.map((i) => i.index)));
+    } catch (err) {
+      const msg = formatLocalVaultError(err, dict);
+      setCreateImportPreviewError(msg);
+      showToast({ label: dict.localVault.createImportTitle, text: msg, kind: 'warning' });
+    } finally {
+      setCreateImportPreviewing(false);
+    }
   };
 
   const handlePickSaveVault = async () => {
@@ -1521,6 +1596,7 @@ export function AuthScreen() {
                         onChange={(e) => {
                           const nextFmt = e.target.value as ExtendedImportFormat;
                           setCreateImportFormat(nextFmt);
+                          resetCreateImportPreview();
                           if (nextFmt !== 'kdbx') {
                             setCreateImportKdbxPath('');
                             setCreateImportKdbxKeyFile({ path: '' });
@@ -1584,13 +1660,18 @@ export function AuthScreen() {
 
                     {(createImportFormat === 'kdbx' ||
                       createImportFormat === 'keysmith_encrypted_json') && (
-                      <div>
+                      <div className="flex flex-col gap-1.5">
+                        {createImportFormat === 'kdbx' && (
+                          <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                            {dict.settings.importKdbxCredsHint}
+                          </p>
+                        )}
                         <label
                           htmlFor="local-create-import-pw"
-                          className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                          className="block text-[11px] font-medium text-[var(--text-secondary)]"
                         >
                           {createImportFormat === 'kdbx'
-                            ? dict.localVault.createImportKdbxPwLabel
+                            ? dict.settings.importKdbxPasswordLabel
                             : dict.localVault.createImportBackupPwLabel}
                         </label>
                         <div className="relative flex items-center">
@@ -1598,12 +1679,19 @@ export function AuthScreen() {
                             id="local-create-import-pw"
                             type={createImportShowPw ? 'text' : 'password'}
                             value={createImportPassphrase}
-                            onChange={(e) => setCreateImportPassphrase(e.target.value)}
+                            onChange={(e) => {
+                              setCreateImportPassphrase(e.target.value);
+                              resetCreateImportPreview();
+                            }}
                             autoComplete="off"
                             autoCorrect="off"
                             autoCapitalize="off"
                             spellCheck={false}
-                            placeholder="••••••••"
+                            placeholder={
+                              createImportFormat === 'kdbx'
+                                ? dict.settings.importKdbxPasswordPlaceholder
+                                : '••••••••'
+                            }
                             className="w-full pl-3 pr-9 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-xs font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                           />
                           <button
@@ -1621,10 +1709,69 @@ export function AuthScreen() {
                     {createImportFormat === 'kdbx' && (
                       <KeyFileInput
                         compact
-                        label={dict.localVault.createImportKdbxKeyFileLabel}
+                        label={dict.settings.importKdbxKeyFileLabel}
                         value={createImportKdbxKeyFile}
-                        onChange={setCreateImportKdbxKeyFile}
-                        onHint={(m) => setError(m)}
+                        onChange={(next) => {
+                          setCreateImportKdbxKeyFile(next);
+                          resetCreateImportPreview();
+                        }}
+                        onHint={(m) => {
+                          setCreateImportPreviewError(m);
+                          setError(m);
+                        }}
+                      />
+                    )}
+
+                    {hasPendingCreateImport && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        {createImportPreview ? (
+                          <button
+                            type="button"
+                            onClick={resetCreateImportPreview}
+                            className="px-2.5 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            {dict.settings.importCancelPreviewBtn}
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        <button
+                          type="button"
+                          disabled={
+                            createImportPreviewing ||
+                            (createImportFormat === 'kdbx' &&
+                              !createImportPassphrase &&
+                              !createImportKdbxKeyFile.path.trim() &&
+                              !createImportKdbxKeyFile.bytesBase64?.trim())
+                          }
+                          onClick={() => void handlePreviewCreateImport()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-45 border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
+                        >
+                          {createImportPreviewing ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <ArrowDownToLine size={12} />
+                          )}
+                          {createImportPreviewing
+                            ? dict.settings.importParsingBtn
+                            : dict.settings.importParseSelectBtn}
+                        </button>
+                      </div>
+                    )}
+
+                    {createImportPreviewError && (
+                      <div className="px-2.5 py-1.5 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-[11px] text-[var(--status-danger)] flex items-start gap-1.5">
+                        <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                        <span className="break-words">{createImportPreviewError}</span>
+                      </div>
+                    )}
+
+                    {createImportPreview && (
+                      <ImportPreviewPanel
+                        compact
+                        preview={createImportPreview}
+                        selectedIndices={createImportSelectedIndices}
+                        onChangeSelected={setCreateImportSelectedIndices}
                       />
                     )}
                   </div>

@@ -15,12 +15,13 @@ use crate::crypto::KdfConfig;
 use crate::domain::{
     AccountMode, AccountProfileResponse, AccountSummary, AppSettings, AppSettingsPatch,
     AttachmentDownloadResult, ExportResult, GeneratorHistoryEntry, GeneratorOptions,
-    GeneratorResult, ImportSummary, ItemAttachment, ItemDetail, ItemDraft, ItemFilter, ItemStats,
-    ItemSummary, LocalSnapshotInfo, LocalSyncResult, LocalVaultChangeCredentialsInput,
-    LocalVaultCreateInput, LocalVaultHeaderInfo, LocalVaultOpenInput, LocalVaultProfile,
-    OrganizationInfo, SendCreateFileInput, SendCreateTextInput, SendItem, SendUpdateInput,
-    ServerCheckResult, SessionPreferencesPatch, SessionState, SshIdentity, SshKeyPair,
-    SyncStateKind, SyncStatus, TotpCode, Vault, WatchtowerFlagsPatch, WatchtowerReport,
+    GeneratorResult, ImportPreviewResult, ImportSummary, ItemAttachment, ItemDetail, ItemDraft,
+    ItemFilter, ItemStats, ItemSummary, LocalSnapshotInfo, LocalSyncResult,
+    LocalVaultChangeCredentialsInput, LocalVaultCreateInput, LocalVaultHeaderInfo,
+    LocalVaultOpenInput, LocalVaultProfile, OrganizationInfo, SendCreateFileInput,
+    SendCreateTextInput, SendItem, SendUpdateInput, ServerCheckResult, SessionPreferencesPatch,
+    SessionState, SshIdentity, SshKeyPair, SyncStateKind, SyncStatus, TotpCode, Vault,
+    WatchtowerFlagsPatch, WatchtowerReport,
 };
 use crate::error::CoreError;
 use crate::generator::{generate_masked_email, generate_secret};
@@ -155,15 +156,21 @@ pub fn format_ssh_unlock_reason(lang: &str, client_process: Option<&str>) -> Str
 const MAX_IMPORT_KEY_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_IMPORT_KDBX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn resolve_import_inputs(
-    format: &str,
-    data: &str,
-    is_base64: bool,
-    import_key_file_path: Option<&str>,
-    import_key_file_bytes_base64: Option<&str>,
-    source_file_path: Option<&str>,
-) -> Result<(String, bool, Option<Vec<u8>>), CoreError> {
-    let kf_bytes = if let Some(b64) = import_key_file_bytes_base64
+#[derive(Debug, Clone, Default)]
+pub struct VaultExportOptions {
+    pub vault_ids: Option<Vec<String>>,
+    pub verify_key_file_path: Option<String>,
+    pub verify_key_file_bytes_base64: Option<String>,
+    pub export_key_file_path: Option<String>,
+    pub export_key_file_bytes_base64: Option<String>,
+}
+
+fn resolve_raw_key_file_bytes(
+    key_file_path: Option<&str>,
+    key_file_bytes_base64: Option<&str>,
+    label: &str,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    if let Some(b64) = key_file_bytes_base64
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -173,33 +180,45 @@ fn resolve_import_inputs(
             .unwrap_or(b64);
         let decoded = B64
             .decode(clean)
-            .map_err(|e| CoreError::Validation(format!("导入密钥文件 Base64 解码失败: {e}")))?;
+            .map_err(|e| CoreError::Validation(format!("{label} Base64 解码失败: {e}")))?;
         if decoded.len() as u64 > MAX_IMPORT_KEY_FILE_BYTES {
-            return Err(CoreError::Validation(
-                "导入密钥文件超过 10 MiB 大小限制".to_string(),
-            ));
+            return Err(CoreError::Validation(format!(
+                "{label}超过 10 MiB 大小限制"
+            )));
         }
-        Some(decoded)
-    } else if let Some(path_str) = import_key_file_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        return Ok(Some(decoded));
+    }
+
+    if let Some(path_str) = key_file_path.map(str::trim).filter(|s| !s.is_empty()) {
         let path = std::path::Path::new(path_str);
-        let meta = std::fs::metadata(path).map_err(|e| {
-            CoreError::Validation(format!("无法读取导入密钥文件 ({}): {e}", path.display()))
-        })?;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| CoreError::Validation(format!("无法读取{label} ({}): {e}", path.display())))?;
         if meta.len() > MAX_IMPORT_KEY_FILE_BYTES {
-            return Err(CoreError::Validation(
-                "导入密钥文件超过 10 MiB 大小限制".to_string(),
-            ));
+            return Err(CoreError::Validation(format!(
+                "{label}超过 10 MiB 大小限制"
+            )));
         }
-        let bytes = std::fs::read(path).map_err(|e| {
-            CoreError::Validation(format!("读取导入密钥文件失败 ({}): {e}", path.display()))
-        })?;
-        Some(bytes)
-    } else {
-        None
-    };
+        let bytes = std::fs::read(path)
+            .map_err(|e| CoreError::Validation(format!("读取{label}失败 ({}): {e}", path.display())))?;
+        return Ok(Some(bytes));
+    }
+
+    Ok(None)
+}
+
+fn resolve_import_inputs(
+    format: &str,
+    data: &str,
+    is_base64: bool,
+    import_key_file_path: Option<&str>,
+    import_key_file_bytes_base64: Option<&str>,
+    source_file_path: Option<&str>,
+) -> Result<(String, bool, Option<Vec<u8>>), CoreError> {
+    let kf_bytes = resolve_raw_key_file_bytes(
+        import_key_file_path,
+        import_key_file_bytes_base64,
+        "导入密钥文件",
+    )?;
 
     if let Some(src_str) = source_file_path.map(str::trim).filter(|s| !s.is_empty()) {
         if !format.trim().eq_ignore_ascii_case("kdbx") {
@@ -1122,8 +1141,48 @@ impl AppCore {
             None,
             None,
             None,
+            None,
         )
         .await
+    }
+
+    pub fn vault_import_preview(
+        &self,
+        format: &str,
+        data: &str,
+        is_base64: bool,
+        import_passphrase: Option<&str>,
+        import_key_file_path: Option<&str>,
+        import_key_file_bytes_base64: Option<&str>,
+        source_file_path: Option<&str>,
+    ) -> Result<ImportPreviewResult, CoreError> {
+        let (eff_data, eff_is_base64, kf_bytes) = resolve_import_inputs(
+            format,
+            data,
+            is_base64,
+            import_key_file_path,
+            import_key_file_bytes_base64,
+            source_file_path,
+        )?;
+        let cloud_usk = self
+            .read_state()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .unlocked
+                    .as_ref()
+                    .and_then(|u| u.backend.cloud().ok())
+                    .map(|c| c.usk.clone())
+            });
+        let parsed = crate::importers::parse_import_payload_with_options(
+            format,
+            &eff_data,
+            eff_is_base64,
+            import_passphrase,
+            kf_bytes.as_deref(),
+            cloud_usk.as_ref(),
+        )?;
+        Ok(crate::importers::build_import_preview(&parsed))
     }
 
     pub async fn vault_import_with_options(
@@ -1136,6 +1195,7 @@ impl AppCore {
         import_key_file_path: Option<&str>,
         import_key_file_bytes_base64: Option<&str>,
         source_file_path: Option<&str>,
+        selected_indices: Option<&[usize]>,
     ) -> Result<ImportSummary, CoreError> {
         let (eff_data, eff_is_base64, kf_bytes) = resolve_import_inputs(
             format,
@@ -1153,6 +1213,7 @@ impl AppCore {
                 target_vault_id,
                 import_passphrase,
                 kf_bytes.as_deref(),
+                selected_indices,
             );
         }
         self.cloud
@@ -1163,6 +1224,7 @@ impl AppCore {
                 target_vault_id,
                 import_passphrase,
                 kf_bytes.as_deref(),
+                selected_indices,
             )
             .await
     }
@@ -1225,14 +1287,53 @@ impl AppCore {
         master_password: &str,
         export_passphrase: Option<&str>,
     ) -> Result<ExportResult, CoreError> {
+        self.vault_export_with_options(
+            format,
+            master_password,
+            export_passphrase,
+            VaultExportOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn vault_export_with_options(
+        &self,
+        format: &str,
+        master_password: &str,
+        export_passphrase: Option<&str>,
+        options: VaultExportOptions,
+    ) -> Result<ExportResult, CoreError> {
+        let verify_kf_bytes = resolve_raw_key_file_bytes(
+            options.verify_key_file_path.as_deref(),
+            options.verify_key_file_bytes_base64.as_deref(),
+            "身份验证密钥文件",
+        )?;
+        let export_kf_bytes = resolve_raw_key_file_bytes(
+            options.export_key_file_path.as_deref(),
+            options.export_key_file_bytes_base64.as_deref(),
+            "导出密钥文件",
+        )?;
         if self.is_local_mode() {
             return self
                 .local
-                .vault_export(format, master_password, export_passphrase)
+                .vault_export_with_options(
+                    format,
+                    master_password,
+                    export_passphrase,
+                    options.vault_ids,
+                    verify_kf_bytes,
+                    export_kf_bytes,
+                )
                 .await;
         }
         self.cloud
-            .vault_export(format, master_password, export_passphrase)
+            .vault_export_with_options(
+                format,
+                master_password,
+                export_passphrase,
+                options.vault_ids,
+                export_kf_bytes,
+            )
             .await
     }
 
@@ -2475,6 +2576,7 @@ mod tests {
                 None,
                 None,
                 Some(&kdbx_path.to_string_lossy()),
+                None,
             )
             .await;
         assert!(bad_fmt.is_err());
@@ -2492,6 +2594,7 @@ mod tests {
                 Some(&kdbx_kf_path.to_string_lossy()),
                 None,
                 Some(&fake_kdbx.to_string_lossy()),
+                None,
             )
             .await;
         assert!(bad_magic.is_err());
@@ -2507,10 +2610,232 @@ mod tests {
                 Some(&kdbx_kf_path.to_string_lossy()),
                 None,
                 Some(&kdbx_path.to_string_lossy()),
+                None,
             )
             .await
             .unwrap();
         assert_eq!(summary.imported_items, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kdbx_preview_selective_import_keyfile_only_and_folder_filtered_export() {
+        let dir = std::env::temp_dir().join(format!("ks-kdbx-sel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+        let bio = Arc::new(MemBiometricStore::new());
+        let storage = Storage::open(&db_path).unwrap();
+        let core = AppCore::with_storage(
+            storage,
+            Arc::clone(&bio) as Arc<dyn BiometricKeyStore>,
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+
+        let vault_key_path = dir.join("vault.key.xml");
+        let kdbx_kf_path = dir.join("kdbx.key.xml");
+        let kdbx_kf_bytes = b"<KeyFile><Meta><Version>2.0</Version></Meta><Key><Data Hash=\"01234567\">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</Data></Key></KeyFile>";
+        std::fs::write(&kdbx_kf_path, kdbx_kf_bytes).unwrap();
+
+        // Build multi-folder KDBX protected ONLY by keyfile (empty password)
+        let v_work = Vault {
+            id: "v-work".to_string(),
+            name: "Work".to_string(),
+            icon: "briefcase".to_string(),
+            color: "#0572EC".to_string(),
+            is_default: false,
+            is_organization: false,
+            travel_safe: false,
+            item_count: 2,
+        };
+        let v_finance = Vault {
+            id: "v-finance".to_string(),
+            name: "Finance".to_string(),
+            icon: "wallet".to_string(),
+            color: "#16A34A".to_string(),
+            is_default: false,
+            is_organization: false,
+            travel_safe: false,
+            item_count: 1,
+        };
+        let make_item = |id: &str, vault_id: &str, title: &str, user: &str| ItemDetail {
+            id: id.to_string(),
+            vault_id: vault_id.to_string(),
+            title: title.to_string(),
+            favorite: false,
+            deleted_at: None,
+            payload: ItemPayload {
+                schema: ITEM_SCHEMA_V1.to_string(),
+                category: ItemCategory::Login,
+                subtitle: None,
+                icon: None,
+                tags: Vec::new(),
+                urls: vec![crate::domain::ItemUrl {
+                    id: "u1".to_string(),
+                    uri: "https://example.com".to_string(),
+                    label: None,
+                    match_rule: crate::domain::UrlMatchRule::Domain,
+                }],
+                sections: vec![ItemSection {
+                    id: "s1".to_string(),
+                    title: "Creds".to_string(),
+                    fields: vec![
+                        ItemField {
+                            id: "f-u".to_string(),
+                            label: "Username".to_string(),
+                            field_type: FieldType::Text,
+                            value: user.to_string(),
+                            sensitive: false,
+                            copyable: true,
+                            purpose: Some(FieldPurpose::Username),
+                        },
+                        ItemField {
+                            id: "f-p".to_string(),
+                            label: "Password".to_string(),
+                            field_type: FieldType::Password,
+                            value: "SuperSecret#99".to_string(),
+                            sensitive: true,
+                            copyable: true,
+                            purpose: Some(FieldPurpose::Password),
+                        },
+                    ],
+                }],
+                passkeys: Vec::new(),
+                notes: String::new(),
+                password_history: Vec::new(),
+                watchtower: WatchtowerFlags::default(),
+                archived: false,
+                reprompt: false,
+                sso_provider: None,
+                linked_item_ids: Vec::new(),
+                attachments: Vec::new(),
+                created_at: "2026-11-29T00:00:00Z".to_string(),
+                updated_at: "2026-11-29T00:00:00Z".to_string(),
+                extra: Default::default(),
+            },
+        };
+        let kdbx_keyonly_path = dir.join("keyonly.kdbx");
+        let exported_keyonly = crate::importers::export_items_to_kdbx(
+            &[
+                make_item("i1", "v-work", "Work Git", "dev@work.io"),
+                make_item("i2", "v-work", "Work Jira", "pm@work.io"),
+                make_item("i3", "v-finance", "Bank Portal", "alice@bank.com"),
+            ],
+            &[v_work, v_finance],
+            "",
+            Some(kdbx_kf_bytes),
+        )
+        .unwrap();
+        std::fs::write(&kdbx_keyonly_path, &exported_keyonly.kdbx_bytes).unwrap();
+
+        // 1. Preview works even BEFORE any vault is created/unlocked, with keyfile-only
+        let preview = core
+            .vault_import_preview(
+                "kdbx",
+                "",
+                true,
+                None,
+                Some(&kdbx_kf_path.to_string_lossy()),
+                None,
+                Some(&kdbx_keyonly_path.to_string_lossy()),
+            )
+            .unwrap();
+        assert_eq!(preview.items.len(), 3);
+        assert_eq!(preview.vaults, vec!["Work".to_string(), "Finance".to_string()]);
+        let work_git_idx = preview
+            .items
+            .iter()
+            .find(|i| i.title == "Work Git")
+            .unwrap()
+            .index;
+
+        // 2. Create a local vault WITH its own generated XML keyfile
+        core.local_vault_create(LocalVaultCreateInput {
+            target_path: dir.join("local.keysmith").to_string_lossy().to_string(),
+            name: "Primary Local".to_string(),
+            master_password: "LocalMasterPass#2026!".to_string(),
+            key_file_path: None,
+            generate_key_file_path: Some(vault_key_path.to_string_lossy().to_string()),
+            kdf_iterations: Some(1),
+            kdf_memory_mib: Some(16),
+            kdf_parallelism: Some(1),
+        })
+        .await
+        .unwrap();
+
+        // 3. Reject empty selected_indices
+        assert!(core
+            .vault_import_with_options(
+                "kdbx",
+                "",
+                true,
+                None,
+                None,
+                Some(&kdbx_kf_path.to_string_lossy()),
+                None,
+                Some(&kdbx_keyonly_path.to_string_lossy()),
+                Some(&[]),
+            )
+            .await
+            .is_err());
+
+        // 4. Import ONLY "Work Git"; "Finance" group must NOT be auto-created
+        let imported = core
+            .vault_import_with_options(
+                "kdbx",
+                "",
+                true,
+                None,
+                None,
+                Some(&kdbx_kf_path.to_string_lossy()),
+                None,
+                Some(&kdbx_keyonly_path.to_string_lossy()),
+                Some(&[work_git_idx]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(imported.imported_items, 1);
+        assert_eq!(imported.imported_vaults, 1);
+
+        let vaults = core.vault_list().unwrap();
+        let work_vault = vaults.iter().find(|v| v.name == "Work").unwrap().clone();
+        assert!(vaults.iter().all(|v| v.name != "Finance"));
+
+        // Add another item into Other so we can verify folder-filtered KDBX export
+        let other_vault = core.vault_create("Other", None, None).await.unwrap();
+        let all_items = core.item_list(ItemFilter::default()).unwrap();
+        assert_eq!(all_items.len(), 1);
+        let mut personal_draft = core.item_get(&all_items[0].id).unwrap().unwrap().to_draft();
+        personal_draft.id = None;
+        personal_draft.title = "Other Item".to_string();
+        personal_draft.vault_id = other_vault.id.clone();
+        core.item_create(personal_draft).await.unwrap();
+
+        // 5. Folder-filtered KDBX export with verify_key_file_path + export_key_file_path (keyfile-only KDBX)
+        let export_kf_path = dir.join("out.key.xml");
+        std::fs::write(&export_kf_path, kdbx_kf_bytes).unwrap();
+        let exp = core
+            .vault_export_with_options(
+                "kdbx",
+                "LocalMasterPass#2026!",
+                None,
+                VaultExportOptions {
+                    vault_ids: Some(vec![work_vault.id.clone()]),
+                    verify_key_file_path: Some(vault_key_path.to_string_lossy().to_string()),
+                    verify_key_file_bytes_base64: None,
+                    export_key_file_path: Some(export_kf_path.to_string_lossy().to_string()),
+                    export_key_file_bytes_base64: None,
+                },
+            )
+            .await
+            .unwrap();
+        let exp_bytes = B64.decode(&exp.content).unwrap();
+        let re_parsed =
+            crate::importers::parse_kdbx_bytes(&exp_bytes, None, Some(kdbx_kf_bytes)).unwrap();
+        assert_eq!(re_parsed.items.len(), 1);
+        assert_eq!(re_parsed.items[0].1.title, "Work Git");
+        assert_eq!(re_parsed.vaults, vec!["Work".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

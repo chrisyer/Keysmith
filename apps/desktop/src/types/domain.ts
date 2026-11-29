@@ -514,6 +514,25 @@ export interface ImportSummary {
   warnings: string[];
 }
 
+export interface ImportPreviewItem {
+  index: number;
+  title: string;
+  username?: string | null;
+  url?: string | null;
+  category: ItemCategory;
+  groupName?: string | null;
+  hasTotp: boolean;
+  hasPasskey: boolean;
+  tags: string[];
+}
+
+export interface ImportPreviewResult {
+  vaults: string[];
+  items: ImportPreviewItem[];
+  skippedItems: number;
+  warnings: string[];
+}
+
 export type ExportFormat = 'keysmith_encrypted_json' | 'bitwarden_json' | 'csv';
 
 export interface ExportResult {

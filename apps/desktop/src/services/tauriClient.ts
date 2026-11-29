@@ -16,6 +16,8 @@ import type {
   GeneratorOptions,
   GeneratorResult,
   ImportFormat,
+  ImportPreviewItem,
+  ImportPreviewResult,
   ImportSummary,
   ItemAttachment,
   ItemDetail,
@@ -85,6 +87,15 @@ export interface VaultImportOptions {
   importKeyFilePath?: string;
   importKeyFileBytesBase64?: string;
   sourceFilePath?: string;
+  selectedIndices?: number[];
+}
+
+export interface VaultExportOptions {
+  vaultIds?: string[];
+  verifyKeyFilePath?: string;
+  verifyKeyFileBytesBase64?: string;
+  exportKeyFilePath?: string;
+  exportKeyFileBytesBase64?: string;
 }
 
 export interface LocalItemHistoryEntry {
@@ -239,6 +250,13 @@ export interface KeysmithClient {
   vaultRename(id: string, name: string): Promise<Vault>;
   vaultDelete(id: string): Promise<void>;
   vaultSetTravelSafe(id: string, travelSafe: boolean): Promise<Vault>;
+  vaultImportPreview(
+    format: ExtendedImportFormat,
+    data: string,
+    isBase64: boolean,
+    importPassphrase?: string,
+    options?: Omit<VaultImportOptions, 'selectedIndices'>,
+  ): Promise<ImportPreviewResult>;
   vaultImport(
     format: ExtendedImportFormat,
     data: string,
@@ -251,6 +269,7 @@ export interface KeysmithClient {
     format: ExtendedExportFormat,
     masterPassword: string,
     exportPassphrase?: string,
+    options?: VaultExportOptions,
   ): Promise<ExportResult>;
   vaultExportEmergencyKit(): Promise<ExportResult>;
 
@@ -526,6 +545,24 @@ class KeysmithTauriClient implements KeysmithClient {
     return invokeCore<Vault>('vault_set_travel_safe', { id, travelSafe });
   }
 
+  vaultImportPreview(
+    format: ExtendedImportFormat,
+    data: string,
+    isBase64: boolean,
+    importPassphrase?: string,
+    options?: Omit<VaultImportOptions, 'selectedIndices'>,
+  ): Promise<ImportPreviewResult> {
+    return invokeCore<ImportPreviewResult>('vault_import_preview', {
+      format,
+      data,
+      isBase64,
+      importPassphrase: importPassphrase && importPassphrase.length > 0 ? importPassphrase : null,
+      importKeyFilePath: options?.importKeyFilePath?.trim() || null,
+      importKeyFileBytesBase64: options?.importKeyFileBytesBase64?.trim() || null,
+      sourceFilePath: options?.sourceFilePath?.trim() || null,
+    });
+  }
+
   vaultImport(
     format: ExtendedImportFormat,
     data: string,
@@ -539,10 +576,11 @@ class KeysmithTauriClient implements KeysmithClient {
       data,
       isBase64,
       targetVaultId: targetVaultId ?? null,
-      importPassphrase: importPassphrase?.trim() || null,
+      importPassphrase: importPassphrase && importPassphrase.length > 0 ? importPassphrase : null,
       importKeyFilePath: options?.importKeyFilePath?.trim() || null,
       importKeyFileBytesBase64: options?.importKeyFileBytesBase64?.trim() || null,
       sourceFilePath: options?.sourceFilePath?.trim() || null,
+      selectedIndices: options?.selectedIndices ?? null,
     });
   }
 
@@ -550,11 +588,17 @@ class KeysmithTauriClient implements KeysmithClient {
     format: ExtendedExportFormat,
     masterPassword: string,
     exportPassphrase?: string,
+    options?: VaultExportOptions,
   ): Promise<ExportResult> {
     return invokeCore<ExportResult>('vault_export', {
       format,
       masterPassword,
-      exportPassphrase: exportPassphrase ?? null,
+      exportPassphrase: exportPassphrase && exportPassphrase.length > 0 ? exportPassphrase : null,
+      vaultIds: options?.vaultIds ?? null,
+      verifyKeyFilePath: options?.verifyKeyFilePath?.trim() || null,
+      verifyKeyFileBytesBase64: options?.verifyKeyFileBytesBase64?.trim() || null,
+      exportKeyFilePath: options?.exportKeyFilePath?.trim() || null,
+      exportKeyFileBytesBase64: options?.exportKeyFileBytesBase64?.trim() || null,
     });
   }
 
@@ -1424,36 +1468,137 @@ class KeysmithPrototypeClient implements KeysmithClient {
     };
   }
 
-  async vaultImport(
+  private parseMockImportEntries(
     format: ExtendedImportFormat,
     data: string,
-    _isBase64: boolean,
-    targetVaultId?: string | null,
-    _importPassphrase?: string,
-    _options?: VaultImportOptions,
-  ): Promise<ImportSummary> {
-    const fallbackVault = targetVaultId || this.vaults.find((v) => v.isDefault)?.id || this.vaults[0]?.id || 'vault-personal';
-    let importedItems = 0;
+    importPassphrase?: string,
+    options?: Omit<VaultImportOptions, 'selectedIndices'>,
+  ): {
+    vaults: string[];
+    entries: Array<{
+      groupName?: string;
+      preview: ImportPreviewItem;
+      draft: ItemDraft;
+    }>;
+    warnings: string[];
+  } {
+    const entries: Array<{
+      groupName?: string;
+      preview: ImportPreviewItem;
+      draft: ItemDraft;
+    }> = [];
+    const vaults: string[] = [];
     const warnings: string[] = [];
+
+    const addVault = (name?: string) => {
+      const clean = name?.trim();
+      if (clean && !vaults.includes(clean)) {
+        vaults.push(clean);
+      }
+      return clean || undefined;
+    };
 
     if (format === 'bitwarden_json' || format === 'keysmith_encrypted_json') {
       try {
-        const parsed = JSON.parse(data) as { items?: Array<{ name?: string; notes?: string }> };
+        const parsed = JSON.parse(data) as {
+          folders?: Array<{ id?: string; name?: string }>;
+          vaults?: Array<{ id?: string; name?: string }>;
+          items?: Array<{
+            name?: string;
+            title?: string;
+            notes?: string;
+            folderId?: string | null;
+            vaultId?: string | null;
+            login?: {
+              username?: string;
+              password?: string;
+              totp?: string;
+              uris?: Array<{ uri?: string }>;
+            } | null;
+          }>;
+        };
+        const folderMap = new Map<string, string>();
+        for (const f of [...(parsed.folders ?? []), ...(parsed.vaults ?? [])]) {
+          if (f.id && f.name) {
+            folderMap.set(f.id, f.name);
+            addVault(f.name);
+          }
+        }
         for (const entry of parsed.items ?? []) {
-          await this.itemCreate({
-            vaultId: fallbackVault,
-            title: entry.name?.trim() || 'Imported Item',
-            favorite: false,
-            category: 'login',
-            tags: ['imported'],
-            urls: [],
-            sections: [{ id: makeId('sec'), title: '', fields: [] }],
-            passkeys: [],
-            notes: entry.notes ?? '',
-            passwordHistory: [],
-            watchtower: { ignoreWeak: false, ignoreReused: false, ignoreMissing2fa: false, ignoreUnsecuredUrl: false },
+          const title = (entry.name ?? entry.title ?? '').trim() || 'Imported Item';
+          const username = entry.login?.username?.trim() || undefined;
+          const url = entry.login?.uris?.[0]?.uri?.trim() || undefined;
+          const groupName = addVault(
+            (entry.folderId ? folderMap.get(entry.folderId) : undefined) ??
+              (entry.vaultId ? folderMap.get(entry.vaultId) : undefined),
+          );
+          const hasTotp = Boolean(entry.login?.totp?.trim());
+          const index = entries.length;
+          entries.push({
+            groupName,
+            preview: {
+              index,
+              title,
+              username,
+              url,
+              category: 'login',
+              groupName: groupName ?? null,
+              hasTotp,
+              hasPasskey: false,
+              tags: ['imported'],
+            },
+            draft: {
+              vaultId: 'vault-personal',
+              title,
+              favorite: false,
+              category: 'login',
+              tags: ['imported'],
+              urls: url ? [{ id: makeId('u'), uri: url, matchRule: 'domain' }] : [],
+              sections: [
+                {
+                  id: makeId('sec'),
+                  title: '',
+                  fields: [
+                    ...(username
+                      ? [
+                          {
+                            id: makeId('f'),
+                            label: 'Username',
+                            fieldType: 'text' as const,
+                            value: username,
+                            sensitive: false,
+                            copyable: true,
+                            purpose: 'username' as const,
+                          },
+                        ]
+                      : []),
+                    ...(entry.login?.password
+                      ? [
+                          {
+                            id: makeId('f'),
+                            label: 'Password',
+                            fieldType: 'password' as const,
+                            value: entry.login.password,
+                            sensitive: true,
+                            copyable: true,
+                            purpose: 'password' as const,
+                          },
+                        ]
+                      : []),
+                  ],
+                },
+              ],
+              passkeys: [],
+              notes: entry.notes ?? '',
+              passwordHistory: [],
+              watchtower: {
+                ignoreWeak: false,
+                ignoreReused: false,
+                ignoreMissing2fa: false,
+                ignoreUnsecuredUrl: false,
+              },
+            },
           });
-          importedItems += 1;
         }
       } catch {
         warnings.push('Failed to parse JSON. Please verify the file format.');
@@ -1463,48 +1608,178 @@ class KeysmithPrototypeClient implements KeysmithClient {
       for (const line of lines.slice(1)) {
         const cols = line.split(',');
         if (cols.length < 2) continue;
-        await this.itemCreate({
-          vaultId: fallbackVault,
-          title: cols[0]?.replace(/^"|"$/g, '').trim() || 'Imported Item',
-          favorite: false,
-          category: 'login',
-          tags: ['imported'],
-          urls: cols[1] ? [{ id: makeId('u'), uri: cols[1].replace(/^"|"$/g, '').trim(), matchRule: 'domain' }] : [],
-          sections: [
-            {
-              id: makeId('sec'),
-              title: '',
-              fields: [
-                { id: makeId('f'), label: 'Username', fieldType: 'text', value: cols[2]?.replace(/^"|"$/g, '') ?? '', sensitive: false, copyable: true, purpose: 'username' },
-                { id: makeId('f'), label: 'Password', fieldType: 'password', value: cols[3]?.replace(/^"|"$/g, '') ?? '', sensitive: true, copyable: true, purpose: 'password' },
-              ],
+        const title = cols[0]?.replace(/^"|"$/g, '').trim() || 'Imported Item';
+        const uri = cols[1]?.replace(/^"|"$/g, '').trim() || undefined;
+        const username = cols[2]?.replace(/^"|"$/g, '').trim() || undefined;
+        const password = cols[3]?.replace(/^"|"$/g, '') ?? '';
+        const index = entries.length;
+        entries.push({
+          preview: {
+            index,
+            title,
+            username,
+            url: uri,
+            category: 'login',
+            groupName: null,
+            hasTotp: false,
+            hasPasskey: false,
+            tags: ['imported'],
+          },
+          draft: {
+            vaultId: 'vault-personal',
+            title,
+            favorite: false,
+            category: 'login',
+            tags: ['imported'],
+            urls: uri ? [{ id: makeId('u'), uri, matchRule: 'domain' }] : [],
+            sections: [
+              {
+                id: makeId('sec'),
+                title: '',
+                fields: [
+                  {
+                    id: makeId('f'),
+                    label: 'Username',
+                    fieldType: 'text',
+                    value: username ?? '',
+                    sensitive: false,
+                    copyable: true,
+                    purpose: 'username',
+                  },
+                  {
+                    id: makeId('f'),
+                    label: 'Password',
+                    fieldType: 'password',
+                    value: password,
+                    sensitive: true,
+                    copyable: true,
+                    purpose: 'password',
+                  },
+                ],
+              },
+            ],
+            passkeys: [],
+            notes: '',
+            passwordHistory: [],
+            watchtower: {
+              ignoreWeak: false,
+              ignoreReused: false,
+              ignoreMissing2fa: false,
+              ignoreUnsecuredUrl: false,
             },
-          ],
-          passkeys: [],
-          notes: '',
-          passwordHistory: [],
-          watchtower: { ignoreWeak: false, ignoreReused: false, ignoreMissing2fa: false, ignoreUnsecuredUrl: false },
+          },
         });
-        importedItems += 1;
       }
     } else if (format === 'kdbx') {
-      warnings.push('Binary .kdbx parsing requires the desktop core runtime.');
+      const hasCreds = Boolean(
+        importPassphrase?.length ||
+          options?.importKeyFilePath?.trim() ||
+          options?.importKeyFileBytesBase64?.trim(),
+      );
+      if (!hasCreds) {
+        throw new Error('Opening .kdbx requires a master password or key file');
+      }
+      warnings.push('Binary .kdbx parsing uses full native decryption in desktop builds.');
     } else {
-      warnings.push('Binary .1pux extraction is not supported in browser preview mode. Please import in the desktop app.');
+      warnings.push(
+        'Binary .1pux extraction is not supported in browser preview mode. Please import in the desktop app.',
+      );
     }
 
-    return { importedVaults: 0, importedItems, skippedItems: 0, warnings };
+    return { vaults, entries, warnings };
+  }
+
+  async vaultImportPreview(
+    format: ExtendedImportFormat,
+    data: string,
+    _isBase64: boolean,
+    importPassphrase?: string,
+    options?: Omit<VaultImportOptions, 'selectedIndices'>,
+  ): Promise<ImportPreviewResult> {
+    const parsed = this.parseMockImportEntries(format, data, importPassphrase, options);
+    return {
+      vaults: parsed.vaults,
+      items: parsed.entries.map((e) => e.preview),
+      skippedItems: 0,
+      warnings: parsed.warnings,
+    };
+  }
+
+  async vaultImport(
+    format: ExtendedImportFormat,
+    data: string,
+    _isBase64: boolean,
+    targetVaultId?: string | null,
+    importPassphrase?: string,
+    options?: VaultImportOptions,
+  ): Promise<ImportSummary> {
+    const parsed = this.parseMockImportEntries(format, data, importPassphrase, options);
+    const selectedSet =
+      options?.selectedIndices !== undefined ? new Set(options.selectedIndices) : null;
+    if (selectedSet && selectedSet.size === 0) {
+      throw new Error('Select at least one item to import');
+    }
+
+    const filtered = selectedSet
+      ? parsed.entries.filter((e) => selectedSet.has(e.preview.index))
+      : parsed.entries;
+
+    const fallbackVault =
+      targetVaultId ||
+      this.vaults.find((v) => v.isDefault)?.id ||
+      this.vaults[0]?.id ||
+      'vault-personal';
+    const vaultMap = new Map(this.vaults.map((v) => [v.name.toLowerCase(), v.id]));
+    let importedVaults = 0;
+
+    if (!targetVaultId) {
+      for (const entry of filtered) {
+        if (!entry.groupName) continue;
+        const key = entry.groupName.toLowerCase();
+        if (!vaultMap.has(key)) {
+          const created = await this.vaultCreate(entry.groupName);
+          vaultMap.set(key, created.id);
+          importedVaults += 1;
+        }
+      }
+    }
+
+    let importedItems = 0;
+    for (const entry of filtered) {
+      const targetId = targetVaultId
+        ? fallbackVault
+        : entry.groupName
+          ? (vaultMap.get(entry.groupName.toLowerCase()) ?? fallbackVault)
+          : fallbackVault;
+      await this.itemCreate({ ...entry.draft, vaultId: targetId });
+      importedItems += 1;
+    }
+
+    return { importedVaults, importedItems, skippedItems: 0, warnings: parsed.warnings };
   }
 
   async vaultExport(
     format: ExtendedExportFormat,
     masterPassword: string,
     _exportPassphrase?: string,
+    options?: VaultExportOptions,
   ): Promise<ExportResult> {
     if (masterPassword !== this.demoMasterPassword) {
       throw new Error('Master password verification failed');
     }
-    const active = this.items.filter((i) => !i.deletedAt);
+    const vaultSet =
+      options?.vaultIds !== undefined
+        ? new Set(options.vaultIds.map((id) => id.trim()).filter(Boolean))
+        : null;
+    if (vaultSet && vaultSet.size === 0) {
+      throw new Error('Select at least one vault or folder to export');
+    }
+    const exportedVaults = vaultSet
+      ? this.vaults.filter((v) => vaultSet.has(v.id))
+      : this.vaults;
+    const active = this.items.filter(
+      (i) => !i.deletedAt && (!vaultSet || vaultSet.has(i.vaultId)),
+    );
     const stamp = new Date().toISOString().slice(0, 10);
     if (format === 'csv') {
       const rows = ['name,url,username,password,notes'];
@@ -1524,7 +1799,9 @@ class KeysmithPrototypeClient implements KeysmithClient {
     if (format === 'kdbx') {
       return {
         fileName: `keysmith-export-${stamp}.kdbx`,
-        content: encodeBase64Utf8(JSON.stringify({ format: 'kdbx-demo', items: active })),
+        content: encodeBase64Utf8(
+          JSON.stringify({ format: 'kdbx-demo', vaults: exportedVaults, items: active }),
+        ),
       };
     }
     return {
@@ -1532,7 +1809,11 @@ class KeysmithPrototypeClient implements KeysmithClient {
         format === 'keysmith_encrypted_json'
           ? `keysmith-backup-${stamp}.json`
           : `bitwarden-export-${stamp}.json`,
-      content: JSON.stringify({ encrypted: format === 'keysmith_encrypted_json', items: active }, null, 2),
+      content: JSON.stringify(
+        { encrypted: format === 'keysmith_encrypted_json', vaults: exportedVaults, items: active },
+        null,
+        2,
+      ),
     };
   }
 
