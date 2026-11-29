@@ -15,8 +15,8 @@ public struct ItemEditorView: View {
 
     private struct FieldLocation: Identifiable {
         let id = UUID()
-        let sectionIndex: Int
-        let fieldIndex: Int
+        let sectionId: String
+        let fieldId: String
     }
 
     public init(
@@ -80,93 +80,107 @@ public struct ItemEditorView: View {
                 Toggle(store.l10n.t(zhCN: "查看前需二次验证", en: "Require Identity Reprompt"), isOn: $draft.reprompt)
             }
 
-            ForEach($draft.sections) { $section in
-                Section(section.title.isEmpty ? store.l10n.t(zhCN: "主要字段", en: "Fields") : section.title) {
-                    ForEach(Array(section.fields.enumerated()), id: \.element.id) { idx, _ in
-                        fieldEditorRow(
-                            field: $section.fields[idx],
-                            sectionId: section.id,
-                            fieldIndex: idx
-                        )
-                    }
-                    .onDelete { offsets in
-                        section.fields.remove(atOffsets: offsets)
+            if draft.sections.isEmpty {
+                Section(store.l10n.t(zhCN: "主要字段", en: "Fields")) {
+                    addFieldMenu(sectionId: nil)
+                }
+            } else {
+                ForEach($draft.sections) { $section in
+                    let isPrimarySection = draft.sections.first?.id == section.id && section.title.isEmpty
+                    Section {
+                        if !isPrimarySection {
+                            HStack(spacing: 8) {
+                                TextField(
+                                    store.l10n.t(zhCN: "分区名称", en: "Section Title"),
+                                    text: $section.title
+                                )
+                                .font(.subheadline.weight(.semibold))
+
+                                Spacer(minLength: 4)
+
+                                Button(role: .destructive) {
+                                    withAnimation {
+                                        draft.sections.removeAll { $0.id == section.id }
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(KeysmithColors.danger)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(store.l10n.t(zhCN: "删除分区", en: "Delete Section"))
+                            }
+                            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
+                        }
+
+                        ForEach($section.fields) { $field in
+                            fieldEditorRow(
+                                field: $field,
+                                sectionId: section.id
+                            )
+                        }
+                        .onDelete { offsets in
+                            section.fields.remove(atOffsets: offsets)
+                        }
+
+                        addFieldMenu(sectionId: section.id)
+                    } header: {
+                        if isPrimarySection {
+                            Text(store.l10n.t(zhCN: "主要字段", en: "Fields"))
+                        }
                     }
                 }
             }
 
-            Section(store.l10n.t(zhCN: "常用字段快捷添加", en: "Quick Add Common Fields")) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        presetChip(
-                            label: store.l10n.t(zhCN: "+ 一次性验证码 (TOTP)", en: "+ One-Time Code (TOTP)"),
-                            color: KeysmithColors.accent
-                        ) {
-                            appendField(KSItemField(
-                                label: store.l10n.t(zhCN: "一次性验证码", en: "One-Time Code"),
-                                fieldType: .totp,
-                                value: "",
-                                sensitive: true,
-                                purpose: .totp
-                            ))
-                        }
-                        presetChip(label: store.l10n.t(zhCN: "+ 网址", en: "+ URL"), color: .secondary) {
-                            appendField(KSItemField(
-                                label: store.l10n.t(zhCN: "网址", en: "URL"),
-                                fieldType: .url,
-                                value: "https://",
-                                sensitive: false
-                            ))
-                        }
-                        presetChip(label: store.l10n.t(zhCN: "+ 用户名", en: "+ Username"), color: .secondary) {
-                            appendField(KSItemField(
-                                label: store.l10n.t(zhCN: "用户名", en: "Username"),
-                                fieldType: .text,
-                                value: "",
-                                sensitive: false,
-                                purpose: .username
-                            ))
-                        }
-                        presetChip(label: store.l10n.t(zhCN: "+ 密码", en: "+ Password"), color: .secondary) {
-                            appendField(KSItemField(
-                                label: store.l10n.t(zhCN: "密码", en: "Password"),
-                                fieldType: .password,
-                                value: "",
-                                sensitive: true,
-                                purpose: .password
-                            ))
-                        }
-                        presetChip(label: store.l10n.t(zhCN: "+ 恢复代码", en: "+ Recovery Codes"), color: .secondary) {
-                            appendField(KSItemField(
-                                label: store.l10n.t(zhCN: "恢复代码", en: "Recovery Codes"),
-                                fieldType: .multiline,
-                                value: "",
-                                sensitive: true,
-                                purpose: .recoveryCodes
-                            ))
-                        }
-                        presetChip(label: store.l10n.t(zhCN: "+ PIN 码", en: "+ PIN"), color: .secondary) {
-                            appendField(KSItemField(
-                                label: store.l10n.t(zhCN: "PIN 码", en: "PIN"),
-                                fieldType: .password,
-                                value: "",
-                                sensitive: true,
-                                purpose: .pin
-                            ))
-                        }
+            Section {
+                Button {
+                    withAnimation {
+                        let newSection = KSItemSection(
+                            id: UUID().uuidString,
+                            title: store.l10n.t(zhCN: "自定义分区", en: "Custom Section"),
+                            fields: [
+                                KSItemField(
+                                    label: store.l10n.t(zhCN: "自定义字段", en: "Field"),
+                                    fieldType: .text,
+                                    value: "",
+                                    sensitive: false
+                                ),
+                            ]
+                        )
+                        draft.sections.append(newSection)
                     }
-                    .padding(.vertical, 2)
+                } label: {
+                    Label(
+                        store.l10n.t(zhCN: "添加分区", en: "Add Section"),
+                        systemImage: "rectangle.stack.badge.plus"
+                    )
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(KeysmithColors.accent)
                 }
             }
 
             Section(store.l10n.t(zhCN: "关联网址", en: "Websites")) {
                 ForEach($draft.urls) { $urlItem in
-                    HStack {
-                        TextField("https://example.com", text: $urlItem.uri)
+                    HStack(spacing: 10) {
+                        Button {
+                            withAnimation {
+                                draft.urls.removeAll { $0.id == urlItem.id }
+                            }
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(KeysmithColors.danger)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(store.l10n.t(zhCN: "删除网址", en: "Remove URL"))
+
+                        TextField("https://example.com", text: $urlItem.uri, axis: .vertical)
+                            .lineLimit(1...3)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
                     }
+                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
                 }
                 .onDelete { offsets in
                     draft.urls.remove(atOffsets: offsets)
@@ -182,6 +196,7 @@ public struct ItemEditorView: View {
                     Button(store.l10n.t(zhCN: "添加", en: "Add")) {
                         commitPendingUrl()
                     }
+                    .disabled(newUrlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
 
@@ -226,152 +241,335 @@ public struct ItemEditorView: View {
                     try await store.parseTotpQrImage(data: data)
                 },
                 onScanned: { scannedUri in
-                    if loc.sectionIndex < draft.sections.count,
-                       loc.fieldIndex < draft.sections[loc.sectionIndex].fields.count {
-                        draft.sections[loc.sectionIndex].fields[loc.fieldIndex].value = scannedUri
-                    }
+                    updateFieldValue(sectionId: loc.sectionId, fieldId: loc.fieldId, value: scannedUri)
                 }
             )
         }
         .sheet(item: $generatorFieldLocation) { loc in
             KeysmithPasswordGeneratorSheet(store: store) { generatedValue in
-                if loc.sectionIndex < draft.sections.count,
-                   loc.fieldIndex < draft.sections[loc.sectionIndex].fields.count {
-                    draft.sections[loc.sectionIndex].fields[loc.fieldIndex].value = generatedValue
-                }
+                updateFieldValue(sectionId: loc.sectionId, fieldId: loc.fieldId, value: generatedValue)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func addFieldMenu(sectionId: String?) -> some View {
+        Menu {
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "自定义字段", en: "Custom Field"),
+                        fieldType: .text,
+                        value: "",
+                        sensitive: false
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "自定义文本", en: "Custom Text"), systemImage: "textformat")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "用户名", en: "Username"),
+                        fieldType: .text,
+                        value: "",
+                        sensitive: false,
+                        purpose: .username
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "用户名", en: "Username"), systemImage: "person")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "密码", en: "Password"),
+                        fieldType: .password,
+                        value: "",
+                        sensitive: true,
+                        purpose: .password
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "密码", en: "Password"), systemImage: "key.fill")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "一次性验证码", en: "One-Time Code"),
+                        fieldType: .totp,
+                        value: "",
+                        sensitive: true,
+                        purpose: .totp
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "一次性验证码 (TOTP)", en: "One-Time Code (TOTP)"), systemImage: "clock.badge.checkmark")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "恢复代码", en: "Recovery Codes"),
+                        fieldType: .multiline,
+                        value: "",
+                        sensitive: true,
+                        purpose: .recoveryCodes
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "多行文本 / 恢复代码", en: "Multiline / Recovery Codes"), systemImage: "doc.plaintext")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "网址", en: "URL"),
+                        fieldType: .url,
+                        value: "https://",
+                        sensitive: false
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "网址", en: "URL"), systemImage: "globe")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "邮箱", en: "Email"),
+                        fieldType: .email,
+                        value: "",
+                        sensitive: false
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "邮箱", en: "Email"), systemImage: "envelope")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "PIN 码", en: "PIN"),
+                        fieldType: .password,
+                        value: "",
+                        sensitive: true,
+                        purpose: .pin
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "PIN 码", en: "PIN"), systemImage: "number.square")
+            }
+
+            Button {
+                appendField(
+                    KSItemField(
+                        label: store.l10n.t(zhCN: "日期", en: "Date"),
+                        fieldType: .date,
+                        value: "",
+                        sensitive: false
+                    ),
+                    toSectionId: sectionId
+                )
+            } label: {
+                Label(store.l10n.t(zhCN: "日期", en: "Date"), systemImage: "calendar")
+            }
+        } label: {
+            Label(
+                store.l10n.t(zhCN: "添加字段", en: "Add Field"),
+                systemImage: "plus.circle.fill"
+            )
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(KeysmithColors.accent)
         }
     }
 
     @ViewBuilder
     private func fieldEditorRow(
         field: Binding<KSItemField>,
-        sectionId: String,
-        fieldIndex: Int
+        sectionId: String
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let fieldId = field.wrappedValue.id
+        let masked = field.wrappedValue.sensitive
+        let currentType = field.wrappedValue.fieldType
+
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
+                Button {
+                    withAnimation {
+                        if let secIdx = draft.sections.firstIndex(where: { $0.id == sectionId }) {
+                            draft.sections[secIdx].fields.removeAll { $0.id == fieldId }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(KeysmithColors.danger)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.l10n.t(zhCN: "删除字段", en: "Delete Field"))
+
                 TextField(store.l10n.t(zhCN: "字段名称", en: "Label"), text: field.label)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-
-                Spacer()
-
-                Picker("", selection: field.fieldType) {
-                    ForEach(KSFieldType.allCases) { type in
-                        Text(fieldTypeLabel(type)).tag(type)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-            }
-
-            Group {
-                if field.wrappedValue.fieldType == .multiline || field.wrappedValue.fieldType == .sshPrivateKey {
-                    TextEditor(text: field.value)
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 72)
-                } else {
-                    TextField(store.l10n.t(zhCN: "输入值", en: "Value"), text: field.value)
-                        .font(.system(.subheadline, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            HStack(spacing: 8) {
-                if field.wrappedValue.fieldType == .password {
-                    Button {
-                        let generated = LocalGeneratorEngine.generate(options: store.generatorOptions)
-                        field.wrappedValue.value = generated.value
-                    } label: {
-                        Label(store.l10n.t(zhCN: "随机生成", en: "Generate"), systemImage: "wand.and.stars")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(KeysmithColors.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .foregroundStyle(KeysmithColors.accent)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        if let secIdx = draft.sections.firstIndex(where: { $0.id == sectionId }) {
-                            generatorFieldLocation = FieldLocation(sectionIndex: secIdx, fieldIndex: fieldIndex)
-                        }
-                    } label: {
-                        Label(store.l10n.t(zhCN: "选项", en: "Options"), systemImage: "slider.horizontal.3")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if field.wrappedValue.fieldType == .totp {
-                    Button {
-                        if let secIdx = draft.sections.firstIndex(where: { $0.id == sectionId }) {
-                            scanningFieldLocation = FieldLocation(sectionIndex: secIdx, fieldIndex: fieldIndex)
-                        }
-                    } label: {
-                        Label(store.l10n.t(zhCN: "扫二维码", en: "Scan QR"), systemImage: "qrcode.viewfinder")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(KeysmithColors.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .foregroundStyle(KeysmithColors.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
 
                 Spacer(minLength: 4)
 
                 Button {
                     field.wrappedValue.sensitive.toggle()
                 } label: {
-                    let masked = field.wrappedValue.sensitive
-                    Label(
-                        masked ? store.l10n.t(zhCN: "掩码", en: "Masked") : store.l10n.t(zhCN: "明文", en: "Plain"),
-                        systemImage: masked ? "lock.fill" : "lock.open"
-                    )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(masked ? KeysmithColors.symbol : .secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        (masked ? KeysmithColors.symbol : Color.secondary).opacity(0.12),
-                        in: Capsule()
-                    )
+                    Image(systemName: masked ? "lock.fill" : "lock.open")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(masked ? KeysmithColors.symbol : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(
+                            (masked ? KeysmithColors.symbol : Color.secondary).opacity(0.12),
+                            in: Capsule()
+                        )
                 }
                 .buttonStyle(.plain)
-            }
-        }
-        .padding(.vertical, 6)
-    }
-
-    private func presetChip(label: String, color: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(color == .secondary ? .primary : color)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    (color == .secondary ? Color.secondary.opacity(0.12) : color.opacity(0.14)),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .accessibilityLabel(
+                    masked
+                        ? store.l10n.t(zhCN: "掩码显示", en: "Masked")
+                        : store.l10n.t(zhCN: "明文显示", en: "Plain")
                 )
+
+                Menu {
+                    ForEach(KSFieldType.allCases) { type in
+                        Button {
+                            field.wrappedValue.fieldType = type
+                            if type == .password || type == .totp || type == .sshPrivateKey {
+                                field.wrappedValue.sensitive = true
+                            }
+                        } label: {
+                            HStack {
+                                Text(fieldTypeLabel(type))
+                                if currentType == type {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(fieldTypeLabel(currentType))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(KeysmithColors.accent)
+                }
+            }
+
+            Group {
+                if currentType == .multiline || currentType == .sshPrivateKey {
+                    TextEditor(text: field.value)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 76)
+                        .scrollContentBackground(.hidden)
+                } else if currentType == .url {
+                    TextField(store.l10n.t(zhCN: "输入网址", en: "Enter URL"), text: field.value, axis: .vertical)
+                        .lineLimit(1...3)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                } else {
+                    HStack(spacing: 6) {
+                        TextField(store.l10n.t(zhCN: "输入值", en: "Value"), text: field.value)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(fieldKeyboardType(for: currentType))
+
+                        if currentType == .password {
+                            Button {
+                                let generated = LocalGeneratorEngine.generate(options: store.generatorOptions)
+                                field.wrappedValue.value = generated.value
+                            } label: {
+                                Image(systemName: "wand.and.stars")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(KeysmithColors.accent)
+                                    .padding(6)
+                                    .background(KeysmithColors.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(store.l10n.t(zhCN: "随机生成", en: "Generate"))
+
+                            Button {
+                                generatorFieldLocation = FieldLocation(sectionId: sectionId, fieldId: fieldId)
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(6)
+                                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(store.l10n.t(zhCN: "密码生成选项", en: "Generator Options"))
+                        } else if currentType == .totp {
+                            Button {
+                                scanningFieldLocation = FieldLocation(sectionId: sectionId, fieldId: fieldId)
+                            } label: {
+                                Image(systemName: "qrcode.viewfinder")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(KeysmithColors.accent)
+                                    .padding(6)
+                                    .background(KeysmithColors.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(store.l10n.t(zhCN: "扫二维码", en: "Scan QR"))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+        .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
     }
 
-    private func appendField(_ field: KSItemField) {
-        if draft.sections.isEmpty {
-            draft.sections.append(KSItemSection(title: "", fields: [field]))
-        } else {
-            draft.sections[0].fields.append(field)
+    private func fieldKeyboardType(for type: KSFieldType) -> UIKeyboardType {
+        switch type {
+        case .email: return .emailAddress
+        case .url: return .URL
+        case .phone: return .phonePad
+        case .number: return .numbersAndPunctuation
+        default: return .default
+        }
+    }
+
+    private func updateFieldValue(sectionId: String, fieldId: String, value: String) {
+        guard let secIdx = draft.sections.firstIndex(where: { $0.id == sectionId }),
+              let fieldIdx = draft.sections[secIdx].fields.firstIndex(where: { $0.id == fieldId })
+        else { return }
+        draft.sections[secIdx].fields[fieldIdx].value = value
+    }
+
+    private func appendField(_ field: KSItemField, toSectionId sectionId: String?) {
+        withAnimation {
+            if let sectionId,
+               let secIdx = draft.sections.firstIndex(where: { $0.id == sectionId }) {
+                draft.sections[secIdx].fields.append(field)
+            } else if draft.sections.isEmpty {
+                draft.sections.append(KSItemSection(title: "", fields: [field]))
+            } else {
+                draft.sections[0].fields.append(field)
+            }
         }
     }
 

@@ -16,6 +16,7 @@ public struct ItemDetailView: View {
     @State private var repromptError: String?
     @State private var largeTypeTarget: LargeTypePayload?
     @State private var recentlyCopiedFieldID: String?
+    @State private var expandedMultilineFieldIDs: Set<String> = []
     @State private var showNavTitle: Bool = false
     @Environment(\.openURL) private var openURL
 
@@ -149,6 +150,7 @@ public struct ItemDetailView: View {
             repromptPassword = ""
             repromptError = nil
             revealedFieldIDs.removeAll()
+            expandedMultilineFieldIDs.removeAll()
             showNavTitle = false
         }
         .task(id: "\(itemId)-\(store.itemDetailRefreshToken)") {
@@ -348,126 +350,66 @@ public struct ItemDetailView: View {
         let shouldMaskForCapture = store.isScreenCaptured && store.session.screenCaptureProtected && field.sensitive
         let isRevealed = !field.sensitive || (revealedFieldIDs.contains(field.id) && !shouldMaskForCapture)
         let isCopied = recentlyCopiedFieldID == field.id
+        let isBlockField = field.fieldType == .multiline
+            || field.fieldType == .sshPrivateKey
+            || field.fieldType == .sshPublicKey
+            || field.value.contains("\n")
 
-        return HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(field.label)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        return Group {
+            if isBlockField {
+                multilineBlockFieldRow(
+                    field,
+                    isRevealed: isRevealed,
+                    isCopied: isCopied
+                )
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(field.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
 
-                if field.sensitive || field.fieldType == .password || field.fieldType == .sshPrivateKey {
-                    ColoredSecretText(
-                        text: field.value,
-                        font: .system(.body, design: .monospaced).monospacedDigit(),
-                        isMasked: !isRevealed
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text(field.value)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if field.copyable && !field.value.isEmpty {
-                    triggerFieldCopy(
-                        id: field.id,
-                        value: field.value,
-                        label: field.label,
-                        isSensitive: field.sensitive
-                    )
-                }
-            }
-
-            if !field.value.isEmpty {
-                HStack(spacing: 4) {
-                    if field.sensitive {
-                        Button {
-                            if revealedFieldIDs.contains(field.id) {
-                                revealedFieldIDs.remove(field.id)
-                            } else {
-                                revealedFieldIDs.insert(field.id)
-                            }
-                        } label: {
-                            Image(systemName: isRevealed ? "eye.slash" : "eye")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 34, height: 34)
-                                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        if field.sensitive || field.fieldType == .password || field.fieldType == .sshPrivateKey {
+                            ColoredSecretText(
+                                text: field.value,
+                                font: .system(.body, design: .monospaced).monospacedDigit(),
+                                isMasked: !isRevealed
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if field.fieldType == .url {
+                            Text(field.value)
+                                .font(.system(.subheadline, design: .monospaced))
+                                .lineLimit(3)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text(field.value)
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isRevealed ? store.l10n.hide : store.l10n.reveal)
                     }
-
-                    if field.copyable {
-                        Button {
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if field.copyable && !field.value.isEmpty {
                             triggerFieldCopy(
                                 id: field.id,
                                 value: field.value,
                                 label: field.label,
                                 isSensitive: field.sensitive
                             )
-                        } label: {
-                            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(isCopied ? KeysmithColors.success : KeysmithColors.accent)
-                                .frame(width: 34, height: 34)
-                                .background(
-                                    (isCopied ? KeysmithColors.success : KeysmithColors.accent).opacity(0.14),
-                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                )
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(store.l10n.copy)
                     }
 
-                    Menu {
-                        if field.copyable {
-                            Button {
-                                triggerFieldCopy(
-                                    id: field.id,
-                                    value: field.value,
-                                    label: field.label,
-                                    isSensitive: field.sensitive
-                                )
-                            } label: {
-                                Label(store.l10n.copy, systemImage: "doc.on.doc")
-                            }
-                        }
-                        if field.sensitive {
-                            Button {
-                                if revealedFieldIDs.contains(field.id) {
-                                    revealedFieldIDs.remove(field.id)
-                                } else {
-                                    revealedFieldIDs.insert(field.id)
-                                }
-                            } label: {
-                                Label(
-                                    isRevealed ? store.l10n.hide : store.l10n.reveal,
-                                    systemImage: isRevealed ? "eye.slash" : "eye"
-                                )
-                            }
-                        }
-                        Button {
-                            largeTypeTarget = LargeTypePayload(
-                                title: field.label,
-                                secret: field.value,
-                                copyable: field.copyable,
-                                isSensitive: field.sensitive
-                            )
-                        } label: {
-                            Label(store.l10n.largeType, systemImage: "textformat.size.larger")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 34)
-                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    if !field.value.isEmpty {
+                        fieldActionButtons(
+                            field: field,
+                            isRevealed: isRevealed,
+                            isCopied: isCopied,
+                            compact: false
+                        )
                     }
-                    .accessibilityLabel(store.l10n.largeType)
                 }
             }
         }
@@ -490,11 +432,7 @@ public struct ItemDetailView: View {
             }
             if field.sensitive {
                 Button {
-                    if revealedFieldIDs.contains(field.id) {
-                        revealedFieldIDs.remove(field.id)
-                    } else {
-                        revealedFieldIDs.insert(field.id)
-                    }
+                    toggleReveal(field.id)
                 } label: {
                     Label(
                         isRevealed ? store.l10n.hide : store.l10n.reveal,
@@ -515,6 +453,213 @@ public struct ItemDetailView: View {
                 }
             }
         }
+    }
+
+    private func multilineBlockFieldRow(
+        _ field: KSItemField,
+        isRevealed: Bool,
+        isCopied: Bool
+    ) -> some View {
+        let lineCount = field.value.split(separator: "\n", omittingEmptySubsequences: false).count
+        let hasOverflow = lineCount > 6 || field.value.count > 320
+        let isExpanded = expandedMultilineFieldIDs.contains(field.id)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(field.label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 4)
+
+                if !field.value.isEmpty {
+                    fieldActionButtons(
+                        field: field,
+                        isRevealed: isRevealed,
+                        isCopied: isCopied,
+                        compact: true
+                    )
+                }
+            }
+
+            if !isRevealed {
+                HStack {
+                    Text("••••••••••••")
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if lineCount > 1 {
+                        Text(store.l10n.t(zhCN: "\(lineCount) 行", en: "\(lineCount) lines"))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    toggleReveal(field.id)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(field.value)
+                        .font(.system(.footnote, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(hasOverflow && !isExpanded ? 6 : nil)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if hasOverflow {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if isExpanded {
+                                    expandedMultilineFieldIDs.remove(field.id)
+                                } else {
+                                    expandedMultilineFieldIDs.insert(field.id)
+                                }
+                            }
+                        } label: {
+                            Text(
+                                isExpanded
+                                    ? store.l10n.t(zhCN: "收起", en: "Show Less")
+                                    : store.l10n.t(zhCN: "展开全部（\(lineCount) 行）", en: "Show All (\(lineCount) lines)")
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(KeysmithColors.accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fieldActionButtons(
+        field: KSItemField,
+        isRevealed: Bool,
+        isCopied: Bool,
+        compact: Bool
+    ) -> some View {
+        let iconSide: CGFloat = compact ? 30 : 34
+        let menuWidth: CGFloat = compact ? 28 : 32
+        let corner: CGFloat = compact ? 8 : 9
+
+        HStack(spacing: 4) {
+            if field.sensitive {
+                Button {
+                    toggleReveal(field.id)
+                } label: {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                        .font(compact ? .caption : .subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: iconSide, height: iconSide)
+                        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isRevealed ? store.l10n.hide : store.l10n.reveal)
+            }
+
+            if field.fieldType == .url, let parsed = openableHttpUrl(field.value) {
+                Button {
+                    openURL(parsed)
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(compact ? .caption : .subheadline)
+                        .foregroundStyle(KeysmithColors.accent)
+                        .frame(width: iconSide, height: iconSide)
+                        .background(KeysmithColors.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.l10n.t(zhCN: "打开网址", en: "Open URL"))
+            }
+
+            if field.copyable {
+                Button {
+                    triggerFieldCopy(
+                        id: field.id,
+                        value: field.value,
+                        label: field.label,
+                        isSensitive: field.sensitive
+                    )
+                } label: {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .font((compact ? Font.caption : Font.subheadline).weight(.medium))
+                        .foregroundStyle(isCopied ? KeysmithColors.success : KeysmithColors.accent)
+                        .frame(width: iconSide, height: iconSide)
+                        .background(
+                            (isCopied ? KeysmithColors.success : KeysmithColors.accent).opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.l10n.copy)
+            }
+
+            Menu {
+                if field.copyable {
+                    Button {
+                        triggerFieldCopy(
+                            id: field.id,
+                            value: field.value,
+                            label: field.label,
+                            isSensitive: field.sensitive
+                        )
+                    } label: {
+                        Label(store.l10n.copy, systemImage: "doc.on.doc")
+                    }
+                }
+                if field.sensitive {
+                    Button {
+                        toggleReveal(field.id)
+                    } label: {
+                        Label(
+                            isRevealed ? store.l10n.hide : store.l10n.reveal,
+                            systemImage: isRevealed ? "eye.slash" : "eye"
+                        )
+                    }
+                }
+                Button {
+                    largeTypeTarget = LargeTypePayload(
+                        title: field.label,
+                        secret: field.value,
+                        copyable: field.copyable,
+                        isSensitive: field.sensitive
+                    )
+                } label: {
+                    Label(store.l10n.largeType, systemImage: "textformat.size.larger")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(compact ? .caption : .subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: menuWidth, height: iconSide)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+            }
+            .accessibilityLabel(store.l10n.largeType)
+        }
+    }
+
+    private func toggleReveal(_ fieldId: String) {
+        if revealedFieldIDs.contains(fieldId) {
+            revealedFieldIDs.remove(fieldId)
+        } else {
+            revealedFieldIDs.insert(fieldId)
+        }
+    }
+
+    private func openableHttpUrl(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else { return nil }
+        return url
     }
 
     private func totpLiveCard(_ secretOrUri: String) -> some View {
