@@ -67,6 +67,7 @@ export function ItemList({ searchInputRef }: ItemListProps) {
   const setNewItemOpen = useUiStore((s) => s.setNewItemOpen);
   const setWatchtowerIssueFilter = useUiStore((s) => s.setWatchtowerIssueFilter);
   const stopEditing = useUiStore((s) => s.stopEditing);
+  const runOrConfirmDiscard = useUiStore((s) => s.runOrConfirmDiscard);
   const getFilter = useUiStore((s) => s.getFilter);
   const showToast = useUiStore((s) => s.showToast);
   const trashAutoPurgeDays = useSessionStore((s) => s.trashAutoPurgeDays ?? 30);
@@ -104,9 +105,11 @@ export function ItemList({ searchInputRef }: ItemListProps) {
           : Math.max(0, currentIdx <= 0 ? 0 : currentIdx - 1);
       const target = items[nextIdx];
       if (target) {
-        stopEditing();
-        void selectItem(target.id);
-        virtualizer.scrollToIndex(nextIdx, { align: 'auto' });
+        runOrConfirmDiscard(() => {
+          stopEditing();
+          void selectItem(target.id);
+          virtualizer.scrollToIndex(nextIdx, { align: 'auto' });
+        });
       }
     }
   };
@@ -134,9 +137,11 @@ export function ItemList({ searchInputRef }: ItemListProps) {
       return;
     }
 
-    setLastClickedIdx(idx);
-    stopEditing();
-    void selectItem(id);
+    runOrConfirmDiscard(() => {
+      setLastClickedIdx(idx);
+      stopEditing();
+      void selectItem(id);
+    });
   };
 
   const clearSelection = () => {

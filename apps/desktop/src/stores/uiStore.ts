@@ -60,6 +60,8 @@ interface UiStore {
   sortBy: SortBy;
   isEditing: boolean;
   creatingDraftCategory: ItemCategory | null;
+  editorDirty: boolean;
+  pendingEditorNav: (() => void) | null;
 
   sidebarWidth: number;
   listWidth: number;
@@ -99,6 +101,10 @@ interface UiStore {
   startEditingExisting: () => void;
   startCreatingDraft: (category: ItemCategory) => void;
   stopEditing: () => void;
+  setEditorDirty: (dirty: boolean) => void;
+  clearPendingEditorNav: () => void;
+  runOrConfirmDiscard: (action: () => void) => void;
+  confirmDiscardAndProceed: () => void;
 
   setSidebarWidth: (width: number) => void;
   setListWidth: (width: number) => void;
@@ -173,6 +179,8 @@ export const useUiStore = create<UiStore>((set, get) => ({
   sortBy: 'title_asc',
   isEditing: false,
   creatingDraftCategory: null,
+  editorDirty: false,
+  pendingEditorNav: null,
 
   sidebarWidth: readNum('keysmith:sidebarWidth', 228, 190, 320),
   listWidth: readNum('keysmith:listWidth', 292, 240, 420),
@@ -212,126 +220,218 @@ export const useUiStore = create<UiStore>((set, get) => ({
   },
 
   setActiveVault: (vaultId) =>
-    set({
-      activeVaultId: vaultId,
-      activeView: get().activeView === 'trash' ? 'all' : get().activeView,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeVaultId: vaultId,
+        activeView: get().activeView === 'trash' ? 'all' : get().activeView,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewAll: () =>
-    set({
-      activeView: 'all',
-      activeCategory: null,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'all',
+        activeCategory: null,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewFavorites: () =>
-    set({
-      activeView: 'favorites',
-      activeCategory: null,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'favorites',
+        activeCategory: null,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewArchived: () =>
-    set({
-      activeView: 'archived',
-      activeCategory: null,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'archived',
+        activeCategory: null,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewPasskeys: () =>
-    set({
-      activeView: 'passkeys',
-      activeCategory: null,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'passkeys',
+        activeCategory: null,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewWatchtower: () =>
-    set({
-      activeView: 'watchtower',
-      activeCategory: null,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'watchtower',
+        activeCategory: null,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewSend: () =>
-    set({
-      activeView: 'send',
-      activeCategory: null,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'send',
+        activeCategory: null,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewCategory: (category) =>
-    set({
-      activeView: 'category',
-      activeCategory: category,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'category',
+        activeCategory: category,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewTag: (tag) =>
-    set({
-      activeView: 'tag',
-      activeTag: tag,
-      activeCategory: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'tag',
+        activeTag: tag,
+        activeCategory: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setViewTrash: () =>
-    set({
-      activeView: 'trash',
-      activeCategory: null,
-      activeTag: null,
-      activeWatchtowerFilter: null,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'trash',
+        activeCategory: null,
+        activeTag: null,
+        activeWatchtowerFilter: null,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setWatchtowerIssueFilter: (issue) =>
-    set({
-      activeView: issue ? 'watchtower' : 'watchtower',
-      activeWatchtowerFilter: issue,
-      isEditing: false,
-      creatingDraftCategory: null,
-    }),
+    get().runOrConfirmDiscard(() =>
+      set({
+        activeView: 'watchtower',
+        activeWatchtowerFilter: issue,
+        isEditing: false,
+        creatingDraftCategory: null,
+        editorDirty: false,
+        pendingEditorNav: null,
+      }),
+    ),
 
   setSearchQuery: (searchQuery) => set({ searchQuery }),
 
   setSortBy: (sortBy) => set({ sortBy }),
 
-  startEditingExisting: () => set({ isEditing: true, creatingDraftCategory: null }),
-
-  startCreatingDraft: (category) =>
+  startEditingExisting: () =>
     set({
       isEditing: true,
-      creatingDraftCategory: category,
-      newItemOpen: false,
-      activeView: get().activeView === 'watchtower' || get().activeView === 'trash' ? 'all' : get().activeView,
+      creatingDraftCategory: null,
+      editorDirty: false,
+      pendingEditorNav: null,
     }),
 
-  stopEditing: () => set({ isEditing: false, creatingDraftCategory: null }),
+  startCreatingDraft: (category) =>
+    get().runOrConfirmDiscard(() =>
+      set({
+        isEditing: true,
+        creatingDraftCategory: category,
+        editorDirty: false,
+        pendingEditorNav: null,
+        newItemOpen: false,
+        activeView:
+          get().activeView === 'watchtower' || get().activeView === 'trash'
+            ? 'all'
+            : get().activeView,
+      }),
+    ),
+
+  stopEditing: () =>
+    set({
+      isEditing: false,
+      creatingDraftCategory: null,
+      editorDirty: false,
+      pendingEditorNav: null,
+    }),
+
+  setEditorDirty: (editorDirty) => set({ editorDirty }),
+
+  clearPendingEditorNav: () => set({ pendingEditorNav: null }),
+
+  runOrConfirmDiscard: (action) => {
+    const s = get();
+    if (s.isEditing && s.editorDirty) {
+      set({ pendingEditorNav: action });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('ks:editor-request-cancel', { detail: { forceBanner: true } }),
+        );
+      }
+      return;
+    }
+    action();
+  },
+
+  confirmDiscardAndProceed: () => {
+    const pending = get().pendingEditorNav;
+    set({
+      isEditing: false,
+      creatingDraftCategory: null,
+      editorDirty: false,
+      pendingEditorNav: null,
+    });
+    pending?.();
+  },
 
   setSidebarWidth: (width) => {
     const clamped = Math.min(320, Math.max(190, Math.round(width)));
@@ -414,6 +514,8 @@ export const useUiStore = create<UiStore>((set, get) => ({
       activeWatchtowerFilter: null,
       isEditing: false,
       creatingDraftCategory: null,
+      editorDirty: false,
+      pendingEditorNav: null,
       sendPrefill,
     }),
   clearSendPrefill: () => set({ sendPrefill: null }),
@@ -431,6 +533,8 @@ export const useUiStore = create<UiStore>((set, get) => ({
       searchQuery: '',
       isEditing: false,
       creatingDraftCategory: null,
+      editorDirty: false,
+      pendingEditorNav: null,
       largeType: null,
       newItemOpen: false,
       quickAccessOpen: false,

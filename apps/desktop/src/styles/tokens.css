@@ -760,8 +760,7 @@ dialog.ks-dialog-dark[open]:where(:not([data-closing]))::backdrop {
   [popover].ks-anchored-popover,
   [popover].ks-anchored-popover-end {
     position: fixed;
-    inset: 50% auto auto 50%;
-    transform: translate(-50%, -50%);
+    inset: auto;
     margin: 0;
   }
 }

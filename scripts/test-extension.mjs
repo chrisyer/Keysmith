@@ -69,6 +69,34 @@ for (const loc of locales) {
   for (const key of testKeys) {
     const val = i18nSandbox.KeysmithI18n.t(key, { rpId: 'paypal.com', title: 'Demo' });
     assert.ok(val && val !== key, `Missing or untranslated key ${loc}.${key}`);
+    assert.ok(!val.includes('{biometric}'), `Unresolved {biometric} in ${loc}.${key}: ${val}`);
+  }
+}
+
+for (const [platform, expectedBio] of [
+  ['Win32', 'Windows Hello'],
+  ['Linux x86_64', 'Polkit'],
+  ['MacIntel', 'Touch ID'],
+]) {
+  const platSandbox = { chrome: {}, navigator: { language: 'en', platform } };
+  platSandbox.globalThis = platSandbox;
+  vm.runInNewContext(i18nCode, platSandbox);
+  await platSandbox.KeysmithI18n.ready();
+  for (const loc of locales) {
+    await platSandbox.KeysmithI18n.setLanguageMode(loc);
+    for (const bioKey of [
+      'btnUnlockTouchId',
+      'btnUnlockingTouchId',
+      'toastTouchIdFailed',
+      'repromptBiometricBtn',
+    ]) {
+      const val = platSandbox.KeysmithI18n.t(bioKey);
+      assert.ok(
+        val.includes(expectedBio),
+        `Expected ${expectedBio} in ${loc}.${bioKey} on ${platform}, got: ${val}`,
+      );
+      assert.ok(!val.includes('{biometric}'), `Unresolved {biometric} in ${loc}.${bioKey}`);
+    }
   }
 }
 

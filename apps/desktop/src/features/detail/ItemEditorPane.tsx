@@ -9,6 +9,7 @@ import {
   ChevronRight,
   ClipboardPaste,
   Clock,
+  Eye,
   EyeOff,
   Fingerprint,
   Globe,
@@ -189,6 +190,38 @@ function hasExistingSingletonPreset(draft: ItemDraft, presetId: string): boolean
   return false;
 }
 
+function resolveInputProps(
+  field: ItemField,
+  isRevealed: boolean,
+): { type: React.HTMLInputTypeAttribute; inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'] } {
+  if (field.fieldType === 'password' || (field.sensitive && field.fieldType !== 'totp')) {
+    return { type: isRevealed ? 'text' : 'password' };
+  }
+  switch (field.fieldType) {
+    case 'email':
+      return { type: 'email', inputMode: 'email' };
+    case 'url':
+      return { type: 'url', inputMode: 'url' };
+    case 'phone':
+      return { type: 'tel', inputMode: 'tel' };
+    case 'number':
+      return { type: 'text', inputMode: 'decimal' };
+    case 'date':
+      return !field.value || /^\d{4}-\d{2}-\d{2}$/.test(field.value)
+        ? { type: 'date' }
+        : { type: 'text' };
+    default:
+      return { type: 'text' };
+  }
+}
+
+function focusRowValueInput(e: React.MouseEvent<HTMLDivElement>): void {
+  if (e.target instanceof Element && e.target.closest('input, textarea, select, button, label, a')) {
+    return;
+  }
+  e.currentTarget.querySelector<HTMLElement>('[data-field-value-input="true"]')?.focus();
+}
+
 interface ItemEditorPaneProps {
   initialDraft: ItemDraft;
   isNew: boolean;
@@ -216,6 +249,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   const [sshGenerating, setSshGenerating] = useState(false);
   const [qrBusyFieldId, setQrBusyFieldId] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [revealedFieldIds, setRevealedFieldIds] = useState<Record<string, boolean>>({});
   const [addMenuState, setAddMenuState] = useState<{
     sectionId: string;
     top?: number;
@@ -268,6 +302,9 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
 
   const getFilter = useUiStore((s) => s.getFilter);
   const stopEditing = useUiStore((s) => s.stopEditing);
+  const setEditorDirty = useUiStore((s) => s.setEditorDirty);
+  const clearPendingEditorNav = useUiStore((s) => s.clearPendingEditorNav);
+  const confirmDiscardAndProceed = useUiStore((s) => s.confirmDiscardAndProceed);
   const showToast = useUiStore((s) => s.showToast);
 
   const selectableVaults = useMemo(
@@ -309,12 +346,18 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
     setDomainIconHost(initialDraft.icon?.kind === 'domain' ? initialDraft.icon.host : '');
     setLinkedSearch('');
     setConfirmDiscard(false);
+    setRevealedFieldIds({});
     setAddMenuState(null);
     setVaultMenuState(null);
     setFieldMenuState(null);
     setPointerDrag(null);
     pointerDragRef.current = null;
   }, [initialDraft, draftSessionKey]);
+
+  useEffect(() => {
+    setEditorDirty(isDirty);
+    return () => setEditorDirty(false);
+  }, [isDirty, setEditorDirty]);
 
   useEffect(() => {
     if (!isDirty && confirmDiscard) {
@@ -451,7 +494,15 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   }, [fieldMenuState]);
 
   useEffect(() => {
-    const onRequestCancel = () => {
+    const onRequestCancel = (e: Event) => {
+      const forceBanner = Boolean((e as CustomEvent<{ forceBanner?: boolean }>)?.detail?.forceBanner);
+      if (forceBanner) {
+        setFieldMenuState(null);
+        setVaultMenuState(null);
+        setAddMenuState(null);
+        setConfirmDiscard(true);
+        return;
+      }
       if (fieldMenuStateRef.current) {
         setFieldMenuState(null);
         fieldMenuTriggerRef.current?.focus({ preventScroll: true });
@@ -467,20 +518,27 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
         return;
       }
       if (!isDirtyRef.current) {
+        clearPendingEditorNav();
+        setEditorDirty(false);
         stopEditing();
         return;
       }
-      setConfirmDiscard((prev) => !prev);
+      setConfirmDiscard((prev) => {
+        if (prev) clearPendingEditorNav();
+        return !prev;
+      });
     };
     window.addEventListener('ks:editor-request-cancel', onRequestCancel);
     return () => window.removeEventListener('ks:editor-request-cancel', onRequestCancel);
-  }, [stopEditing]);
+  }, [stopEditing, clearPendingEditorNav, setEditorDirty]);
 
   const requestCancel = () => {
+    clearPendingEditorNav();
     setVaultMenuState(null);
     setAddMenuState(null);
     setFieldMenuState(null);
     if (!isDirty) {
+      setEditorDirty(false);
       stopEditing();
       return;
     }
@@ -544,6 +602,8 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
           kind: 'info',
         });
       }
+      clearPendingEditorNav();
+      setEditorDirty(false);
       stopEditing();
     } finally {
       setSaving(false);
@@ -1097,7 +1157,10 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setConfirmDiscard(false)}
+                onClick={() => {
+                  setConfirmDiscard(false);
+                  clearPendingEditorNav();
+                }}
                 className="px-2.5 py-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
                 {dict.editor.keepEditingBtn}
@@ -1106,7 +1169,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                 type="button"
                 onClick={() => {
                   setConfirmDiscard(false);
-                  stopEditing();
+                  confirmDiscardAndProceed();
                 }}
                 className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-white font-medium cursor-pointer"
               >
@@ -1118,7 +1181,14 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
       </header>
 
       {/* Scrollable Editor Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto ks-scroll px-7 py-5 space-y-5">
+      <div
+        onScroll={() => {
+          if (addMenuState) setAddMenuState(null);
+          if (vaultMenuState) setVaultMenuState(null);
+          if (fieldMenuState) setFieldMenuState(null);
+        }}
+        className="flex-1 min-h-0 overflow-y-auto ks-scroll px-7 py-5 space-y-5"
+      >
         {draft.sections.map((section, sIdx) => (
           <div
             key={section.id}
@@ -1187,6 +1257,10 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                   pointerDrag.overIdx === fIdx;
                 const isFieldMenuOpen =
                   fieldMenuState?.sectionId === section.id && fieldMenuState?.fieldId === field.id;
+                const isMaskable =
+                  field.fieldType === 'password' || (field.sensitive && field.fieldType !== 'totp');
+                const isRevealed = Boolean(revealedFieldIds[field.id]);
+                const inputProps = resolveInputProps(field, isRevealed);
 
                 return (
                   <div
@@ -1199,6 +1273,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                         fieldCardRefs.current.delete(mapKey);
                       }
                     }}
+                    onClick={focusRowValueInput}
                     className={`ks-flat-row group relative flex items-start gap-2 px-4 py-2.5 hover:bg-[var(--bg-hover)] transition-colors ${
                       isDraggedCard ? 'opacity-55 ring-1 ring-[var(--accent-primary)]/45' : ''
                     }`}
@@ -1225,6 +1300,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                       <div className="flex items-center gap-1.5 min-w-0">
                         <input
                           type="text"
+                          tabIndex={-1}
                           value={field.label}
                           onChange={(e) => updateField(section.id, field.id, { label: e.target.value })}
                           placeholder={dict.editor.fieldLabelPlaceholder}
@@ -1244,6 +1320,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
 
                       {isMultiline ? (
                         <textarea
+                          data-field-value-input="true"
                           rows={3}
                           value={field.value}
                           onChange={(e) => updateField(section.id, field.id, { value: e.target.value })}
@@ -1256,7 +1333,9 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                         />
                       ) : (
                         <input
-                          type="text"
+                          data-field-value-input="true"
+                          type={inputProps.type}
+                          inputMode={inputProps.inputMode}
                           value={field.value}
                           onChange={(e) => updateField(section.id, field.id, { value: e.target.value })}
                           autoComplete={isSecret ? 'off' : undefined}
@@ -1309,11 +1388,28 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0 pt-1">
+                      {!isMultiline && isMaskable && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRevealedFieldIds((prev) => ({ ...prev, [field.id]: !prev[field.id] }))
+                          }
+                          title={isRevealed ? dict.detail.hideFieldTitle : dict.detail.showFieldTitle}
+                          aria-label={fmt(
+                            isRevealed ? dict.detail.hideFieldAria : dict.detail.showFieldAria,
+                            { label: field.label || dict.editor.fieldLabelPlaceholder },
+                          )}
+                          className="p-1.5 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
+                        >
+                          {isRevealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      )}
                       {field.fieldType === 'password' && (
                         <GeneratorPopover
-                          onUsePassword={(generated) =>
-                            updateField(section.id, field.id, { value: generated })
-                          }
+                          onUsePassword={(generated) => {
+                            updateField(section.id, field.id, { value: generated });
+                            setRevealedFieldIds((prev) => ({ ...prev, [field.id]: true }));
+                          }}
                         />
                       )}
                       <button
@@ -1466,8 +1562,13 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
           ) : (
             <div className="divide-y divide-[var(--border-subtle)]">
               {draft.urls.map((u) => (
-                <div key={u.id} className="ks-flat-row group px-4 py-2.5 flex items-center gap-2 hover:bg-[var(--bg-hover)]">
+                <div
+                  key={u.id}
+                  onClick={focusRowValueInput}
+                  className="ks-flat-row group px-4 py-2.5 flex items-center gap-2 hover:bg-[var(--bg-hover)]"
+                >
                   <input
+                    data-field-value-input="true"
                     type="url"
                     value={u.uri}
                     onChange={(e) =>

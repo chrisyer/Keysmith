@@ -31,7 +31,7 @@ import { useUiStore } from './stores/uiStore';
 import { useVaultStore } from './stores/vaultStore';
 import { formatShortcutMac, isMacPlatform } from './utils/shortcuts';
 import { applyThemeMode, subscribeThemeChanges } from './utils/theme';
-import { ensurePopoverPolyfill } from './utils/topLayer';
+import { ensurePopoverPolyfill, installAnchoredPopoverFallback } from './utils/topLayer';
 
 const SettingsModal = lazy(() =>
   import('./features/modals/SettingsModal').then((m) => ({ default: m.SettingsModal })),
@@ -123,6 +123,7 @@ function MainWorkspaceApp() {
 
   useEffect(() => {
     ensurePopoverPolyfill();
+    const unsubPopoverAnchor = installAnchoredPopoverFallback();
     void initSession().then(() => {
       if (isTauriRuntime()) {
         void tauriClient.windowMainReady();
@@ -222,6 +223,7 @@ function MainWorkspaceApp() {
     });
 
     return () => {
+      unsubPopoverAnchor();
       unsubTheme();
       unsubState();
       unsubSync();

@@ -96,3 +96,112 @@ export function announceAria(message: string): void {
     });
   }
 }
+
+const ANCHORED_POPOVER_SELECTOR = '[popover].ks-anchored-popover, [popover].ks-anchored-popover-end';
+
+function findPopoverTrigger(popover: HTMLElement, source?: Element | null): Element | null {
+  if (source instanceof Element) return source;
+  if (popover.id) {
+    return document.querySelector(`[popovertarget="${CSS.escape(popover.id)}"]`);
+  }
+  return null;
+}
+
+function clearAnchoredPopoverInlineStyles(popover: HTMLElement): void {
+  popover.style.left = '';
+  popover.style.top = '';
+  popover.style.right = '';
+  popover.style.bottom = '';
+  popover.style.transform = '';
+  popover.style.margin = '';
+}
+
+function positionAnchoredPopover(popover: HTMLElement, trigger: Element): void {
+  const trigRect = trigger.getBoundingClientRect();
+  const popRect = popover.getBoundingClientRect();
+  if (popRect.width === 0 && popRect.height === 0) return;
+
+  const margin = 12;
+  const gap = 6;
+  const isEnd = popover.classList.contains('ks-anchored-popover-end');
+  const preferredLeft = isEnd ? trigRect.right - popRect.width : trigRect.left;
+  const maxLeft = Math.max(margin, window.innerWidth - popRect.width - margin);
+  const left = Math.max(margin, Math.min(preferredLeft, maxLeft));
+
+  const spaceBelow = window.innerHeight - trigRect.bottom - margin - gap;
+  const spaceAbove = trigRect.top - margin - gap;
+  const preferredTop =
+    spaceBelow >= popRect.height || spaceBelow >= spaceAbove
+      ? trigRect.bottom + gap
+      : trigRect.top - gap - popRect.height;
+  const maxTop = Math.max(margin, window.innerHeight - popRect.height - margin);
+  const top = Math.max(margin, Math.min(preferredTop, maxTop));
+
+  popover.style.left = `${Math.round(left)}px`;
+  popover.style.top = `${Math.round(top)}px`;
+  popover.style.right = 'auto';
+  popover.style.bottom = 'auto';
+  popover.style.transform = 'none';
+  popover.style.margin = '0';
+}
+
+export function installAnchoredPopoverFallback(): () => void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return () => {};
+  }
+  if (window.CSS?.supports?.('position-area', 'block-end')) {
+    return () => {};
+  }
+
+  const onToggle = (e: Event) => {
+    const target = e.target;
+    if (!(target instanceof HTMLElement) || !target.matches(ANCHORED_POPOVER_SELECTOR)) return;
+    const toggleEv = e as Event & { newState?: string; source?: Element | null };
+    if (toggleEv.newState === 'closed') {
+      clearAnchoredPopoverInlineStyles(target);
+      return;
+    }
+    if (toggleEv.newState !== 'open') return;
+
+    const trigger = findPopoverTrigger(target, toggleEv.source);
+    if (!trigger) return;
+
+    const apply = () => positionAnchoredPopover(target, trigger);
+    apply();
+    if (target.getBoundingClientRect().width === 0) {
+      requestAnimationFrame(apply);
+    }
+  };
+
+  const closeOpenPopovers = (scrollTarget?: EventTarget | null) => {
+    const popovers = document.querySelectorAll<HTMLElement>(ANCHORED_POPOVER_SELECTOR);
+    for (const pop of popovers) {
+      let isOpen = pop.classList.contains(':popover-open');
+      if (!isOpen) {
+        try {
+          isOpen = pop.matches(':popover-open');
+        } catch {
+          isOpen = false;
+        }
+      }
+      if (!isOpen) continue;
+      if (scrollTarget instanceof Node && pop.contains(scrollTarget)) continue;
+      (pop as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
+    }
+  };
+
+  const onScroll = (e: Event) => closeOpenPopovers(e.target);
+  const onResize = () => closeOpenPopovers();
+
+  document.addEventListener('beforetoggle', onToggle, true);
+  document.addEventListener('toggle', onToggle, true);
+  window.addEventListener('scroll', onScroll, true);
+  window.addEventListener('resize', onResize);
+
+  return () => {
+    document.removeEventListener('beforetoggle', onToggle, true);
+    document.removeEventListener('toggle', onToggle, true);
+    window.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('resize', onResize);
+  };
+}
