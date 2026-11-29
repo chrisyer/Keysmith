@@ -4215,7 +4215,15 @@ impl CloudBackend {
             let smk = stretch_master_key(&mk)?;
             unprotect_user_symmetric_key(&protected, &smk)
                 .map_err(|_| CoreError::auth("主密码校验失败，无法导出"))?;
-            build_export_content(&fmt, &vaults, &items, &usk, pass_owned.as_deref())
+            let kdbx_fallback = if fmt.trim().eq_ignore_ascii_case("kdbx") {
+                pass_owned
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(Some(pw_owned.as_str()))
+            } else {
+                pass_owned.as_deref()
+            };
+            build_export_content(&fmt, &vaults, &items, &usk, kdbx_fallback)
         })
         .await
         .map_err(|e| CoreError::Internal(format!("导出任务执行失败: {e}")))??;

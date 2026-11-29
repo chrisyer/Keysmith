@@ -131,9 +131,23 @@ function MainWorkspaceApp() {
   useEffect(() => {
     ensurePopoverPolyfill();
     const unsubPopoverAnchor = installAnchoredPopoverFallback();
+    const openLocalPathInAuth = (path: string) => {
+      const clean = path.trim();
+      if (!clean) return;
+      useUiStore.getState().setPendingLocalAuthTarget({ kind: 'open_local', path: clean });
+      if (useSessionStore.getState().status !== 'Unauthenticated') {
+        useSessionStore.getState().startAddingAccount();
+      }
+    };
+
     void initSession().then(() => {
       if (isTauriRuntime()) {
         void tauriClient.windowMainReady();
+        void tauriClient.localVaultTakePendingOpenPath().then((pendingPath) => {
+          if (pendingPath) {
+            openLocalPathInAuth(pendingPath);
+          }
+        });
       }
       if (useSessionStore.getState().status === 'Unlocked') {
         void refreshAll(useUiStore.getState().getFilter());
@@ -145,11 +159,24 @@ function MainWorkspaceApp() {
       (mode) => setThemeMode(mode),
     );
 
-    const unsubState = tauriClient.onEvent('session:state_changed', ({ status }) => {
+    const unsubState = tauriClient.onEvent('session:state_changed', ({ status, reason }) => {
       setAuthStatus(status);
       if (status !== 'Unlocked') {
         resetSensitiveUiOnLock();
         clearOnLock();
+      } else if (
+        reason === 'local_sync' ||
+        reason === 'local_merge_conflicts' ||
+        reason === 'local_apply_journal' ||
+        reason === 'local_set_target'
+      ) {
+        void useSessionStore.getState().refreshSessionState();
+      }
+    });
+
+    const unsubOpenLocalVault = tauriClient.onEvent('ui:open_local_vault', (payload) => {
+      if (payload?.path) {
+        openLocalPathInAuth(payload.path);
       }
     });
 
@@ -250,6 +277,7 @@ function MainWorkspaceApp() {
       unsubNewItem();
       unsubFocusSearch();
       unsubSyncVault();
+      unsubOpenLocalVault();
     };
   }, [
     clearOnLock,

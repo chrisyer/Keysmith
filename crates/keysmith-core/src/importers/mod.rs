@@ -1175,6 +1175,17 @@ pub fn build_export_content(
                 .map_err(|e| CoreError::Internal(e.to_string()))?;
             Ok((format!("keysmith-export-{stamp}.csv"), content))
         }
+        "kdbx" => {
+            let kdbx_pw = export_passphrase
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation("导出 KeePass (.kdbx) 需要设置导出密码".to_string())
+                })?;
+            let owned_items: Vec<ItemDetail> = active_items.into_iter().cloned().collect();
+            let res = export_items_to_kdbx(&owned_items, vaults, kdbx_pw, None)?;
+            Ok((res.file_name, B64.encode(res.kdbx_bytes)))
+        }
         _ => Err(CoreError::Validation(format!("不支持的导出格式: {format}"))),
     }
 }

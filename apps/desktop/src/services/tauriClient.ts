@@ -186,6 +186,7 @@ export type TauriEventMap = {
   'ui:focus_search': unknown;
   'ui:sync_vault': unknown;
   'ui:window_shown': unknown;
+  'ui:open_local_vault': { path: string };
 };
 
 type EventListener<K extends keyof TauriEventMap> = (payload: TauriEventMap[K]) => void;
@@ -262,6 +263,7 @@ export interface KeysmithClient {
   localVaultRemoveProfile(vaultId: string): Promise<void>;
   localVaultExportEmergencyKit(): Promise<ExportResult>;
   localVaultGetItemHistory(itemId: string): Promise<LocalItemHistoryEntry[]>;
+  localVaultTakePendingOpenPath(): Promise<string | null>;
   snapshotList(): Promise<LocalSnapshotInfo[]>;
   snapshotCreate(): Promise<LocalSnapshotInfo>;
   snapshotRestore(snapshotId: string): Promise<ImportSummary>;
@@ -647,6 +649,15 @@ class KeysmithTauriClient implements KeysmithClient {
       return await invokeCore<LocalItemHistoryEntry[]>('local_vault_get_item_history', { itemId });
     } catch (err) {
       if (isCommandMissingError(err)) return [];
+      throw err;
+    }
+  }
+
+  async localVaultTakePendingOpenPath(): Promise<string | null> {
+    try {
+      return await invokeCore<string | null>('local_vault_take_pending_open_path');
+    } catch (err) {
+      if (isCommandMissingError(err)) return null;
       throw err;
     }
   }
@@ -1820,6 +1831,10 @@ class KeysmithPrototypeClient implements KeysmithClient {
 
   async localVaultGetItemHistory(itemId: string): Promise<LocalItemHistoryEntry[]> {
     return structuredClone(this.demoLocalItemHistory.get(itemId) ?? []);
+  }
+
+  async localVaultTakePendingOpenPath(): Promise<string | null> {
+    return null;
   }
 
   async snapshotList(): Promise<LocalSnapshotInfo[]> {
