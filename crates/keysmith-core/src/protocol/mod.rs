@@ -674,20 +674,67 @@ struct GitHubReleaseDto {
     body: Option<String>,
 }
 
-/// Compare two semver strings (with optional leading `v` or `-prerelease` suffix).
+/// Compare two SemVer 2.0 strings (with optional leading `v`, `-prerelease`, and `+build`).
 pub fn is_newer_semver(current: &str, latest: &str) -> bool {
-    let parse_triple = |raw: &str| -> Option<(u64, u64, u64)> {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum PreId<'a> {
+        Num(u64),
+        Alpha(&'a str),
+    }
+
+    fn parse_semver(raw: &str) -> Option<((u64, u64, u64), Option<Vec<PreId<'_>>>)> {
         let stripped = raw.trim().trim_start_matches(['v', 'V']);
-        let core = stripped.split('-').next().unwrap_or(stripped);
+        let without_build = stripped.split('+').next().unwrap_or(stripped);
+        let (core, pre_opt) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            Some((c, _)) => (c, None),
+            None => (without_build, None),
+        };
         let mut parts = core.split('.');
         let maj = parts.next()?.parse::<u64>().ok()?;
         let min = parts.next().unwrap_or("0").parse::<u64>().ok()?;
         let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        Some((maj, min, patch))
+        let pre = pre_opt.map(|p| {
+            p.split('.')
+                .map(|seg| match seg.parse::<u64>() {
+                    Ok(n) => PreId::Num(n),
+                    Err(_) => PreId::Alpha(seg),
+                })
+                .collect::<Vec<_>>()
+        });
+        Some(((maj, min, patch), pre))
+    }
+
+    fn compare_pre(a: &[PreId<'_>], b: &[PreId<'_>]) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        for (lhs, rhs) in a.iter().zip(b.iter()) {
+            let ord = match (lhs, rhs) {
+                (PreId::Num(x), PreId::Num(y)) => x.cmp(y),
+                (PreId::Num(_), PreId::Alpha(_)) => Ordering::Less,
+                (PreId::Alpha(_), PreId::Num(_)) => Ordering::Greater,
+                (PreId::Alpha(x), PreId::Alpha(y)) => x.cmp(y),
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
+
+    let (Some((c_core, c_pre)), Some((l_core, l_pre))) =
+        (parse_semver(current), parse_semver(latest))
+    else {
+        return false;
     };
-    match (parse_triple(current), parse_triple(latest)) {
-        (Some(c), Some(l)) => l > c,
-        _ => false,
+
+    if l_core != c_core {
+        return l_core > c_core;
+    }
+
+    match (c_pre, l_pre) {
+        (Some(_), None) => true,
+        (None, Some(_)) | (None, None) => false,
+        (Some(c), Some(l)) => compare_pre(&l, &c) == std::cmp::Ordering::Greater,
     }
 }
 

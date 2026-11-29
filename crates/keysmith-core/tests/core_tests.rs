@@ -2041,12 +2041,20 @@ async fn semver_compare_rsa_org_key_and_offline_revision_preservation() {
     use rsa::{Oaep, RsaPrivateKey};
     use sha1::Sha1;
 
-    // 1. Semver checker
+    // 1. Semver checker (including SemVer 2.0 prerelease precedence)
     assert!(is_newer_semver("0.1.3", "v0.1.4"));
     assert!(is_newer_semver("0.1.3", "0.2.0"));
     assert!(is_newer_semver("0.1.3", "1.0.0"));
     assert!(!is_newer_semver("0.1.3", "v0.1.3"));
     assert!(!is_newer_semver("0.1.3", "0.1.2"));
+    assert!(is_newer_semver("0.1.8", "0.2.0-alpha.1"));
+    assert!(!is_newer_semver("0.2.0-alpha.1", "0.1.8"));
+    assert!(is_newer_semver("0.2.0-alpha.1", "0.2.0-alpha.2"));
+    assert!(is_newer_semver("0.2.0-alpha.2", "0.2.0-alpha.10"));
+    assert!(is_newer_semver("0.2.0-alpha.1", "0.2.0-beta.1"));
+    assert!(is_newer_semver("0.2.0-alpha.1", "0.2.0"));
+    assert!(!is_newer_semver("0.2.0", "0.2.0-alpha.1"));
+    assert!(!is_newer_semver("0.2.0-alpha.1", "v0.2.0-alpha.1"));
 
     // 2. RSA-2048 OAEP-SHA1 org symmetric key decryption
     let mut rng = rand::rngs::OsRng;

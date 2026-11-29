@@ -7,7 +7,7 @@ cask "keysmith" do
 
   url "https://github.com/chrisyer/Keysmith/releases/download/v#{version}/Keysmith_#{version}_#{arch}.dmg"
   name "Keysmith"
-  desc "Zero-knowledge Vaultwarden password & passkey manager for macOS"
+  desc "Zero-knowledge local encrypted vault & Vaultwarden password/passkey manager for macOS"
   homepage "https://github.com/chrisyer/Keysmith"
 
   depends_on macos: ">= :ventura"

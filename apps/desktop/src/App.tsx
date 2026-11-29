@@ -176,6 +176,7 @@ function MainWorkspaceApp() {
         resetSensitiveUiOnLock();
         clearOnLock();
       } else if (
+        reason === 'biometric' ||
         reason === 'local_sync' ||
         reason === 'local_merge_conflicts' ||
         reason === 'local_apply_journal' ||

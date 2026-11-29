@@ -1,6 +1,6 @@
 # Keysmith Browser Extension (Manifest V3)
 
-The Keysmith Browser Extension provides one-click autofill for logins, credit cards, and identities, live TOTP 2FA copying, save/update credential prompts, Chrome password-manager takeover controls, and `navigator.credentials.create` / `navigator.credentials.get` WebAuthn Passkey interception backed by the Keysmith desktop app over Native Messaging.
+The Keysmith Browser Extension provides one-click autofill for logins, credit cards, and identities, live TOTP 2FA copying, save/update credential prompts, Chrome password-manager takeover controls, and `navigator.credentials.create` / `navigator.credentials.get` WebAuthn Passkey interception backed by the Keysmith desktop app over Native Messaging (working seamlessly with both **Offline Local `.keysmith` Vaults** and **Vaultwarden Cloud** accounts, in Chrome/Chromium via `manifest.json` and Firefox via `manifest.firefox.json`, with unified versioning alongside Keysmith Desktop).
 
 ## Supported Languages (Default: English)
 

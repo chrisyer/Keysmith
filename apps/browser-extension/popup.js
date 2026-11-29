@@ -30,6 +30,20 @@ const reloadExtBtn = document.getElementById('reload-ext-btn');
 const neverSaveListEl = document.getElementById('never-save-list');
 const neverSaveEmptyEl = document.getElementById('never-save-empty');
 const settingsExtIdEl = document.getElementById('settings-ext-id');
+const settingsExtVersionEl = document.getElementById('settings-ext-version');
+
+function getExtensionVersionLabel() {
+  try {
+    const manifest = chrome.runtime?.getManifest?.();
+    const raw = (manifest?.version_name || manifest?.version || '').trim();
+    if (raw) {
+      return raw.startsWith('v') ? raw : `v${raw}`;
+    }
+  } catch {
+    // Ignore runtime manifest errors in non-extension contexts
+  }
+  return 'v0.2.0-alpha.1';
+}
 
 const currentListEl = document.getElementById('current-list');
 const currentEmptyEl = document.getElementById('current-empty');
@@ -948,6 +962,9 @@ async function openSettingsView() {
   hideAllMainViews();
   settingsViewEl.classList.remove('hidden');
   settingsExtIdEl.textContent = chrome.runtime.id;
+  if (settingsExtVersionEl) {
+    settingsExtVersionEl.textContent = getExtensionVersionLabel();
+  }
   if (langSelectEl && i18n) {
     langSelectEl.value = i18n.getLanguageMode();
   }
@@ -1206,6 +1223,9 @@ async function init() {
 
   const extId = chrome.runtime.id;
   extIdTextEl.textContent = extId;
+  if (settingsExtVersionEl) {
+    settingsExtVersionEl.textContent = getExtensionVersionLabel();
+  }
   installCmdEl.textContent = `ks install-nmh --chrome ${extId}`;
 
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });

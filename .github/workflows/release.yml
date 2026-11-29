@@ -149,13 +149,21 @@ jobs:
       - name: Build Windows NSIS & MSI installers
         run: |
           cd apps/desktop
-          npx tauri build --bundles nsis,msi
+          VERSION="${{ steps.meta.outputs.version }}"
+          if [[ "$VERSION" == *-* ]]; then
+            # WiX MSI rejects SemVer prerelease identifiers like -alpha.1; ship NSIS for prereleases.
+            npx tauri build --bundles nsis
+          else
+            npx tauri build --bundles nsis,msi
+          fi
 
       - name: Collect Windows installers
         run: |
           mkdir -p dist-release
           cp target/release/bundle/nsis/*.exe dist-release/
-          cp target/release/bundle/msi/*.msi dist-release/
+          if compgen -G "target/release/bundle/msi/*.msi" > /dev/null; then
+            cp target/release/bundle/msi/*.msi dist-release/
+          fi
           ls -la dist-release/
 
       - name: Build & package Keysmith Windows CLI
@@ -330,6 +338,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
             ### Linux Installation
@@ -337,21 +346,21 @@ jobs:
             - **Fedora / RHEL / openSUSE:** Download and install `Keysmith-<version>-1.x86_64.rpm`.
             - **Universal AppImage (one-line install script verifies SHA-256 and installs to `~/.local/bin/keysmith`):**
               ```bash
-              curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/main/install.sh | sh
+              curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/main/install.sh | KEYSMITH_VERSION=${{ github.ref_name }} sh
               ```
             - **Secret Service & Auto-Type:** Requires a Freedesktop Secret Service daemon (`gnome-keyring` or `kwallet`) + Polkit for biometric/presence unlock. Wayland Auto-Type/QR scan uses `wtype`/`ydotool` + `grim`/`spectacle`; X11 uses `xdotool` + `import`/`scrot`.
 
             ### Windows Installation
-            - Download and run `Keysmith_<version>_x64-setup.exe` (NSIS) or `Keysmith_<version>_x64_en-US.msi`.
+            - Download and run `Keysmith_<version>_x64-setup.exe` (NSIS) — or `Keysmith_<version>_x64_en-US.msi` on stable releases.
             - On first launch, the desktop app automatically extracts the browser extension to `%APPDATA%\dev.keysmith.desktop\browser-extension` and registers `NativeMessagingHosts` in the Windows Registry for Chrome / Edge / Brave / Chromium / Vivaldi.
 
             ### macOS Installation (Gatekeeper-friendly)
 
             1. **One-line install script (verifies SHA-256 and installs to `/Applications`):**
                ```bash
-               curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/main/install.sh | sh
+               curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/main/install.sh | KEYSMITH_VERSION=${{ github.ref_name }} sh
                ```
-            2. **Homebrew Cask (supports `brew upgrade --cask chrisyer/keysmith/keysmith`; tap prefix avoids colliding with Homebrew's official `keysmith` cask):**
+            2. **Homebrew Cask (tracks stable releases; tap prefix avoids colliding with Homebrew's official `keysmith` cask):**
                ```bash
                brew tap chrisyer/keysmith https://github.com/chrisyer/Keysmith.git
                brew install --cask chrisyer/keysmith/keysmith
@@ -360,6 +369,7 @@ jobs:
           files: release-assets/*
 
       - name: Checkout main to update Homebrew Cask
+        if: ${{ !contains(github.ref_name, '-') }}
         uses: actions/checkout@v4
         with:
           ref: main
@@ -367,6 +377,7 @@ jobs:
           persist-credentials: true
 
       - name: Update Casks/keysmith.rb with version & SHA256
+        if: ${{ !contains(github.ref_name, '-') }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           ARM_SHA="$(awk -v f="Keysmith_${VERSION}_aarch64.dmg" '$2 == f { print $1 }' release-assets/SHA256SUMS.txt)"

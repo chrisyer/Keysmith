@@ -3468,4 +3468,180 @@ mod tests {
             Some("PID 99")
         );
     }
+
+    #[test]
+    fn local_vault_browser_ipc_rpc_roundtrip() {
+        use keysmith_core::domain::{AccountMode, LocalVaultCreateInput, PasskeyCredential};
+        use keysmith_core::storage::Storage;
+        use keysmith_core::{NoopBiometricKeyStore, NoopClipboardManager};
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(format!("keysmith_ipc_local_test_{}", new_uuid()));
+            let app_data_dir = root.join("app_data");
+            std::fs::create_dir_all(&app_data_dir).unwrap();
+            let vault_file = root.join("test-local.keysmith");
+
+            let storage = Storage::open(&app_data_dir.join("keysmith.db")).unwrap();
+            let core = AppCore::with_storage(
+                storage,
+                Arc::new(NoopBiometricKeyStore),
+                Arc::new(NoopClipboardManager),
+            )
+            .unwrap();
+            core.set_local_app_data_dir(app_data_dir);
+
+            let created_session = core
+                .local_vault_create(LocalVaultCreateInput {
+                    target_path: vault_file.to_string_lossy().to_string(),
+                    name: "Local IPC Vault".to_string(),
+                    master_password: "correct horse battery staple".to_string(),
+                    key_file_path: None,
+                    generate_key_file_path: None,
+                    kdf_iterations: Some(1),
+                    kdf_memory_mib: Some(16),
+                    kdf_parallelism: Some(1),
+                })
+                .await
+                .expect("local_vault_create");
+            assert_eq!(created_session.mode, AccountMode::Local);
+            assert_eq!(created_session.status, AuthStatus::Unlocked);
+            assert!(vault_file.exists());
+
+            let draft = ItemDraft {
+                id: None,
+                vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+                title: "GitHub".to_string(),
+                favorite: false,
+                category: ItemCategory::Login,
+                subtitle: None,
+                icon: None,
+                tags: Vec::new(),
+                urls: vec![ItemUrl {
+                    id: format!("u-{}", new_uuid()),
+                    uri: "https://github.com/login".to_string(),
+                    label: None,
+                    match_rule: UrlMatchRule::Domain,
+                }],
+                sections: vec![ItemSection {
+                    id: format!("sec-{}", new_uuid()),
+                    title: "Credentials".to_string(),
+                    fields: vec![
+                        ItemField {
+                            id: format!("f-user-{}", new_uuid()),
+                            label: "Username".to_string(),
+                            field_type: FieldType::Text,
+                            value: "alice".to_string(),
+                            sensitive: false,
+                            copyable: true,
+                            purpose: Some(FieldPurpose::Username),
+                        },
+                        ItemField {
+                            id: format!("f-pass-{}", new_uuid()),
+                            label: "Password".to_string(),
+                            field_type: FieldType::Password,
+                            value: "hunter2-local-pass".to_string(),
+                            sensitive: true,
+                            copyable: true,
+                            purpose: Some(FieldPurpose::Password),
+                        },
+                        ItemField {
+                            id: format!("f-totp-{}", new_uuid()),
+                            label: "TOTP".to_string(),
+                            field_type: FieldType::Totp,
+                            value: "JBSWY3DPEHPK3PXP".to_string(),
+                            sensitive: true,
+                            copyable: true,
+                            purpose: Some(FieldPurpose::Totp),
+                        },
+                    ],
+                }],
+                passkeys: vec![PasskeyCredential {
+                    credential_id: "cred-local-gh-1".to_string(),
+                    rp_id: "github.com".to_string(),
+                    rp_name: "GitHub".to_string(),
+                    user_handle: "dXNlci1hbGljZQ".to_string(),
+                    user_name: "alice".to_string(),
+                    user_display_name: "Alice".to_string(),
+                    algorithm: -7,
+                    private_key_pkcs8: "dummy-pkcs8".to_string(),
+                    public_key_spki: "dummy-spki".to_string(),
+                    sign_count: 1,
+                    discoverable: true,
+                    aaguid: "00000000-0000-0000-0000-000000000000".to_string(),
+                    transports: vec!["internal".to_string()],
+                    backed_up: true,
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    last_used_at: None,
+                }],
+                notes: String::new(),
+                password_history: Vec::new(),
+                watchtower: WatchtowerFlags::default(),
+                archived: false,
+                reprompt: false,
+                ..Default::default()
+            };
+
+            let saved = core.item_create(draft).await.expect("item_create in local vault");
+
+            // 1. url_match returns local-mode credentials & auto-computed TOTP
+            let matched = rpc_url_match(&core, &json!({ "url": "https://github.com/login" }))
+                .expect("rpc_url_match");
+            let arr = matched.as_array().expect("url_match array");
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["id"], saved.id);
+            assert_eq!(arr[0]["username"], "alice");
+            assert_eq!(arr[0]["password"], "hunter2-local-pass");
+            assert_eq!(arr[0]["totp"].as_str().map(str::len), Some(6));
+
+            // 2. check_login_save detects existing login update in local vault
+            let save_check = rpc_check_login_save(
+                &core,
+                &json!({
+                    "url": "https://github.com/login",
+                    "username": "alice",
+                    "password": "updated-local-pass",
+                }),
+            )
+            .expect("rpc_check_login_save");
+            assert_eq!(save_check["shouldPrompt"], true);
+            assert_eq!(save_check["mode"], "update");
+            assert_eq!(save_check["itemId"], saved.id);
+
+            // 3. passkey_list_for_rp & passkey_match surface local-vault passkeys
+            let pk_list = rpc_passkey_list_for_rp(
+                &core,
+                &json!({ "rpId": "github.com", "origin": "https://github.com" }),
+            )
+            .expect("rpc_passkey_list_for_rp");
+            assert_eq!(pk_list["passkeys"].as_array().map(Vec::len), Some(1));
+            assert_eq!(pk_list["passkeys"][0]["credentialId"], "cred-local-gh-1");
+
+            let pk_match =
+                rpc_passkey_match(&core, &json!({ "rpId": "github.com" })).expect("rpc_passkey_match");
+            assert_eq!(pk_match["matchedCount"], 1);
+
+            // 4. cards_and_identities & totp work cleanly
+            let cards = rpc_cards_and_identities(&core).expect("rpc_cards_and_identities");
+            assert!(cards["cards"].is_array());
+            assert!(cards["identities"].is_array());
+
+            let totp_res = rpc_totp(&core, &json!({ "itemId": saved.id }))
+                .await
+                .expect("rpc_totp");
+            assert_eq!(totp_res["code"].as_str().map(str::len), Some(6));
+
+            // 5. local_vault_sync_now flushes pending mutation to .keysmith target file
+            core.local_vault_sync_now(None, None, None)
+                .await
+                .expect("local_vault_sync_now");
+            assert_eq!(core.sync_get_status().pending_count, 0);
+
+            // 6. locking local vault blocks unlocked-only RPC access
+            core.session_lock("manual").expect("session_lock");
+            assert!(require_unlocked(&core).is_err());
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
 }

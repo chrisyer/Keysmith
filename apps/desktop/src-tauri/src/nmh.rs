@@ -41,7 +41,8 @@ fn read_extension_manifest_version(extension_dir: Option<&Path>) -> Option<Strin
     let manifest_path = extension_dir?.join("manifest.json");
     let raw = std::fs::read_to_string(manifest_path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("version")
+    val.get("version_name")
+        .or_else(|| val.get("version"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -894,6 +895,40 @@ mod tests {
         assert_eq!(ok_reply["id"], 7);
         assert_eq!(ok_reply["ok"], true);
         assert_eq!(ok_reply["result"]["status"], "Unlocked");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn read_extension_manifest_version_prefers_version_name_and_reads_repo_extension() {
+        let temp_dir = std::env::temp_dir().join(format!("ks_nmh_ver_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        std::fs::write(
+            temp_dir.join("manifest.json"),
+            r#"{"version":"0.2.0.1","version_name":"0.2.0-alpha.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_extension_manifest_version(Some(&temp_dir)).as_deref(),
+            Some("0.2.0-alpha.1")
+        );
+
+        std::fs::write(temp_dir.join("manifest.json"), r#"{"version":"0.2.0"}"#).unwrap();
+        assert_eq!(
+            read_extension_manifest_version(Some(&temp_dir)).as_deref(),
+            Some("0.2.0")
+        );
+
+        let repo_ext_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("browser-extension");
+        assert_eq!(
+            read_extension_manifest_version(Some(&repo_ext_dir)).as_deref(),
+            Some("0.2.0-alpha.1")
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
