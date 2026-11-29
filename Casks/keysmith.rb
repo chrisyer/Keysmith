@@ -1,9 +1,9 @@
 cask "keysmith" do
   arch arm: "aarch64", intel: "x64"
 
-  version "0.1.7"
-  sha256 arm:   "a870e99f31a757f39b4abfcd3496fb64891a51c0a42a51eade0f85b0285dbac9",
-         intel: "8fbf2b4cace6bf114266713de427279454e0b71e58c9e86f44474b8e536344bf"
+  version "0.1.8"
+  sha256 arm:   "2e081c8b7f27019660e74640b752a1a36c5685ea082b75507c5b188f55a71f9f",
+         intel: "aa514158b52f80f49dd6b297035259e122e942c768e386915ec0bc80ce256e54"
 
   url "https://github.com/chrisyer/Keysmith/releases/download/v#{version}/Keysmith_#{version}_#{arch}.dmg"
   name "Keysmith"
