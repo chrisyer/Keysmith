@@ -360,24 +360,24 @@ jobs:
                ```bash
                curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/main/install.sh | KEYSMITH_VERSION=${{ github.ref_name }} sh
                ```
-            2. **Homebrew Cask (tracks stable releases; tap prefix avoids colliding with Homebrew's official `keysmith` cask):**
+            2. **Homebrew Cask (`keysmith` tracks latest release; `keysmith@alpha` tracks prereleases explicitly; tap prefix avoids colliding with Homebrew's official `keysmith` cask):**
                ```bash
                brew tap chrisyer/keysmith https://github.com/chrisyer/Keysmith.git
                brew install --cask chrisyer/keysmith/keysmith
+               # Or install prerelease channel explicitly:
+               # brew install --cask chrisyer/keysmith/keysmith@alpha
                ```
             3. **Manual `.dmg` install:** Drag `Keysmith.app` into `/Applications`. If macOS Gatekeeper prompts on first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/Keysmith.app`.
           files: release-assets/*
 
-      - name: Checkout main to update Homebrew Cask
-        if: ${{ !contains(github.ref_name, '-') }}
+      - name: Checkout main to update Homebrew Casks
         uses: actions/checkout@v4
         with:
           ref: main
           path: repo-main
           persist-credentials: true
 
-      - name: Update Casks/keysmith.rb with version & SHA256
-        if: ${{ !contains(github.ref_name, '-') }}
+      - name: Update Homebrew Casks with version & SHA256
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           ARM_SHA="$(awk -v f="Keysmith_${VERSION}_aarch64.dmg" '$2 == f { print $1 }' release-assets/SHA256SUMS.txt)"
@@ -387,30 +387,39 @@ jobs:
             exit 1
           fi
           python3 - "$VERSION" "$ARM_SHA" "$INTEL_SHA" <<'PY'
-          import re, sys
+          import os, re, sys
           version, arm_sha, intel_sha = sys.argv[1:4]
-          path = "repo-main/Casks/keysmith.rb"
-          with open(path, "r", encoding="utf-8") as fh:
-              text = fh.read()
-          text = re.sub(r'(^\s*version\s+)"[^"]+"', rf'\g<1>"{version}"', text, count=1, flags=re.M)
-          text = re.sub(
-              r'(^\s*sha256\s+arm:\s+)"[^"]+"(,\s*\n\s*intel:\s+)"[^"]+"',
-              rf'\g<1>"{arm_sha}"\g<2>"{intel_sha}"',
-              text,
-              count=1,
-              flags=re.M,
-          )
-          with open(path, "w", encoding="utf-8") as fh:
-              fh.write(text)
+          targets = ["repo-main/Casks/keysmith.rb"]
+          if "-" in version and os.path.exists("repo-main/Casks/keysmith@alpha.rb"):
+              targets.append("repo-main/Casks/keysmith@alpha.rb")
+          for path in targets:
+              with open(path, "r", encoding="utf-8") as fh:
+                  text = fh.read()
+              text = re.sub(r'(^\s*version\s+)"[^"]+"', rf'\g<1>"{version}"', text, count=1, flags=re.M)
+              text = re.sub(
+                  r'(^\s*sha256\s+arm:\s+)"[^"]+"(,\s*\n\s*intel:\s+)"[^"]+"',
+                  rf'\g<1>"{arm_sha}"\g<2>"{intel_sha}"',
+                  text,
+                  count=1,
+                  flags=re.M,
+              )
+              with open(path, "w", encoding="utf-8") as fh:
+                  fh.write(text)
           PY
           if command -v ruby >/dev/null 2>&1; then
             ruby -c repo-main/Casks/keysmith.rb
+            if [ -f repo-main/Casks/keysmith@alpha.rb ]; then
+              ruby -c repo-main/Casks/keysmith@alpha.rb
+            fi
           fi
           cd repo-main
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet Casks/keysmith.rb; then
+          if ! git diff --quiet Casks/; then
             git add Casks/keysmith.rb
+            if [ -f Casks/keysmith@alpha.rb ]; then
+              git add Casks/keysmith@alpha.rb
+            fi
             git commit -m "chore(cask): update keysmith cask to v${VERSION} [skip ci]"
             git pull --rebase origin main
             git push origin main

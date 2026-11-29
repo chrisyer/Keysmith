@@ -164,10 +164,10 @@ const I18N = {
     inst: {
       eyebrow: '快速上手',
       title: '选择适合你的安装方式',
-      desc: 'v0.2.0-alpha.1 预览版已就绪（新增离线 .keysmith 本地库与 KeePass .kdbx 选择性导入导出），提供 macOS / Windows / Linux 安装包、CLI 工具与同步版本的浏览器扩展（Homebrew Cask 跟踪稳定版）。',
-      p0Title: 'macOS Homebrew Cask（稳定版通道 · 支持一键升级）',
+      desc: 'v0.2.0-alpha.1 预览版已就绪（新增离线 .keysmith 本地库与 KeePass .kdbx 选择性导入导出），提供 macOS / Windows / Linux 安装包、Homebrew Cask（含 keysmith@alpha 通道）、CLI 工具与同步版本的浏览器扩展。',
+      p0Title: 'macOS Homebrew Cask（v0.2.0-alpha.1 · 支持一键升级）',
       p0Desc:
-        'Homebrew Cask 自动跟踪最新稳定版（当前 v0.1.8）；如需抢先体验 v0.2.0-alpha.1 本地密码库特性，请切换右侧「一键安装脚本」或从 GitHub Releases 下载 DMG。安装请携带完整前缀 chrisyer/keysmith/keysmith。',
+        '主 Cask（chrisyer/keysmith/keysmith）与预发布专用通道（chrisyer/keysmith/keysmith@alpha）均已更新至 v0.2.0-alpha.1；安装请务必携带完整 tap 前缀 chrisyer/keysmith/，避免与 Homebrew 官方源同名应用冲突。',
       p1Title: 'macOS / Linux 一键安装脚本（v0.2.0-alpha.1）',
       p1Desc:
         '自动识别 macOS (Apple Silicon / Intel) 与 Linux (x64 AppImage)，强制严格 SHA-256 校验安装；因 v0.2.0-alpha.1 属于预览版，命令中显式指定 KEYSMITH_VERSION=0.2.0-alpha.1。',
@@ -349,10 +349,10 @@ const I18N = {
     inst: {
       eyebrow: 'Get Started',
       title: 'Choose your preferred installation method',
-      desc: 'v0.2.0-alpha.1 preview is live (introducing Offline .keysmith Local Vaults & KeePass .kdbx selective import/export) with macOS, Windows & Linux installers, CLI binaries, and synchronized MV3 browser extensions (Homebrew Cask tracks stable releases).',
-      p0Title: 'macOS Homebrew Cask (Stable Channel · Easy Upgrades)',
+      desc: 'v0.2.0-alpha.1 preview is live (introducing Offline .keysmith Local Vaults & KeePass .kdbx selective import/export) with macOS, Windows & Linux installers, Homebrew Casks (including keysmith@alpha), CLI binaries, and synchronized MV3 browser extensions.',
+      p0Title: 'macOS Homebrew Cask (v0.2.0-alpha.1 · Easy Upgrades)',
       p0Desc:
-        'Homebrew Cask tracks stable releases (currently v0.1.8). To preview v0.2.0-alpha.1 local vaults, use the One-Line Script tab or download the DMG from GitHub Releases. Always include the full chrisyer/keysmith/keysmith tap prefix.',
+        'Both chrisyer/keysmith/keysmith and the dedicated prerelease channel chrisyer/keysmith/keysmith@alpha are updated to v0.2.0-alpha.1. Always include the full chrisyer/keysmith/ tap prefix to avoid colliding with Homebrew’s official keysmith cask.',
       p1Title: 'macOS & Linux One-Line Installer (v0.2.0-alpha.1)',
       p1Desc:
         'Detects macOS (Apple Silicon / Intel) or Linux (x64 AppImage) and installs with strict SHA-256 verification. Passes KEYSMITH_VERSION=0.2.0-alpha.1 so the preview release is installed cleanly.',

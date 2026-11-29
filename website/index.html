@@ -599,14 +599,14 @@ ssh -T git@github.com</code></pre>
             <span class="section-eyebrow" data-i18n="inst.eyebrow">快速上手</span>
             <h2 class="section-title" data-i18n="inst.title">选择适合你的安装方式</h2>
             <p class="section-desc" data-i18n="inst.desc">
-              v0.2.0-alpha.1 预览版已就绪（新增离线 .keysmith 本地库与 KeePass .kdbx 选择性导入导出），提供 macOS / Windows / Linux 安装包、CLI 工具与同步版本的浏览器扩展（Homebrew Cask 跟踪稳定版）。
+              v0.2.0-alpha.1 预览版已就绪（新增离线 .keysmith 本地库与 KeePass .kdbx 选择性导入导出），提供 macOS / Windows / Linux 安装包、Homebrew Cask（含 keysmith@alpha 通道）、CLI 工具与同步版本的浏览器扩展。
             </p>
           </div>
 
           <div class="install-tabs">
             <div class="tablist" focusgroup="tablist nomemory" aria-label="Installation options">
               <button type="button" class="tab-btn" id="tab-brew" aria-selected="true" focusgroupstart data-tab-index="0">
-                Homebrew (macOS Stable)
+                Homebrew (macOS)
               </button>
               <button type="button" class="tab-btn" id="tab-script" aria-selected="false" data-tab-index="1">
                 One-Line Script (v0.2.0-alpha.1)
@@ -625,9 +625,9 @@ ssh -T git@github.com</code></pre>
             <div class="tab-panels-stack">
               <div role="tabpanel" aria-labelledby="tab-brew" tabindex="0">
                 <div class="tab-panel-card">
-                  <h3 data-i18n="inst.p0Title">macOS Homebrew Cask（稳定版通道 · 支持一键升级）</h3>
+                  <h3 data-i18n="inst.p0Title">macOS Homebrew Cask（v0.2.0-alpha.1 · 支持一键升级）</h3>
                   <p data-i18n="inst.p0Desc">
-                    Homebrew Cask 自动跟踪最新稳定版（当前 v0.1.8）；如需抢先体验 v0.2.0-alpha.1 本地密码库特性，请切换右侧「一键安装脚本」或从 GitHub Releases 下载 DMG。安装请携带完整前缀 chrisyer/keysmith/keysmith。
+                    主 Cask（chrisyer/keysmith/keysmith）与预发布专用通道（chrisyer/keysmith/keysmith@alpha）均已更新至 v0.2.0-alpha.1；安装请务必携带完整 tap 前缀 chrisyer/keysmith/，避免与 Homebrew 官方源同名应用冲突。
                   </p>
                   <div class="terminal-card">
                     <div class="terminal-head">
@@ -637,8 +637,8 @@ ssh -T git@github.com</code></pre>
                     <pre><code id="code-brew">brew tap chrisyer/keysmith https://github.com/chrisyer/Keysmith.git
 brew install --cask chrisyer/keysmith/keysmith
 
-# Upgrade future stable releases
-brew upgrade --cask chrisyer/keysmith/keysmith</code></pre>
+# Upgrade anytime (or install chrisyer/keysmith/keysmith@alpha explicitly)
+brew update &amp;&amp; brew upgrade --cask chrisyer/keysmith/keysmith</code></pre>
                   </div>
                 </div>
               </div>

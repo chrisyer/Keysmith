@@ -97,14 +97,17 @@ curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/main/install.sh |
 
 > Inspect scripts before piping to `sh`. [`install.sh`](./install.sh) supports macOS (DMG → `/Applications`) and Linux (`AppImage` → `~/.local/bin/keysmith`), strictly requires a matching `SHA256SUMS.txt` checksum, and leaves macOS Gatekeeper approval under your control without automatic `xattr -cr`. (`KEYSMITH_VERSION=0.2.0-alpha.1` is needed for prereleases since GitHub `/releases/latest` points to the latest stable release.)
 
-#### Option 2: Homebrew Cask (Stable Releases)
+#### Option 2: Homebrew Cask (`v0.2.0-alpha.1`)
 
 ```bash
 brew tap chrisyer/keysmith https://github.com/chrisyer/Keysmith.git
 brew install --cask chrisyer/keysmith/keysmith
+
+# Or track the explicit prerelease cask channel:
+# brew install --cask chrisyer/keysmith/keysmith@alpha
 ```
 
-To upgrade stable releases later, run `brew upgrade --cask chrisyer/keysmith/keysmith` (the `chrisyer/keysmith/` prefix is required to avoid colliding with Homebrew's unrelated official `keysmith` cask; Homebrew Cask tracks stable releases such as `v0.1.8`).
+To upgrade later, run `brew update && brew upgrade --cask chrisyer/keysmith/keysmith` (the `chrisyer/keysmith/` prefix is required to avoid colliding with Homebrew's unrelated official `keysmith` cask; `keysmith@alpha` also tracks prereleases explicitly).
 
 #### Option 3: Manual `.dmg` Download
 
