@@ -19,7 +19,13 @@ for (const file of JS_FILES) {
 // 1. Verify Chrome fixed extension ID, desktop version parity, & Firefox manifest parity
 const tauriConf = JSON.parse(fs.readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8'));
 const chromeManifest = JSON.parse(fs.readFileSync('apps/browser-extension/manifest.json', 'utf8'));
-assert.equal(chromeManifest.version, tauriConf.version, 'Extension version must match desktop version');
+assert.match(
+  chromeManifest.version,
+  /^\d+(\.\d+){0,3}$/,
+  'Chrome MV3 manifest.version must be 1-4 dot-separated integers',
+);
+const chromeDisplayVersion = chromeManifest.version_name || chromeManifest.version;
+assert.equal(chromeDisplayVersion, tauriConf.version, 'Extension version must match desktop version');
 const digest = crypto.createHash('sha256').update(Buffer.from(chromeManifest.key, 'base64')).digest();
 const nibbleMap = 'abcdefghijklmnop';
 let computedId = '';
@@ -29,10 +35,42 @@ for (let i = 0; i < 16; i += 1) {
 assert.equal(computedId, 'ianpdijhflnmmhbmjdhiombdghhpfkmg', 'Chrome Extension ID mismatch');
 
 const firefoxManifest = JSON.parse(fs.readFileSync('apps/browser-extension/manifest.firefox.json', 'utf8'));
-assert.equal(firefoxManifest.version, chromeManifest.version);
+if (tauriConf.version.includes('-')) {
+  const [coreTriple, pre] = tauriConf.version.split('-', 2);
+  assert.equal(
+    chromeManifest.version_name,
+    tauriConf.version,
+    'Chrome prerelease manifest must set version_name matching desktop version',
+  );
+  assert.ok(
+    chromeManifest.version === coreTriple || chromeManifest.version.startsWith(`${coreTriple}.`),
+    `Chrome numeric version (${chromeManifest.version}) must derive from ${coreTriple}`,
+  );
+  const preMatch = /^(alpha|beta|rc)\.?(\d+)$/i.exec(pre);
+  const expectedFirefox = preMatch
+    ? `${coreTriple}${
+        preMatch[1].toLowerCase() === 'alpha'
+          ? 'a'
+          : preMatch[1].toLowerCase() === 'beta'
+            ? 'b'
+            : 'rc'
+      }${preMatch[2]}`
+    : chromeManifest.version;
+  assert.ok(
+    firefoxManifest.version === expectedFirefox || firefoxManifest.version === chromeManifest.version,
+    `Firefox prerelease version (${firefoxManifest.version}) must match ${expectedFirefox} or ${chromeManifest.version}`,
+  );
+} else {
+  assert.equal(chromeManifest.version, tauriConf.version);
+  assert.equal(firefoxManifest.version, tauriConf.version);
+}
 assert.equal(firefoxManifest.manifest_version, 3);
 assert.ok(firefoxManifest.browser_specific_settings?.gecko?.id);
 assert.ok(firefoxManifest.permissions.includes('privacy'));
+
+const popupHtml = fs.readFileSync('apps/browser-extension/popup.html', 'utf8');
+assert.ok(popupHtml.includes('id="settings-ext-version"'), 'popup.html must expose #settings-ext-version');
+assert.ok(!popupHtml.includes('v0.3.0'), 'popup.html must not hardcode stale v0.3.0');
 
 // 2. Verify all 8 locales in i18n.js and _locales/*/messages.json
 const i18nCode = fs.readFileSync('apps/browser-extension/i18n.js', 'utf8');

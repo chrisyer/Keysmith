@@ -766,6 +766,7 @@ fn linux_trash_root() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".local").join("share").join("Trash"))
 }
 
+#[cfg(any(unix, test))]
 fn move_file_into_dir(src: &Path, trash_dir: &Path) -> Result<PathBuf, std::io::Error> {
     let dest = unique_dest_in_dir(src, trash_dir)?;
     match fs::rename(src, &dest) {
@@ -779,6 +780,7 @@ fn move_file_into_dir(src: &Path, trash_dir: &Path) -> Result<PathBuf, std::io::
     }
 }
 
+#[cfg(any(unix, test))]
 fn unique_dest_in_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, std::io::Error> {
     let file_name = src
         .file_name()
