@@ -205,7 +205,7 @@
 }
 
 html {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans", "Noto Sans CJK SC", "Ubuntu", sans-serif;
   font-size: 16px;
   letter-spacing: -0.005em;
   background-color: var(--bg-detail);
@@ -282,7 +282,7 @@ textarea,
 }
 
 .font-mono-tabular {
-  font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "SF Mono", "Cascadia Mono", "JetBrains Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, Monaco, "Ubuntu Mono", monospace;
   font-variant-numeric: tabular-nums;
 }
 
@@ -477,6 +477,61 @@ textarea,
 
   .ks-input::placeholder {
     color: var(--text-muted);
+  }
+
+  /* Auto-sizing textareas (form-fields-automatically-fit-contents; rows attr & vertical resize serve as fallback) */
+  .ks-autogrow-textarea,
+  .ks-autogrow-textarea-notes {
+    field-sizing: content;
+    width: 100%;
+    height: auto;
+    resize: none;
+  }
+
+  @supports not (field-sizing: content) {
+    .ks-autogrow-textarea,
+    .ks-autogrow-textarea-notes {
+      resize: vertical;
+    }
+  }
+
+  .ks-autogrow-textarea {
+    min-block-size: 3lh;
+    max-block-size: 14lh;
+  }
+
+  .ks-autogrow-textarea-notes {
+    min-block-size: 4.5lh;
+    max-block-size: 18lh;
+  }
+
+  /* Hover/focus-revealed row controls (natural-interactions) */
+  .ks-row-reveal {
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+
+  .group:hover .ks-row-reveal,
+  .group:focus-within .ks-row-reveal,
+  .ks-row-reveal[aria-expanded="true"],
+  .ks-row-reveal:focus-visible {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .ks-row-reveal {
+      opacity: 1;
+    }
+  }
+
+  /* Flat editor row with clear focus indicator for borderless inputs */
+  .ks-flat-row {
+    transition: background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .ks-flat-row:focus-within {
+    background-color: var(--bg-hover);
+    box-shadow: inset 2px 0 0 var(--accent-primary);
   }
 
   @supports (appearance: base-select) {
