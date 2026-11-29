@@ -17,6 +17,11 @@ import { ItemEditorPane } from './features/detail/ItemEditorPane';
 import { ItemList } from './features/list/ItemList';
 import { GeneratorModal } from './features/modals/GeneratorModal';
 import { AboutModal } from './features/modals/AboutModal';
+import {
+  ConflictCopiesModal,
+  EmergencyKitPromptModal,
+  NeedsPasswordModal,
+} from './features/modals/LocalSyncModals';
 import { NewItemModal } from './features/modals/NewItemModal';
 import { QuickAccessModal } from './features/modals/QuickAccessModal';
 import { VaultModal } from './features/modals/VaultModal';
@@ -24,7 +29,7 @@ import { Sidebar } from './features/sidebar/Sidebar';
 import { useActivityTracker } from './hooks/useActivityTracker';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { getDictionary, resolveLocale, useI18n } from './i18n';
-import { isTauriRuntime, tauriClient } from './services/tauriClient';
+import { isLocalMode, isTauriRuntime, tauriClient } from './services/tauriClient';
 import { createEmptyDraft } from './services/templates';
 import { useSessionStore } from './stores/sessionStore';
 import { useUiStore } from './stores/uiStore';
@@ -57,6 +62,8 @@ function MainWorkspaceApp() {
   const { dict, locale } = useI18n();
 
   const authStatus = useSessionStore((s) => s.status);
+  const mode = useSessionStore((s) => s.mode);
+  const localMode = isLocalMode(mode);
   const addingAccount = useSessionStore((s) => s.addingAccount);
   const initialized = useSessionStore((s) => s.initialized);
   const initError = useSessionStore((s) => s.initError);
@@ -124,9 +131,23 @@ function MainWorkspaceApp() {
   useEffect(() => {
     ensurePopoverPolyfill();
     const unsubPopoverAnchor = installAnchoredPopoverFallback();
+    const openLocalPathInAuth = (path: string) => {
+      const clean = path.trim();
+      if (!clean) return;
+      useUiStore.getState().setPendingLocalAuthTarget({ kind: 'open_local', path: clean });
+      if (useSessionStore.getState().status !== 'Unauthenticated') {
+        useSessionStore.getState().startAddingAccount();
+      }
+    };
+
     void initSession().then(() => {
       if (isTauriRuntime()) {
         void tauriClient.windowMainReady();
+        void tauriClient.localVaultTakePendingOpenPath().then((pendingPath) => {
+          if (pendingPath) {
+            openLocalPathInAuth(pendingPath);
+          }
+        });
       }
       if (useSessionStore.getState().status === 'Unlocked') {
         void refreshAll(useUiStore.getState().getFilter());
@@ -138,11 +159,35 @@ function MainWorkspaceApp() {
       (mode) => setThemeMode(mode),
     );
 
-    const unsubState = tauriClient.onEvent('session:state_changed', ({ status }) => {
+    const unsubState = tauriClient.onEvent('session:state_changed', ({ status, reason }) => {
+      if (
+        reason === 'account_switch' ||
+        reason === 'local_switch' ||
+        reason === 'local_remove_profile' ||
+        reason === 'logout'
+      ) {
+        resetSensitiveUiOnLock();
+        clearOnLock();
+        void useSessionStore.getState().refreshSessionState();
+        return;
+      }
       setAuthStatus(status);
       if (status !== 'Unlocked') {
         resetSensitiveUiOnLock();
         clearOnLock();
+      } else if (
+        reason === 'local_sync' ||
+        reason === 'local_merge_conflicts' ||
+        reason === 'local_apply_journal' ||
+        reason === 'local_set_target'
+      ) {
+        void useSessionStore.getState().refreshSessionState();
+      }
+    });
+
+    const unsubOpenLocalVault = tauriClient.onEvent('ui:open_local_vault', (payload) => {
+      if (payload?.path) {
+        openLocalPathInAuth(payload.path);
       }
     });
 
@@ -212,7 +257,12 @@ function MainWorkspaceApp() {
     });
 
     const unsubSyncVault = tauriClient.onEvent('ui:sync_vault', () => {
-      if (useSessionStore.getState().status !== 'Unlocked') return;
+      const s = useSessionStore.getState();
+      if (s.status !== 'Unlocked') return;
+      if (isLocalMode(s) && s.local?.syncState === 'needs_password') {
+        useUiStore.getState().setNeedsPasswordModalOpen(true);
+        return;
+      }
       const currentDict = getDictionary(resolveLocale(useUiStore.getState().languageMode));
       void useVaultStore.getState().syncNow(useUiStore.getState().getFilter());
       showToast({
@@ -238,6 +288,7 @@ function MainWorkspaceApp() {
       unsubNewItem();
       unsubFocusSearch();
       unsubSyncVault();
+      unsubOpenLocalVault();
     };
   }, [
     clearOnLock,
@@ -294,7 +345,7 @@ function MainWorkspaceApp() {
   const editorDraft = useMemo(() => {
     if (!isEditing) return null;
     if (creatingDraftCategory) {
-      const targetVault = activeVaultId ?? vaults.find((v) => v.isDefault)?.id ?? vaults[0]?.id ?? 'vault-personal';
+      const targetVault = activeVaultId ?? vaults.find((v) => v.isDefault)?.id ?? vaults[0]?.id ?? 'personal';
       return createEmptyDraft(creatingDraftCategory, targetVault, locale);
     }
     if (activeItem) {
@@ -430,7 +481,7 @@ function MainWorkspaceApp() {
         onResize={(dx) => setSidebarWidth(sidebarWidth + dx)}
       />
 
-      {activeView === 'send' ? (
+      {activeView === 'send' && !localMode ? (
         <Suspense fallback={<div className="flex-1 bg-[var(--bg-detail)]" />}>
           <SendWorkspace />
         </Suspense>
@@ -504,6 +555,9 @@ function MainWorkspaceApp() {
         <SettingsModal />
       </Suspense>
       <VaultModal />
+      <ConflictCopiesModal />
+      <NeedsPasswordModal />
+      <EmergencyKitPromptModal />
       <AboutModal />
       <ToastRegion />
     </div>

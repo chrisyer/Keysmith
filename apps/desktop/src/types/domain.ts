@@ -265,9 +265,107 @@ export interface ItemStats {
 
 export type AuthStatus = 'Unauthenticated' | 'Locked' | 'Unlocked';
 
+export type AccountMode = 'cloud' | 'local';
+
+export type LocalSyncState =
+  | 'synced'
+  | 'pending'
+  | 'conflict_copies_found'
+  | 'target_unavailable'
+  | 'needs_password';
+
+export interface LocalSessionInfo {
+  vaultId: string;
+  displayName: string;
+  targetPath: string;
+  requiresKeyFile: boolean;
+  revision: number;
+  syncState: LocalSyncState;
+  lastPushedAt?: string;
+  conflictCopyCount: number;
+  readOnlyHigherMinor: boolean;
+}
+
+export interface LocalVaultKdfInfo {
+  algorithm: 'argon2id';
+  iterations: number;
+  memoryMib: number;
+  parallelism: number;
+  withinLimits: boolean;
+}
+
+export interface LocalVaultHeaderInfo {
+  vaultId: string;
+  formatMajor: number;
+  formatMinor: number;
+  compression: 'none' | 'gzip';
+  requiresKeyFile: boolean;
+  kdfParams: LocalVaultKdfInfo;
+}
+
+export type LocalVaultErrorCode =
+  | 'KdbxDetected'
+  | 'UnsupportedMajorVersion'
+  | 'KdfLimitsExceeded'
+  | 'KeyFileRequired'
+  | 'InvalidCredentialsOrCorrupted'
+  | 'VaultIdMismatch';
+
+export interface LocalVaultCreateInput {
+  targetPath: string;
+  name: string;
+  masterPassword: string;
+  keyFilePath?: string;
+  generateKeyFilePath?: string;
+  kdfIterations?: number;
+  kdfMemoryMib?: number;
+  kdfParallelism?: number;
+}
+
+export interface LocalVaultOpenInput {
+  targetPath: string;
+  masterPassword: string;
+  keyFilePath?: string;
+  keyFileBytesBase64?: string;
+  targetBookmarkBase64?: string;
+}
+
+export interface LocalVaultChangeCredentialsInput {
+  oldMasterPassword: string;
+  oldKeyFilePath?: string;
+  newMasterPassword: string;
+  newKeyFilePath?: string;
+  kdfIterations?: number;
+  kdfMemoryMib?: number;
+  kdfParallelism?: number;
+}
+
+export interface LocalSyncResult {
+  merged: boolean;
+  conflictCount: number;
+  conflictCopies: string[];
+  revision: number;
+  syncState: LocalSyncState;
+}
+
+export interface LocalVaultProfile {
+  vaultId: string;
+  displayName: string;
+  targetPath: string;
+  targetBookmarkBase64?: string;
+  lastOpenedAt: string;
+  lastTargetSha256?: string;
+  pendingPush: boolean;
+  biometricEnabled: boolean;
+  autoLockMinutes?: number;
+  clipboardClearSeconds?: number;
+}
+
 export interface SessionState {
   status: AuthStatus;
   accountId: string;
+  mode?: AccountMode;
+  local?: LocalSessionInfo;
   email: string;
   displayName: string;
   serverUrl: string;
@@ -372,6 +470,7 @@ export interface KdfConfig {
 
 export interface AccountSummary {
   id: string;
+  mode?: AccountMode;
   email: string;
   displayName: string;
   serverUrl: string;
@@ -411,6 +510,25 @@ export type ImportFormat =
 export interface ImportSummary {
   importedVaults: number;
   importedItems: number;
+  skippedItems: number;
+  warnings: string[];
+}
+
+export interface ImportPreviewItem {
+  index: number;
+  title: string;
+  username?: string | null;
+  url?: string | null;
+  category: ItemCategory;
+  groupName?: string | null;
+  hasTotp: boolean;
+  hasPasskey: boolean;
+  tags: string[];
+}
+
+export interface ImportPreviewResult {
+  vaults: string[];
+  items: ImportPreviewItem[];
   skippedItems: number;
   warnings: string[];
 }

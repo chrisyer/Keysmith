@@ -1,6 +1,17 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { ArrowRight, Fingerprint, Globe, Loader2, Lock, LogOut, UserPlus } from 'lucide-react';
+import {
+  ArrowRight,
+  FileKey2,
+  Fingerprint,
+  Globe,
+  HardDrive,
+  Loader2,
+  Lock,
+  LogOut,
+  UserPlus,
+} from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { KeyFileInput, type KeyFileSelection } from '../../components/KeyFileInput';
 import {
   isCustomWindowChrome,
   useWindowMaximized,
@@ -8,10 +19,16 @@ import {
   WindowResizeHandles,
 } from '../../components/WindowChrome';
 import { SUPPORTED_LOCALES, useI18n, type LanguageMode } from '../../i18n';
-import { isTauriRuntime, tauriClient } from '../../services/tauriClient';
+import {
+  extractLocalVaultErrorCode,
+  isLocalMode,
+  isTauriRuntime,
+  tauriClient,
+} from '../../services/tauriClient';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
+import { formatLocalVaultError } from '../../utils/localErrors';
 
 export function LockScreen() {
   const inTauri = isTauriRuntime();
@@ -20,21 +37,32 @@ export function LockScreen() {
   const { dict, languageMode, setLanguageMode, fmt } = useI18n();
 
   const accountId = useSessionStore((s) => s.accountId);
+  const mode = useSessionStore((s) => s.mode);
+  const local = useSessionStore((s) => s.local);
   const email = useSessionStore((s) => s.email);
   const displayName = useSessionStore((s) => s.displayName);
   const serverUrl = useSessionStore((s) => s.serverUrl);
   const biometricEnabled = useSessionStore((s) => s.biometricEnabled);
   const savedAccounts = useSessionStore((s) => s.savedAccounts);
+  const localProfiles = useSessionStore((s) => s.localProfiles);
   const unlockWithPassword = useSessionStore((s) => s.unlockWithPassword);
   const unlockWithBiometric = useSessionStore((s) => s.unlockWithBiometric);
   const switchAccount = useSessionStore((s) => s.switchAccount);
+  const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
+  const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const logout = useSessionStore((s) => s.logout);
 
   const getFilter = useUiStore((s) => s.getFilter);
+  const setPendingLocalAuthTarget = useUiStore((s) => s.setPendingLocalAuthTarget);
   const refreshAll = useVaultStore((s) => s.refreshAll);
 
+  const localMode = isLocalMode(mode);
+  const requiresKeyFile = Boolean(localMode && local?.requiresKeyFile);
+
   const [password, setPassword] = useState('');
+  const [useOptionalKeyFile, setUseOptionalKeyFile] = useState(requiresKeyFile);
+  const [keyFile, setKeyFile] = useState<KeyFileSelection>({ path: '' });
   const [error, setError] = useState<string | null>(null);
   const [shaking, setShaking] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
@@ -45,6 +73,16 @@ export function LockScreen() {
   const touchScanningRef = useRef(false);
   const lastBioAttemptEndedAtRef = useRef(0);
   const passwordInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setUseOptionalKeyFile(requiresKeyFile);
+    setKeyFile({ path: '' });
+    setError(null);
+  }, [accountId, requiresKeyFile]);
+
+  useEffect(() => {
+    void refreshSavedAccounts();
+  }, [refreshSavedAccounts]);
 
   const triggerShake = () => {
     setShaking(false);
@@ -57,11 +95,23 @@ export function LockScreen() {
     setUnlocking(true);
     setError(null);
     try {
-      await unlockWithPassword(password);
+      await unlockWithPassword(
+        password,
+        localMode && (requiresKeyFile || useOptionalKeyFile)
+          ? {
+              keyFilePath: keyFile.path.trim() || undefined,
+              keyFileBytesBase64: keyFile.bytesBase64 || undefined,
+            }
+          : undefined,
+      );
       await refreshAll(getFilter());
     } catch (err) {
       setPassword('');
-      setError(err instanceof Error ? err.message : 'Incorrect master password');
+      const code = extractLocalVaultErrorCode(err);
+      if (code === 'KeyFileRequired') {
+        setUseOptionalKeyFile(true);
+      }
+      setError(localMode ? formatLocalVaultError(err, dict) : err instanceof Error ? err.message : 'Incorrect master password');
       triggerShake();
     } finally {
       setUnlocking(false);
@@ -84,7 +134,7 @@ export function LockScreen() {
         if (isAuto) {
           setError(dict.lock.biometricFailedFallback);
         } else {
-          setError(err instanceof Error ? err.message : 'Biometric authentication failed');
+          setError(localMode ? formatLocalVaultError(err, dict) : err instanceof Error ? err.message : 'Biometric authentication failed');
         }
         window.setTimeout(() => passwordInputRef.current?.focus(), 60);
       } finally {
@@ -93,7 +143,7 @@ export function LockScreen() {
         setTouchScanning(false);
       }
     },
-    [dict.lock.biometricFailedFallback, getFilter, refreshAll, unlockWithBiometric],
+    [dict, getFilter, localMode, refreshAll, unlockWithBiometric],
   );
 
   useEffect(() => {
@@ -176,8 +226,31 @@ export function LockScreen() {
     };
   }, [inTauri, biometricEnabled, accountId, handleTouchId]);
 
-  const initials = (displayName || email || 'K').slice(0, 2).toUpperCase();
+  const headerTitle = localMode ? local?.displayName || displayName || 'Local Vault' : displayName || email;
+  const initials = (headerTitle || 'K').slice(0, 2).toUpperCase();
   const hasQuickUnlock = biometricEnabled;
+
+  // Build combined switcher entries (Cloud accounts + Local profiles)
+  const currentOptionValue = localMode && local ? `local:${local.vaultId}` : `cloud:${accountId}`;
+  const hasMultipleEntries = savedAccounts.length + localProfiles.length > 1;
+
+  const handleSwitcherChange = async (val: string) => {
+    if (val === currentOptionValue) return;
+    setPassword('');
+    setError(null);
+    try {
+      if (val.startsWith('cloud:')) {
+        await switchAccount(val.slice('cloud:'.length));
+        return;
+      }
+      if (val.startsWith('local:')) {
+        const vaultId = val.slice('local:'.length);
+        await switchLocalVault(vaultId);
+      }
+    } catch (err) {
+      setError(localMode ? formatLocalVaultError(err, dict) : err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const content = (
     <div
@@ -189,7 +262,7 @@ export function LockScreen() {
           : 'w-full max-w-[390px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] shadow-2xl overflow-hidden flex flex-col'
       }
     >
-      {/* Top Bar (with integrated drag region, separated language selector on custom chrome, and no maximize on compact lock window) */}
+      {/* Top Bar */}
       <div
         className={`relative h-11 px-3 flex items-center shrink-0 ${
           customChrome ? 'justify-between' : 'justify-end'
@@ -227,39 +300,69 @@ export function LockScreen() {
       <div className="flex-1 overflow-y-auto ks-scroll px-7 pb-5 pt-2 flex flex-col items-center justify-center text-center">
         <div className="relative">
           <div className="w-16 h-16 rounded-full bg-[var(--accent-primary)] text-white text-xl font-semibold flex items-center justify-center shadow-sm">
-            {initials}
+            {localMode ? <HardDrive size={24} /> : initials}
           </div>
           <div className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-strong)] flex items-center justify-center text-[var(--text-secondary)]">
             <Lock size={11} />
           </div>
         </div>
 
-        <h1 className="mt-3 text-[17px] font-semibold text-[var(--text-primary)] tracking-tight">
-          {displayName || email}
+        <h1 className="mt-3 text-[17px] font-semibold text-[var(--text-primary)] tracking-tight max-w-full truncate">
+          {headerTitle}
         </h1>
-        <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">{email}</p>
-        {serverUrl && (
-          <p className="mt-0.5 text-xs font-mono-tabular text-[var(--text-muted)] truncate max-w-full">
-            {serverUrl}
-          </p>
+        {localMode ? (
+          <>
+            <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-medium">
+              <HardDrive size={10} />
+              {dict.localVault.localBadge}
+            </span>
+            {local?.targetPath && (
+              <p
+                title={local.targetPath}
+                className="mt-1 text-[11px] font-mono-tabular text-[var(--text-muted)] truncate max-w-full"
+              >
+                {local.targetPath}
+              </p>
+            )}
+            {local?.syncState === 'target_unavailable' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingLocalAuthTarget({ kind: 'open_local', path: local.targetPath });
+                  startAddingAccount();
+                }}
+                className="mt-1 text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+              >
+                {dict.localVault.syncStateTargetUnavailable} · {dict.localVault.openVaultBtn}
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">{email}</p>
+            {serverUrl && (
+              <p className="mt-0.5 text-xs font-mono-tabular text-[var(--text-muted)] truncate max-w-full">
+                {serverUrl}
+              </p>
+            )}
+          </>
         )}
 
-        {savedAccounts.length > 1 && (
+        {hasMultipleEntries && (
           <div className="mt-3 w-full">
             <select
               aria-label={dict.lock.switchAccount}
-              value={accountId}
-              onChange={(e) => {
-                if (e.target.value !== accountId) {
-                  setPassword('');
-                  setError(null);
-                  void switchAccount(e.target.value);
-                }
-              }}
+              value={currentOptionValue}
+              onChange={(e) => void handleSwitcherChange(e.target.value)}
               className="ks-select w-full"
             >
+              {localProfiles.map((prof) => (
+                <option key={`local:${prof.vaultId}`} value={`local:${prof.vaultId}`}>
+                  {prof.displayName} · {dict.localVault.localBadge}
+                </option>
+              ))}
               {savedAccounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>
+                <option key={`cloud:${acc.id}`} value={`cloud:${acc.id}`}>
                   {acc.email} ({acc.serverUrl})
                 </option>
               ))}
@@ -302,10 +405,10 @@ export function LockScreen() {
           </div>
         )}
 
-        {/* Master Password Fallback */}
+        {/* Master Password (+ Key File in Local Mode) */}
         <form
           onSubmit={(e) => void handlePasswordUnlock(e)}
-          className={`w-full ${hasQuickUnlock ? 'mt-1' : 'mt-5'} flex flex-col gap-2`}
+          className={`w-full ${hasQuickUnlock ? 'mt-1' : 'mt-5'} flex flex-col gap-2.5`}
         >
           <div className={`relative flex items-center ${shaking ? 'ks-shake' : ''}`}>
             <input
@@ -335,6 +438,35 @@ export function LockScreen() {
               {unlocking ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} />}
             </button>
           </div>
+
+          {localMode && (
+            <div className="w-full text-left flex flex-col gap-1.5">
+              {requiresKeyFile ? (
+                <div className="text-[11px] font-medium text-[var(--accent-primary)] flex items-center gap-1">
+                  <FileKey2 size={12} />
+                  {dict.localVault.keyFileRequiredPrompt}
+                </div>
+              ) : (
+                <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useOptionalKeyFile}
+                    onChange={(e) => setUseOptionalKeyFile(e.target.checked)}
+                    className="ks-checkbox"
+                  />
+                  <span>{dict.localVault.useOptionalKeyFile}</span>
+                </label>
+              )}
+              {(requiresKeyFile || useOptionalKeyFile) && (
+                <KeyFileInput
+                  compact
+                  value={keyFile}
+                  onChange={setKeyFile}
+                  onHint={(m) => setError(m)}
+                />
+              )}
+            </div>
+          )}
 
           {error && (
             <p className="text-xs text-[var(--status-danger)] text-left px-0.5 leading-snug">{error}</p>
@@ -380,7 +512,7 @@ export function LockScreen() {
             className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 font-medium transition-colors cursor-pointer"
           >
             <LogOut size={13} />
-            {dict.lock.removeAccount}
+            {localMode ? dict.localVault.removeFromRecentBtn : dict.lock.removeAccount}
           </button>
         )}
       </div>

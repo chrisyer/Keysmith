@@ -6,8 +6,10 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
+  Cloud,
   Fingerprint,
   FolderLock,
+  HardDrive,
   Hash,
   Layers,
   Lock,
@@ -25,7 +27,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
-import { isTauriRuntime } from '../../services/tauriClient';
+import { isLocalMode, isTauriRuntime } from '../../services/tauriClient';
 import { PHASE1_TEMPLATES, PHASE2_TEMPLATES } from '../../services/templates';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
@@ -66,6 +68,9 @@ export function Sidebar() {
   const setViewTrash = useUiStore((s) => s.setViewTrash);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const setVaultModal = useUiStore((s) => s.setVaultModal);
+  const setConflictCopiesModalOpen = useUiStore((s) => s.setConflictCopiesModalOpen);
+  const setNeedsPasswordModalOpen = useUiStore((s) => s.setNeedsPasswordModalOpen);
+  const setPendingLocalAuthTarget = useUiStore((s) => s.setPendingLocalAuthTarget);
   const getFilter = useUiStore((s) => s.getFilter);
   const showToast = useUiStore((s) => s.showToast);
 
@@ -83,17 +88,23 @@ export function Sidebar() {
   const syncNow = useVaultStore((s) => s.syncNow);
   const deleteVault = useVaultStore((s) => s.deleteVault);
 
+  const mode = useSessionStore((s) => s.mode);
+  const local = useSessionStore((s) => s.local);
   const email = useSessionStore((s) => s.email);
   const displayName = useSessionStore((s) => s.displayName);
   const accountId = useSessionStore((s) => s.accountId);
   const savedAccounts = useSessionStore((s) => s.savedAccounts);
+  const localProfiles = useSessionStore((s) => s.localProfiles);
   const vibrancyEnabled = useSessionStore((s) => s.vibrancyEnabled);
   const travelMode = useSessionStore((s) => s.travelMode);
   const syncMode = useSessionStore((s) => s.appSettings.syncMode ?? 'auto');
   const lock = useSessionStore((s) => s.lock);
   const switchAccount = useSessionStore((s) => s.switchAccount);
+  const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
+
+  const localMode = isLocalMode(mode);
 
   const currentVault = vaults.find((v) => v.id === activeVaultId);
   const riskCount = watchtowerReport?.totalRiskItems ?? 0;
@@ -120,7 +131,10 @@ export function Sidebar() {
     void refreshSavedAccounts();
   }, [accountId, email, refreshSavedAccounts]);
 
-  const avatarInitial = ((displayName || email || 'K').trim()[0] || 'K').toUpperCase();
+  const activeAccountTitle = localMode ? local?.displayName || displayName || 'Local Vault' : displayName || email;
+  const activeAccountSubtitle = localMode ? local?.targetPath || dict.localVault.localBadge : email;
+  const avatarInitial = ((activeAccountTitle || 'K').trim()[0] || 'K').toUpperCase();
+  const totalAccountsCount = savedAccounts.length + localProfiles.length;
 
   const navItemClass = (active: boolean) =>
     `w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13.5px] font-medium transition-colors cursor-pointer ${
@@ -182,19 +196,24 @@ export function Sidebar() {
             popoverTarget={accountPopoverId}
             style={{ anchorName: accountAnchorName } as React.CSSProperties}
             onClick={() => void refreshSavedAccounts()}
-            title={email}
+            title={activeAccountSubtitle}
             className="w-full flex items-center justify-between gap-2 px-2 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left transition-colors cursor-pointer"
           >
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-7 h-7 rounded-full bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] text-xs font-semibold flex items-center justify-center shrink-0">
-                {avatarInitial}
+                {localMode ? <HardDrive size={14} /> : avatarInitial}
               </span>
               <div className="min-w-0">
                 <div className="text-[13px] font-semibold text-[var(--text-primary)] truncate leading-tight">
-                  {displayName || email}
+                  {activeAccountTitle}
                 </div>
-                <div className="text-[11.5px] text-[var(--text-muted)] truncate leading-tight">
-                  {email}
+                <div className="text-[11.5px] text-[var(--text-muted)] truncate leading-tight flex items-center gap-1">
+                  {localMode && (
+                    <span className="px-1 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[9.5px] font-medium shrink-0">
+                      {dict.localVault.localBadge}
+                    </span>
+                  )}
+                  <span className="truncate">{activeAccountSubtitle}</span>
                 </div>
               </div>
             </div>
@@ -207,31 +226,91 @@ export function Sidebar() {
             id={accountPopoverId}
             popover="auto"
             style={{ positionAnchor: accountAnchorName } as React.CSSProperties}
-            className="ks-popover ks-anchored-popover w-[240px]"
+            className="ks-popover ks-anchored-popover w-[264px]"
           >
             <div className="p-1.5 flex flex-col gap-0.5 text-xs">
               <div className="px-2.5 py-1 text-[10px] font-semibold text-[var(--text-muted)]">
-                {fmt(dict.sidebar.accountSection, { count: savedAccounts.length || 1 })}
+                {fmt(dict.sidebar.accountSection, { count: totalAccountsCount || 1 })}
               </div>
-              {savedAccounts.map((acct) => (
-                <button
-                  key={acct.id}
-                  type="button"
-                  onClick={() => {
-                    accountPopoverRef.current?.hidePopover?.();
-                    if (!acct.isActive) {
-                      void switchAccount(acct.id);
-                    }
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium text-[var(--text-primary)] truncate">{acct.email}</div>
-                    <div className="text-[10px] text-[var(--text-muted)] truncate">{acct.serverUrl}</div>
-                  </div>
-                  {acct.isActive && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
-                </button>
-              ))}
+              {localProfiles.map((prof) => {
+                const isActiveLocal = localMode && local?.vaultId === prof.vaultId;
+                return (
+                  <button
+                    key={`local:${prof.vaultId}`}
+                    type="button"
+                    onClick={async () => {
+                      accountPopoverRef.current?.hidePopover?.();
+                      if (!isActiveLocal) {
+                        try {
+                          await switchLocalVault(prof.vaultId);
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : String(err);
+                          showToast({ label: prof.displayName, text: msg, kind: 'warning' });
+                          setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
+                          startAddingAccount();
+                        }
+                      }
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <HardDrive size={11} className="text-[var(--accent-primary)] shrink-0" />
+                        <span className="font-medium text-[var(--text-primary)] truncate">
+                          {prof.displayName}
+                        </span>
+                        <span className="px-1 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[9px] font-medium shrink-0">
+                          {dict.localVault.localBadge}
+                        </span>
+                      </div>
+                      <div
+                        title={prof.targetPath}
+                        className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate mt-0.5"
+                      >
+                        {prof.targetPath}
+                      </div>
+                    </div>
+                    {isActiveLocal && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
+                  </button>
+                );
+              })}
+              {savedAccounts.map((acct) => {
+                const isActiveCloud = !localMode && acct.isActive;
+                return (
+                  <button
+                    key={acct.id}
+                    type="button"
+                    onClick={async () => {
+                      accountPopoverRef.current?.hidePopover?.();
+                      if (!isActiveCloud) {
+                        try {
+                          await switchAccount(acct.id);
+                        } catch (err) {
+                          showToast({
+                            label: acct.email,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        }
+                      }
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <Cloud size={11} className="text-[var(--text-muted)] shrink-0" />
+                        <span className="font-medium text-[var(--text-primary)] truncate">
+                          {acct.email}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                        {acct.serverUrl}
+                      </div>
+                    </div>
+                    {isActiveCloud && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
+                  </button>
+                );
+              })}
               <div className="my-1 border-t border-[var(--border-subtle)]" />
               <button
                 type="button"
@@ -402,6 +481,28 @@ export function Sidebar() {
               </span>
             </button>
           )}
+
+          {localMode && local?.syncState === 'conflict_copies_found' && (
+            <button
+              type="button"
+              onClick={() => setConflictCopiesModalOpen(true)}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-xs font-medium cursor-pointer"
+            >
+              <span className="truncate">
+                {fmt(dict.localVault.syncStateConflictCopies, { count: local.conflictCopyCount || 1 })}
+              </span>
+            </button>
+          )}
+
+          {localMode && local?.syncState === 'needs_password' && (
+            <button
+              type="button"
+              onClick={() => setNeedsPasswordModalOpen(true)}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--status-danger)]/12 border border-[var(--status-danger)]/35 text-[var(--status-danger)] text-xs font-medium cursor-pointer"
+            >
+              <span className="truncate">{dict.localVault.syncStateNeedsPassword}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -466,17 +567,19 @@ export function Sidebar() {
             )}
           </button>
 
-          <button
-            type="button"
-            onClick={setViewSend}
-            className={navItemClass(activeView === 'send')}
-          >
-            <span className="flex items-center gap-2">
-              <Send size={14} className="text-[var(--accent-primary)]" />
-              {dict.sidebar.send}
-            </span>
-            <span className="font-mono-tabular text-[11px] text-[var(--text-muted)]">{sendCount}</span>
-          </button>
+          {!localMode && (
+            <button
+              type="button"
+              onClick={setViewSend}
+              className={navItemClass(activeView === 'send')}
+            >
+              <span className="flex items-center gap-2">
+                <Send size={14} className="text-[var(--accent-primary)]" />
+                {dict.sidebar.send}
+              </span>
+              <span className="font-mono-tabular text-[11px] text-[var(--text-muted)]">{sendCount}</span>
+            </button>
+          )}
         </div>
 
         {/* Categories */}
@@ -588,37 +691,99 @@ export function Sidebar() {
 
         <button
           type="button"
-          onClick={() => void syncNow(getFilter())}
+          onClick={() => {
+            if (localMode && local?.syncState === 'conflict_copies_found') {
+              setConflictCopiesModalOpen(true);
+            } else if (localMode && local?.syncState === 'needs_password') {
+              setNeedsPasswordModalOpen(true);
+            } else {
+              void syncNow(getFilter());
+            }
+          }}
           title={
-            syncStatus.message
-              ? `${dict.settings.syncNowBtn} (${formatShortcutMac(shortcuts.syncVault)})\n${syncStatus.message}`
-              : `${dict.settings.syncNowBtn} (${formatShortcutMac(shortcuts.syncVault)})`
+            localMode
+              ? `${local?.targetPath ?? ''}\n${dict.settings.syncNowBtn} (${formatShortcutMac(shortcuts.syncVault)})`
+              : syncStatus.message
+                ? `${dict.settings.syncNowBtn} (${formatShortcutMac(shortcuts.syncVault)})\n${syncStatus.message}`
+                : `${dict.settings.syncNowBtn} (${formatShortcutMac(shortcuts.syncVault)})`
           }
           className="inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer min-w-0 flex-1"
         >
-          <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-              syncStatus.state === 'error'
-                ? 'bg-[var(--status-danger)]'
-                : syncStatus.state === 'offline'
-                  ? 'bg-[var(--status-warning)]'
-                  : syncStatus.pendingCount > 0
-                    ? `bg-[var(--status-warning)] ${syncStatus.state === 'syncing' ? 'animate-pulse' : ''}`
-                    : syncMode === 'manual'
-                      ? 'bg-[var(--text-muted)]/60'
+          {localMode ? (
+            <>
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  local?.syncState === 'needs_password'
+                    ? 'bg-[var(--status-danger)]'
+                    : local?.syncState === 'target_unavailable' ||
+                        local?.syncState === 'conflict_copies_found' ||
+                        local?.syncState === 'pending'
+                      ? 'bg-[var(--status-warning)]'
                       : 'bg-[var(--status-success)]'
-            }`}
-          />
-          <RefreshCw size={12} className={`shrink-0 ${syncStatus.state === 'syncing' ? 'animate-spin text-[var(--accent-primary)]' : ''}`} />
-          <span className="truncate">
-            {clipboardCountdown
-              ? fmt(dict.sidebar.clipboardCountdown, { secs: clipboardCountdown.remainingSeconds })
-              : syncStatus.state === 'syncing'
-                ? dict.sidebar.syncing
-                : syncStatus.pendingCount > 0
-                  ? fmt(dict.sidebar.pendingSync, { count: syncStatus.pendingCount })
-                  : formatRelativeTime(syncStatus.lastSyncAt)}
-          </span>
+                }`}
+              />
+              <RefreshCw
+                size={12}
+                className={`shrink-0 ${
+                  syncStatus.state === 'syncing' ? 'animate-spin text-[var(--accent-primary)]' : ''
+                }`}
+              />
+              <span
+                className={`truncate ${
+                  local?.syncState === 'needs_password'
+                    ? 'text-[var(--status-danger)] font-medium'
+                    : local?.syncState === 'conflict_copies_found'
+                      ? 'text-[var(--status-warning)] font-medium'
+                      : ''
+                }`}
+              >
+                {clipboardCountdown
+                  ? fmt(dict.sidebar.clipboardCountdown, { secs: clipboardCountdown.remainingSeconds })
+                  : local?.syncState === 'needs_password'
+                    ? dict.localVault.syncStateNeedsPassword
+                    : local?.syncState === 'conflict_copies_found'
+                      ? fmt(dict.localVault.syncStateConflictCopies, {
+                          count: local.conflictCopyCount || 1,
+                        })
+                      : local?.syncState === 'target_unavailable'
+                        ? dict.localVault.syncStateTargetUnavailable
+                        : local?.syncState === 'pending'
+                          ? dict.localVault.syncStatePending
+                          : local?.lastPushedAt
+                            ? formatRelativeTime(local.lastPushedAt)
+                            : dict.localVault.syncStateSynced}
+              </span>
+            </>
+          ) : (
+            <>
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  syncStatus.state === 'error'
+                    ? 'bg-[var(--status-danger)]'
+                    : syncStatus.state === 'offline'
+                      ? 'bg-[var(--status-warning)]'
+                      : syncStatus.pendingCount > 0
+                        ? `bg-[var(--status-warning)] ${syncStatus.state === 'syncing' ? 'animate-pulse' : ''}`
+                        : syncMode === 'manual'
+                          ? 'bg-[var(--text-muted)]/60'
+                          : 'bg-[var(--status-success)]'
+                }`}
+              />
+              <RefreshCw
+                size={12}
+                className={`shrink-0 ${syncStatus.state === 'syncing' ? 'animate-spin text-[var(--accent-primary)]' : ''}`}
+              />
+              <span className="truncate">
+                {clipboardCountdown
+                  ? fmt(dict.sidebar.clipboardCountdown, { secs: clipboardCountdown.remainingSeconds })
+                  : syncStatus.state === 'syncing'
+                    ? dict.sidebar.syncing
+                    : syncStatus.pendingCount > 0
+                      ? fmt(dict.sidebar.pendingSync, { count: syncStatus.pendingCount })
+                      : formatRelativeTime(syncStatus.lastSyncAt)}
+              </span>
+            </>
+          )}
         </button>
 
         <div className="flex items-center gap-0.5 shrink-0">

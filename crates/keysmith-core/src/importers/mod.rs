@@ -1,6 +1,7 @@
 pub mod emergency_kit;
+pub mod kdbx;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -14,13 +15,17 @@ use crate::crypto::{
     UserSymmetricKey,
 };
 use crate::domain::{
-    extract_domain, FieldPurpose, FieldType, ItemCategory, ItemDetail, ItemDraft, ItemField,
-    ItemIcon, ItemSection, ItemUrl, UrlMatchRule, Vault, WatchtowerFlags,
-    DEFAULT_PERSONAL_VAULT_ID,
+    extract_domain, FieldPurpose, FieldType, ImportPreviewItem, ImportPreviewResult, ItemCategory,
+    ItemDetail, ItemDraft, ItemField, ItemIcon, ItemSection, ItemUrl, UrlMatchRule, Vault,
+    WatchtowerFlags, DEFAULT_PERSONAL_VAULT_ID,
 };
 use crate::error::CoreError;
 
 pub use emergency_kit::{generate_emergency_kit_pdf, EmergencyKitInput};
+pub use kdbx::{
+    export_items_to_kdbx, is_kdbx_bytes, parse_kdbx_bytes, KdbxExportReport, KdbxExportResult,
+    KdbxLossEntry,
+};
 
 pub struct ParsedImportData {
     pub vaults: Vec<String>,
@@ -44,7 +49,7 @@ fn decode_input_bytes(data: &str, is_base64: bool) -> Result<Vec<u8>, CoreError>
     }
 }
 
-fn new_id(prefix: &str) -> String {
+pub(super) fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", &uuid::Uuid::new_v4().to_string()[..8])
 }
 
@@ -63,6 +68,17 @@ pub fn parse_import_payload_with_auth(
     passphrase: Option<&str>,
     usk: Option<&UserSymmetricKey>,
 ) -> Result<ParsedImportData, CoreError> {
+    parse_import_payload_with_options(format, data, is_base64, passphrase, None, usk)
+}
+
+pub fn parse_import_payload_with_options(
+    format: &str,
+    data: &str,
+    is_base64: bool,
+    passphrase: Option<&str>,
+    key_file_bytes: Option<&[u8]>,
+    usk: Option<&UserSymmetricKey>,
+) -> Result<ParsedImportData, CoreError> {
     let fmt = format.trim().to_ascii_lowercase();
     let bytes = decode_input_bytes(data, is_base64)?;
 
@@ -73,6 +89,7 @@ pub fn parse_import_payload_with_auth(
             parse_keysmith_encrypted_json(&text, passphrase, usk)
         }
         "1pux" => parse_1pux(&bytes),
+        "kdbx" => parse_kdbx_bytes(&bytes, passphrase, key_file_bytes),
         "bitwarden_json" => {
             let text = String::from_utf8(bytes)
                 .map_err(|_| CoreError::Validation("JSON 文件必须是 UTF-8 编码".to_string()))?;
@@ -973,6 +990,50 @@ pub fn decrypt_and_parse_keysmith_bundle(
         .map_err(|e| CoreError::Validation(format!("解析加密备份内容失败: {e}")))
 }
 
+pub fn build_import_preview(parsed: &ParsedImportData) -> ImportPreviewResult {
+    let items = parsed
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, (group_name, draft))| {
+            let username = draft
+                .sections
+                .iter()
+                .flat_map(|s| s.fields.iter())
+                .find(|f| f.purpose == Some(FieldPurpose::Username) && !f.value.trim().is_empty())
+                .map(|f| f.value.clone());
+            let url = draft
+                .urls
+                .first()
+                .map(|u| u.uri.trim().to_string())
+                .filter(|u| !u.is_empty());
+            let has_totp = draft
+                .sections
+                .iter()
+                .flat_map(|s| s.fields.iter())
+                .any(|f| f.field_type == FieldType::Totp && !f.value.trim().is_empty());
+            ImportPreviewItem {
+                index,
+                title: draft.title.clone(),
+                username,
+                url,
+                category: draft.category,
+                group_name: group_name.clone(),
+                has_totp,
+                has_passkey: !draft.passkeys.is_empty(),
+                tags: draft.tags.clone(),
+            }
+        })
+        .collect();
+
+    ImportPreviewResult {
+        vaults: parsed.vaults.clone(),
+        items,
+        skipped_items: parsed.skipped_items,
+        warnings: parsed.warnings.clone(),
+    }
+}
+
 pub fn build_export_content(
     format: &str,
     vaults: &[Vault],
@@ -980,8 +1041,53 @@ pub fn build_export_content(
     usk: &UserSymmetricKey,
     export_passphrase: Option<&str>,
 ) -> Result<(String, String), CoreError> {
+    build_export_content_with_options(format, vaults, items, usk, export_passphrase, None, None)
+}
+
+pub fn build_export_content_with_options(
+    format: &str,
+    vaults: &[Vault],
+    items: &[ItemDetail],
+    usk: &UserSymmetricKey,
+    export_passphrase: Option<&str>,
+    export_key_file_bytes: Option<&[u8]>,
+    vault_ids: Option<&[String]>,
+) -> Result<(String, String), CoreError> {
     let stamp = Utc::now().format("%Y%m%d-%H%M").to_string();
-    let active_items: Vec<&ItemDetail> = items.iter().filter(|i| i.deleted_at.is_none()).collect();
+    let (filtered_vaults, active_items): (Vec<Vault>, Vec<&ItemDetail>) = if let Some(ids) = vault_ids {
+        let selected_set: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if selected_set.is_empty() {
+            return Err(CoreError::Validation(
+                "请至少选择一个要导出的文件夹/保险库".to_string(),
+            ));
+        }
+        let f_vaults: Vec<Vault> = vaults
+            .iter()
+            .filter(|v| selected_set.contains(v.id.as_str()))
+            .cloned()
+            .collect();
+        if f_vaults.is_empty() {
+            return Err(CoreError::Validation(
+                "未找到所选的文件夹/保险库".to_string(),
+            ));
+        }
+        let f_items: Vec<&ItemDetail> = items
+            .iter()
+            .filter(|i| i.deleted_at.is_none() && selected_set.contains(i.vault_id.as_str()))
+            .collect();
+        (f_vaults, f_items)
+    } else {
+        (
+            vaults.to_vec(),
+            items.iter().filter(|i| i.deleted_at.is_none()).collect(),
+        )
+    };
+    let vaults = filtered_vaults.as_slice();
 
     match format.trim().to_ascii_lowercase().as_str() {
         "keysmith_encrypted_json" => {
@@ -1168,6 +1274,21 @@ pub fn build_export_content(
             let content = String::from_utf8(bytes)
                 .map_err(|e| CoreError::Internal(e.to_string()))?;
             Ok((format!("keysmith-export-{stamp}.csv"), content))
+        }
+        "kdbx" => {
+            let clean_kf = export_key_file_bytes.filter(|b| !b.is_empty());
+            let kdbx_pw = match export_passphrase.filter(|s| !s.is_empty()) {
+                Some(p) => p,
+                None if clean_kf.is_some() => "",
+                None => {
+                    return Err(CoreError::Validation(
+                        "导出 KeePass (.kdbx) 需要设置导出密码或提供密钥文件".to_string(),
+                    ));
+                }
+            };
+            let owned_items: Vec<ItemDetail> = active_items.into_iter().cloned().collect();
+            let res = export_items_to_kdbx(&owned_items, vaults, kdbx_pw, clean_kf)?;
+            Ok((res.file_name, B64.encode(res.kdbx_bytes)))
         }
         _ => Err(CoreError::Validation(format!("不支持的导出格式: {format}"))),
     }

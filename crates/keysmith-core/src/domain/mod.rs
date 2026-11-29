@@ -235,7 +235,7 @@ pub const VAULT_SCHEMA_V1: &str = "keysmith.vault.v1";
 pub const DEFAULT_PERSONAL_VAULT_ID: &str = "personal";
 pub const DEFAULT_QUICK_ACCESS_SHORTCUT: &str = "CommandOrControl+Shift+Space";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemPayload {
     pub schema: String,
@@ -270,6 +270,8 @@ pub struct ItemPayload {
     pub attachments: Vec<ItemAttachment>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,7 +382,7 @@ pub struct ItemSummary {
     pub issues: Vec<WatchtowerIssueType>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemDetail {
     pub id: String,
@@ -543,6 +545,170 @@ pub enum AuthStatus {
     Unlocked,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountMode {
+    #[default]
+    Cloud,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalSyncState {
+    Synced,
+    Pending,
+    ConflictCopiesFound,
+    TargetUnavailable,
+    NeedsPassword,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSessionInfo {
+    pub vault_id: String,
+    pub display_name: String,
+    pub target_path: String,
+    pub requires_key_file: bool,
+    pub revision: u64,
+    pub sync_state: LocalSyncState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pushed_at: Option<String>,
+    #[serde(default)]
+    pub conflict_copy_count: usize,
+    #[serde(default)]
+    pub read_only_higher_minor: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVaultKdfInfo {
+    pub algorithm: String,
+    pub iterations: u32,
+    pub memory_mib: u32,
+    pub parallelism: u32,
+    pub within_limits: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVaultHeaderInfo {
+    pub vault_id: String,
+    pub format_major: u16,
+    pub format_minor: u16,
+    pub compression: String,
+    pub requires_key_file: bool,
+    pub kdf_params: LocalVaultKdfInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalVaultErrorCode {
+    KdbxDetected,
+    UnsupportedMajorVersion,
+    KdfLimitsExceeded,
+    KeyFileRequired,
+    InvalidCredentialsOrCorrupted,
+    VaultIdMismatch,
+}
+
+impl LocalVaultErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KdbxDetected => "KdbxDetected",
+            Self::UnsupportedMajorVersion => "UnsupportedMajorVersion",
+            Self::KdfLimitsExceeded => "KdfLimitsExceeded",
+            Self::KeyFileRequired => "KeyFileRequired",
+            Self::InvalidCredentialsOrCorrupted => "InvalidCredentialsOrCorrupted",
+            Self::VaultIdMismatch => "VaultIdMismatch",
+        }
+    }
+}
+
+impl std::fmt::Display for LocalVaultErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVaultCreateInput {
+    pub target_path: String,
+    pub name: String,
+    pub master_password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_key_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_parallelism: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVaultOpenInput {
+    pub target_path: String,
+    pub master_password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file_bytes_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bookmark_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVaultChangeCredentialsInput {
+    pub old_master_password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_key_file_path: Option<String>,
+    pub new_master_password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_key_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_parallelism: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSyncResult {
+    pub merged: bool,
+    pub conflict_count: usize,
+    pub conflict_copies: Vec<String>,
+    pub revision: u64,
+    pub sync_state: LocalSyncState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVaultProfile {
+    pub vault_id: String,
+    pub display_name: String,
+    pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bookmark_base64: Option<String>,
+    pub last_opened_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_target_sha256: Option<String>,
+    #[serde(default)]
+    pub pending_push: bool,
+    #[serde(default)]
+    pub biometric_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_lock_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_clear_seconds: Option<u64>,
+}
+
 fn default_trash_purge_days() -> u32 {
     30
 }
@@ -552,6 +718,10 @@ fn default_trash_purge_days() -> u32 {
 pub struct SessionState {
     pub account_id: String,
     pub status: AuthStatus,
+    #[serde(default)]
+    pub mode: AccountMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalSessionInfo>,
     pub email: String,
     pub display_name: String,
     pub server_url: String,
@@ -599,6 +769,8 @@ pub struct SessionPreferencesPatch {
 #[serde(rename_all = "camelCase")]
 pub struct AccountSummary {
     pub id: String,
+    #[serde(default)]
+    pub mode: AccountMode,
     pub email: String,
     pub display_name: String,
     pub server_url: String,
@@ -641,6 +813,33 @@ pub struct SshIdentity {
 pub struct ImportSummary {
     pub imported_vaults: usize,
     pub imported_items: usize,
+    pub skipped_items: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreviewItem {
+    pub index: usize,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub category: ItemCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    pub has_totp: bool,
+    pub has_passkey: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreviewResult {
+    pub vaults: Vec<String>,
+    pub items: Vec<ImportPreviewItem>,
     pub skipped_items: usize,
     pub warnings: Vec<String>,
 }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use keysmith_core::domain::{AuthStatus, GeneratorOptions, SyncStateKind};
+use keysmith_core::domain::{AccountMode, AuthStatus, GeneratorOptions, SyncStateKind};
 use keysmith_core::error::CoreError;
 use keysmith_core::protocol::signalr::{run_signalr_session_with_policy, SignalREvent};
 use keysmith_core::AppCore;
@@ -23,13 +23,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::commands::{
     apply_window_preferences, bump_sync_poke, destroy_floating_windows_and_wipe, emit_data_changed,
-    set_main_window_compact, show_generator_window, show_main_window, show_quick_access_window,
-    toggle_quick_access_window, update_global_shortcut, AppState,
+    emit_session_state, set_main_window_compact, show_generator_window, show_main_window,
+    show_quick_access_window, toggle_quick_access_window, update_global_shortcut, AppState,
 };
 use crate::events::{
-    SessionStateChangedPayload, UiOpenAboutPayload, EVENT_SESSION_STATE_CHANGED,
-    EVENT_SYNC_STATUS, EVENT_UI_FOCUS_SEARCH, EVENT_UI_NEW_ITEM, EVENT_UI_OPEN_ABOUT,
-    EVENT_UI_OPEN_SETTINGS, EVENT_UI_SYNC_VAULT,
+    SessionStateChangedPayload, UiOpenAboutPayload, UiOpenLocalVaultPayload,
+    EVENT_SESSION_STATE_CHANGED, EVENT_SYNC_STATUS, EVENT_UI_FOCUS_SEARCH, EVENT_UI_NEW_ITEM,
+    EVENT_UI_OPEN_ABOUT, EVENT_UI_OPEN_LOCAL_VAULT, EVENT_UI_OPEN_SETTINGS, EVENT_UI_SYNC_VAULT,
 };
 use crate::ipc_socket::spawn_ipc_socket_server;
 use crate::macos::{
@@ -814,13 +814,16 @@ fn spawn_auto_sync_loop(
     tauri::async_runtime::spawn(async move {
         let mut pending_backoff_secs = 2u64;
         let mut just_unlocked = true;
+        let mut last_target_stat: Option<(u64, Option<std::time::SystemTime>)> = None;
 
         loop {
-            let unlocked = core.session_get_state().status == AuthStatus::Unlocked;
+            let session = core.session_get_state();
+            let unlocked = session.status == AuthStatus::Unlocked;
             let auto_sync = core.is_auto_sync_enabled();
             if !unlocked || !auto_sync {
                 pending_backoff_secs = 2;
                 just_unlocked = true;
+                last_target_stat = None;
                 tokio::select! {
                     changed = sync_poke_rx.changed() => {
                         if changed.is_err() {
@@ -828,6 +831,62 @@ fn spawn_auto_sync_loop(
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                continue;
+            }
+
+            if session.mode == AccountMode::Local {
+                let target_path_opt = session.local.as_ref().map(|l| l.target_path.clone());
+                let cur_stat = target_path_opt.as_deref().and_then(|p| {
+                    std::fs::metadata(p)
+                        .ok()
+                        .map(|m| (m.len(), m.modified().ok()))
+                });
+                let stat_changed = cur_stat != last_target_stat;
+                let has_pending = core.sync_get_status().pending_count > 0;
+
+                if has_pending || stat_changed || just_unlocked {
+                    just_unlocked = false;
+                    if let Ok(res) = core.local_vault_sync_now(None, None, None).await {
+                        if res.merged {
+                            emit_data_changed(&app, true, Vec::new(), Vec::new());
+                        }
+                        emit_session_state(&app, &core.session_get_state(), "local_sync");
+                        let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
+                        last_target_stat = target_path_opt.as_deref().and_then(|p| {
+                            std::fs::metadata(p)
+                                .ok()
+                                .map(|m| (m.len(), m.modified().ok()))
+                        });
+                    } else {
+                        let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
+                    }
+                }
+
+                // Wait up to 60s (§3.3), waking early on poke (1.5s coalesce) or external file stat change (800ms debounce)
+                let mut elapsed_secs = 0u64;
+                while elapsed_secs < 60 {
+                    tokio::select! {
+                        changed = sync_poke_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                            elapsed_secs += 3;
+                            let next_stat = target_path_opt.as_deref().and_then(|p| {
+                                std::fs::metadata(p)
+                                    .ok()
+                                    .map(|m| (m.len(), m.modified().ok()))
+                            });
+                            if next_stat != last_target_stat {
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                break;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -962,6 +1021,10 @@ pub fn run() {
                 .map(|s| s.language)
                 .unwrap_or_else(|_| "system".to_string());
 
+            let initial_open_path = std::env::args()
+                .skip(1)
+                .find(|arg| arg.to_ascii_lowercase().ends_with(".keysmith") && std::path::Path::new(arg).is_file());
+
             app.manage(AppState {
                 core: Arc::clone(&core),
                 large_type_payload: Mutex::new(None),
@@ -972,6 +1035,7 @@ pub fn run() {
                 sync_poke: sync_poke.clone(),
                 saved_main_logical_size: Mutex::new(None),
                 main_window_compact: AtomicBool::new(false),
+                pending_open_path: Mutex::new(initial_open_path),
             });
 
             if let Err(err) = setup_app_menu(&handle, &initial_lang) {
@@ -1148,6 +1212,7 @@ pub fn run() {
             commands::vault_rename,
             commands::vault_delete,
             commands::vault_set_travel_safe,
+            commands::vault_import_preview,
             commands::vault_import,
             commands::vault_export,
             commands::vault_export_emergency_kit,
@@ -1228,6 +1293,24 @@ pub fn run() {
             commands::app_check_update_info,
             commands::app_settings_get,
             commands::app_settings_update,
+            commands::local_vault_inspect_header,
+            commands::local_vault_create,
+            commands::local_vault_open,
+            commands::local_vault_unlock_biometric,
+            commands::local_vault_change_credentials,
+            commands::local_vault_sync_now,
+            commands::local_vault_merge_conflict_copies,
+            commands::local_vault_set_target,
+            commands::local_vault_apply_journal,
+            commands::local_vault_list_profiles,
+            commands::local_vault_switch,
+            commands::local_vault_remove_profile,
+            commands::local_vault_export_emergency_kit,
+            commands::local_vault_get_item_history,
+            commands::local_vault_list_conflict_copies,
+            commands::local_vault_take_pending_open_path,
+            commands::local_vault_pick_file,
+            commands::local_vault_save_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Keysmith Tauri application");
@@ -1240,6 +1323,31 @@ pub fn run() {
                 ..
             } => {
                 show_main_window(app_handle);
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            RunEvent::Opened { urls } => {
+                if let Some(path) = urls
+                    .into_iter()
+                    .filter_map(|u| u.to_file_path().ok())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("keysmith"))
+                            .unwrap_or(false)
+                    })
+                {
+                    let path_str = path.to_string_lossy().to_string();
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        if let Ok(mut guard) = st.pending_open_path.lock() {
+                            *guard = Some(path_str.clone());
+                        }
+                    }
+                    show_main_window(app_handle);
+                    let _ = app_handle.emit(
+                        EVENT_UI_OPEN_LOCAL_VAULT,
+                        UiOpenLocalVaultPayload { path: path_str },
+                    );
+                }
             }
             RunEvent::Exit => {
                 crate::ipc_socket::cleanup_ipc_tokens();

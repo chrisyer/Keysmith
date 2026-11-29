@@ -45,7 +45,12 @@ import {
   localizeBuiltinSectionTitle,
   useI18n,
 } from '../../i18n';
-import { isTauriRuntime, tauriClient } from '../../services/tauriClient';
+import {
+  isLocalMode,
+  isTauriRuntime,
+  type LocalItemHistoryEntry,
+  tauriClient,
+} from '../../services/tauriClient';
 import { TEMPLATE_MAP } from '../../services/templates';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
@@ -326,6 +331,10 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [localHistoryOpen, setLocalHistoryOpen] = useState(true);
+  const [localHistory, setLocalHistory] = useState<LocalItemHistoryEntry[]>([]);
+  const [diffOpenMap, setDiffOpenMap] = useState<Record<number, boolean>>({});
+  const [restoringHistoryIdx, setRestoringHistoryIdx] = useState<number | null>(null);
   const [confirmUnbindCredId, setConfirmUnbindCredId] = useState<string | null>(null);
   const [moveMenuOpen, setMoveMenuOpen] = useState(false);
   const [shareOrgOpen, setShareOrgOpen] = useState(false);
@@ -359,6 +368,8 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
   const updateWatchtowerFlags = useVaultStore((s) => s.updateWatchtowerFlags);
   const updateItem = useVaultStore((s) => s.updateItem);
 
+  const mode = useSessionStore((s) => s.mode);
+  const localMode = isLocalMode(mode);
   const clearSec = useSessionStore((s) => s.clipboardClearSeconds);
   const biometricEnabled = useSessionStore((s) => s.biometricEnabled);
   const shortcuts = useUiStore((s) => s.shortcuts);
@@ -375,7 +386,36 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
     setRepromptPw('');
     setRepromptErr(null);
     setPreviewAtt(null);
+    setDiffOpenMap({});
   }, [item.id]);
+
+  useEffect(() => {
+    if (!localMode) {
+      setLocalHistory([]);
+      return;
+    }
+    let active = true;
+    const embedded = (item as unknown as { itemHistory?: LocalItemHistoryEntry[] }).itemHistory;
+    if (Array.isArray(embedded) && embedded.length > 0) {
+      setLocalHistory(embedded);
+    }
+    void tauriClient
+      .localVaultGetItemHistory(item.id)
+      .then((entries) => {
+        if (!active) return;
+        if (entries.length > 0 || !Array.isArray(embedded)) {
+          setLocalHistory(entries);
+        }
+      })
+      .catch(() => {
+        if (active && !Array.isArray(embedded)) {
+          setLocalHistory([]);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [localMode, item.id, item.updatedAt]);
 
   useEffect(() => {
     if (item.category !== 'ssh_key') return;
@@ -425,6 +465,45 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
     if (itemIssues.includes('passkey_available')) flags.ignorePasskeyAvailable = true;
     await updateWatchtowerFlags(item.id, flags, getFilter());
     showToast({ label: dict.sidebar.watchtower, text: dict.detail.watchtowerIgnoreToast, kind: 'info' });
+  };
+
+  const handleRestoreHistoryVersion = async (entry: LocalItemHistoryEntry, idx: number) => {
+    setRestoringHistoryIdx(idx);
+    try {
+      const snap = entry.item;
+      await updateItem(
+        item.id,
+        {
+          id: item.id,
+          vaultId: item.vaultId,
+          title: snap.title,
+          favorite: snap.favorite,
+          archived: snap.archived,
+          reprompt: snap.reprompt,
+          ssoProvider: snap.ssoProvider,
+          linkedItemIds: snap.linkedItemIds,
+          category: snap.category,
+          subtitle: snap.subtitle,
+          icon: snap.icon,
+          tags: snap.tags,
+          urls: snap.urls,
+          sections: snap.sections,
+          passkeys: snap.passkeys,
+          notes: snap.notes,
+          passwordHistory: snap.passwordHistory,
+          watchtower: snap.watchtower,
+          attachments: snap.attachments,
+        },
+        getFilter(),
+      );
+      showToast({
+        label: item.title,
+        text: fmt(dict.localVault.restoredVersionToast, { time: formatDateTime(entry.savedAt) }),
+        kind: 'info',
+      });
+    } finally {
+      setRestoringHistoryIdx(null);
+    }
   };
 
   const handleRestorePassword = async (oldValue: string) => {
@@ -669,14 +748,16 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
 
           {!item.deletedAt && (
             <>
-              <button
-                type="button"
-                onClick={handleShareViaSend}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
-              >
-                <Send size={14} />
-                {dict.detail.sendShare}
-              </button>
+              {!localMode && (
+                <button
+                  type="button"
+                  onClick={handleShareViaSend}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
+                >
+                  <Send size={14} />
+                  {dict.detail.sendShare}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -850,38 +931,40 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                         ))}
                     </div>
                   )}
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      menuRef.current?.hidePopover?.();
-                      try {
-                        const list = await tauriClient.organizationList();
-                        const usable = list.filter((o) => o.hasKey && o.collections.length > 0);
-                        setOrgs(usable);
-                        if (usable.length > 0) {
-                          setSelectedOrgId(usable[0].id);
-                          setSelectedCollectionIds([usable[0].collections[0].id]);
-                          setShareOrgOpen(true);
-                        } else {
+                  {!localMode && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        menuRef.current?.hidePopover?.();
+                        try {
+                          const list = await tauriClient.organizationList();
+                          const usable = list.filter((o) => o.hasKey && o.collections.length > 0);
+                          setOrgs(usable);
+                          if (usable.length > 0) {
+                            setSelectedOrgId(usable[0].id);
+                            setSelectedCollectionIds([usable[0].collections[0].id]);
+                            setShareOrgOpen(true);
+                          } else {
+                            showToast({
+                              label: dict.detail.shareToOrg,
+                              text: dict.detail.noOrgsAvailable,
+                              kind: 'info',
+                            });
+                          }
+                        } catch (err) {
                           showToast({
                             label: dict.detail.shareToOrg,
-                            text: dict.detail.noOrgsAvailable,
+                            text: err instanceof Error ? err.message : dict.detail.noOrgsAvailable,
                             kind: 'info',
                           });
                         }
-                      } catch (err) {
-                        showToast({
-                          label: dict.detail.shareToOrg,
-                          text: err instanceof Error ? err.message : dict.detail.noOrgsAvailable,
-                          kind: 'info',
-                        });
-                      }
-                    }}
-                    className="px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left flex items-center gap-2 text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <Building2 size={13} />
-                    <span>{dict.detail.shareToOrg}</span>
-                  </button>
+                      }}
+                      className="px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left flex items-center gap-2 text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Building2 size={13} />
+                      <span>{dict.detail.shareToOrg}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={async () => {
@@ -1592,7 +1675,12 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                       <div className="min-w-0">
                         <div className="font-medium text-[var(--text-primary)] truncate">{att.fileName}</div>
                         <div className="text-[10.5px] text-[var(--text-secondary)]">
-                          {att.sizeName} · {att.hasLocalData ? dict.detail.attachmentCachedLocal : dict.detail.attachmentCloudOnly}
+                          {att.sizeName} ·{' '}
+                          {localMode
+                            ? dict.localVault.attachmentLocalStatus
+                            : att.hasLocalData
+                              ? dict.detail.attachmentCachedLocal
+                              : dict.detail.attachmentCloudOnly}
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
@@ -1700,6 +1788,160 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
           </div>
         )}
 
+        {/* Local Version & Sync Conflict History (§7.7) */}
+        {localMode && localHistory.length > 0 && (
+          <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setLocalHistoryOpen((v) => !v)}
+              className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5">
+                <History size={14} className="text-[var(--accent-primary)]" />
+                {fmt(dict.localVault.itemHistoryTitle, { count: localHistory.length })}
+              </span>
+              {localHistoryOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            </button>
+
+            {localHistoryOpen && (
+              <div className="border-t border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)]">
+                {localHistory.map((entry, idx) => {
+                  const isConflict = entry.reason === 'sync_conflict';
+                  const diffOpen = Boolean(diffOpenMap[idx]);
+                  const histFields = entry.item.sections.flatMap((s) => s.fields);
+                  const curFieldMap = new Map<string, string>();
+                  for (const f of allFields) {
+                    curFieldMap.set(`${f.label}::${f.purpose ?? ''}`, f.value);
+                  }
+                  const diffs: Array<{ label: string; oldVal: string; newVal: string; sensitive?: boolean }> = [];
+                  if (entry.item.title !== item.title) {
+                    diffs.push({
+                      label: dict.localVault.diffFieldTitle,
+                      oldVal: entry.item.title,
+                      newVal: item.title,
+                    });
+                  }
+                  for (const hf of histFields) {
+                    const curVal = curFieldMap.get(`${hf.label}::${hf.purpose ?? ''}`) ?? '';
+                    if (hf.value !== curVal) {
+                      diffs.push({
+                        label: localizeBuiltinFieldLabel(hf.label, dict, hf.purpose),
+                        oldVal: hf.value,
+                        newVal: curVal,
+                        sensitive: hf.sensitive,
+                      });
+                    }
+                  }
+                  for (const cf of allFields) {
+                    const hasHist = histFields.some(
+                      (hf) => `${hf.label}::${hf.purpose ?? ''}` === `${cf.label}::${cf.purpose ?? ''}`,
+                    );
+                    if (!hasHist && cf.value) {
+                      diffs.push({
+                        label: localizeBuiltinFieldLabel(cf.label, dict, cf.purpose),
+                        oldVal: '',
+                        newVal: cf.value,
+                        sensitive: cf.sensitive,
+                      });
+                    }
+                  }
+                  if (entry.item.notes !== item.notes) {
+                    diffs.push({
+                      label: dict.localVault.diffFieldNotes,
+                      oldVal: entry.item.notes,
+                      newVal: item.notes,
+                    });
+                  }
+                  const oldUrls = entry.item.urls.map((u) => u.uri).join(', ');
+                  const curUrls = item.urls.map((u) => u.uri).join(', ');
+                  if (oldUrls !== curUrls) {
+                    diffs.push({
+                      label: dict.localVault.diffFieldUrls,
+                      oldVal: oldUrls,
+                      newVal: curUrls,
+                    });
+                  }
+
+                  return (
+                    <div key={`${entry.savedAt}-${idx}`} className="px-4 py-3 flex flex-col gap-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium ${
+                              isConflict
+                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                                : 'bg-[var(--bg-detail)] text-[var(--text-secondary)] border border-[var(--border-subtle)]'
+                            }`}
+                          >
+                            {fmt(
+                              isConflict
+                                ? dict.localVault.syncConflictBadge
+                                : dict.localVault.editHistoryBadge,
+                              { device: entry.deviceLabel || 'Device' },
+                            )}
+                          </span>
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            {formatDateTime(entry.savedAt)}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDiffOpenMap((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                            }
+                            className="px-2 py-1 rounded-md bg-[var(--bg-detail)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            {diffOpen ? dict.localVault.hideDiffBtn : dict.localVault.viewDiffBtn}
+                          </button>
+                          {!item.deletedAt && !repromptLocked && (
+                            <button
+                              type="button"
+                              disabled={restoringHistoryIdx === idx}
+                              onClick={() => void handleRestoreHistoryVersion(entry, idx)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md hover:bg-[var(--bg-selected)] text-[11px] font-medium text-[var(--accent-primary)] cursor-pointer"
+                            >
+                              <RotateCcw size={11} />
+                              {dict.localVault.restoreVersionBtn}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {diffOpen && (
+                        <div className="rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] p-2.5 flex flex-col gap-2 text-[11px]">
+                          {diffs.length === 0 ? (
+                            <div className="text-[var(--text-muted)]">{dict.localVault.diffNoChanges}</div>
+                          ) : (
+                            diffs.map((d, di) => (
+                              <div key={di} className="flex flex-col gap-0.5">
+                                <span className="font-semibold text-[var(--text-secondary)]">
+                                  {d.label}
+                                </span>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 font-mono-tabular">
+                                  <div className="px-2 py-1 rounded bg-amber-500/10 text-amber-800 dark:text-amber-200 break-all">
+                                    <span className="opacity-70 mr-1">{dict.localVault.diffHistoryLabel}:</span>
+                                    {d.sensitive && repromptLocked ? '••••••••' : d.oldVal || '—'}
+                                  </div>
+                                  <div className="px-2 py-1 rounded bg-emerald-500/10 text-emerald-800 dark:text-emerald-200 break-all">
+                                    <span className="opacity-70 mr-1">{dict.localVault.diffCurrentLabel}:</span>
+                                    {d.sensitive && repromptLocked ? '••••••••' : d.newVal || '—'}
+                                  </div>
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Password History */}
         {item.passwordHistory.length > 0 && (
           <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
@@ -1774,7 +2016,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
         </div>
       </div>
 
-      {shareOrgOpen && (
+      {!localMode && shareOrgOpen && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] shadow-2xl p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between">

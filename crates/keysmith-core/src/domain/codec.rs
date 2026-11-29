@@ -861,6 +861,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
             attachments: remote_attachments,
             created_at,
             updated_at,
+            extra: serde_json::Map::new(),
         },
     })
 }
@@ -1043,6 +1044,9 @@ pub fn draft_to_cipher(
         attachments,
         created_at: created_at.clone(),
         updated_at: now.clone(),
+        extra: prev_item
+            .map(|p| p.payload.extra.clone())
+            .unwrap_or_default(),
     };
 
     let item = ItemDetail {

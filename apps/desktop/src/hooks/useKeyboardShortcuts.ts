@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { getDictionary, localizeBuiltinFieldLabel, resolveLocale } from '../i18n';
-import { isTauriRuntime, tauriClient } from '../services/tauriClient';
+import { isLocalMode, isTauriRuntime, tauriClient } from '../services/tauriClient';
 import { useSessionStore } from '../stores/sessionStore';
 import { useUiStore } from '../stores/uiStore';
 import { useVaultStore } from '../stores/vaultStore';
@@ -108,6 +108,10 @@ export function useKeyboardShortcuts(searchInputRef: React.RefObject<HTMLInputEl
 
       if (matchesShortcut(e, sc.syncVault)) {
         e.preventDefault();
+        if (isLocalMode(session) && session.local?.syncState === 'needs_password') {
+          ui.setNeedsPasswordModalOpen(true);
+          return;
+        }
         void vault.syncNow(ui.getFilter());
         ui.showToast({ label: dict.sidebar.syncing, text: dict.sidebar.syncing, kind: 'info' });
         return;

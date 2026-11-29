@@ -1,28 +1,35 @@
-import { ShieldCheck, Trash2, X } from 'lucide-react';
+import { AlertTriangle, ShieldCheck, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n';
 import { tauriClient } from '../services/tauriClient';
 import { useUiStore } from '../stores/uiStore';
-import { announceAria } from '../utils/topLayer';
+import {
+  announceAria,
+  getTopModalDialog,
+  subscribeTopModalDialog,
+} from '../utils/topLayer';
 
 export function ToastRegion() {
   const { dict, fmt } = useI18n();
   const toast = useUiStore((s) => s.toast);
   const dismissToast = useUiStore((s) => s.dismissToast);
   const countdown = useUiStore((s) => s.clipboardCountdown);
-  const largeTypeOpen = useUiStore((s) => Boolean(s.largeType));
-  const settingsOpen = useUiStore((s) => s.settingsOpen);
-  const quickAccessOpen = useUiStore((s) => s.quickAccessOpen);
-  const newItemOpen = useUiStore((s) => s.newItemOpen);
-  const vaultModalOpen = useUiStore((s) => Boolean(s.vaultModal));
 
-  const hasOpenModal =
-    largeTypeOpen || settingsOpen || quickAccessOpen || newItemOpen || vaultModalOpen;
-
+  const [topModalDialog, setTopModalDialog] = useState<HTMLDialogElement | null>(() =>
+    getTopModalDialog(),
+  );
   const popoverRef = useRef<HTMLDivElement>(null);
   const [focusInside, setFocusInside] = useState(false);
 
-  const visible = Boolean(toast) && !hasOpenModal;
+  useEffect(() => {
+    setTopModalDialog(getTopModalDialog());
+    return subscribeTopModalDialog(() => {
+      setTopModalDialog(getTopModalDialog());
+    });
+  }, []);
+
+  const visible = Boolean(toast);
 
   useEffect(() => {
     const el = popoverRef.current;
@@ -31,11 +38,11 @@ export function ToastRegion() {
     if (visible && toast) {
       announceAria(toast.text);
       try {
-        if (!el.matches(':popover-open')) {
-          el.showPopover();
+        if (el.matches(':popover-open')) {
+          el.hidePopover();
         }
+        el.showPopover();
       } catch {
-        // Fallback when popover is unsupported before polyfill finishes
         el.classList.add(':popover-open');
       }
     } else {
@@ -47,16 +54,17 @@ export function ToastRegion() {
         el.classList.remove(':popover-open');
       }
     }
-  }, [visible, toast]);
+  }, [visible, toast?.id, toast?.text, topModalDialog]);
 
   useEffect(() => {
-    if (!toast || focusInside || hasOpenModal) return;
-    const duration = toast.kind === 'clipboard' ? 5000 : 3200;
+    if (!toast || focusInside) return;
+    const duration =
+      toast.kind === 'warning' ? 5200 : toast.kind === 'clipboard' ? 5000 : 3200;
     const timer = window.setTimeout(() => {
       dismissToast();
     }, duration);
     return () => window.clearTimeout(timer);
-  }, [toast, focusInside, hasOpenModal, dismissToast]);
+  }, [toast, focusInside, dismissToast]);
 
   const displayText =
     toast?.kind === 'clipboard' && countdown && countdown.label === toast.label
@@ -66,7 +74,9 @@ export function ToastRegion() {
         })
       : toast?.text ?? '';
 
-  return (
+  const isWarning = toast?.kind === 'warning';
+
+  const regionNode = (
     <div role="region" aria-label={dict.toast.regionAriaLabel}>
       <p className="inclusively-hidden">{dict.toast.srStatusLabel}</p>
       <div id="ks-live-region" className="inclusively-hidden" aria-live="polite" />
@@ -75,18 +85,26 @@ export function ToastRegion() {
         ref={popoverRef}
         id="ks-toast-popover"
         popover="manual"
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
         onFocusCapture={() => setFocusInside(true)}
         onBlurCapture={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
             setFocusInside(false);
           }
         }}
-        className="ks-popover ks-toast-popover"
+        className={`ks-popover ks-toast-popover ${
+          isWarning ? 'border-[var(--status-danger)]/50' : ''
+        }`}
       >
         {toast && (
-          <div className="flex items-center gap-2.5 pl-3.5 pr-2 py-2 text-xs">
-            <ShieldCheck size={15} className="text-[var(--accent-primary)] shrink-0" />
-            <span className="text-[var(--text-primary)] font-medium whitespace-nowrap">
+          <div className="flex items-start gap-2.5 pl-3.5 pr-2 py-2.5 text-xs">
+            {isWarning ? (
+              <AlertTriangle size={15} className="text-[var(--status-danger)] shrink-0 mt-0.5" />
+            ) : (
+              <ShieldCheck size={15} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
+            )}
+            <span className="text-[var(--text-primary)] font-medium whitespace-normal break-words leading-snug">
               {displayText}
             </span>
             {toast.kind === 'clipboard' && (
@@ -117,4 +135,9 @@ export function ToastRegion() {
       </div>
     </div>
   );
+
+  if (topModalDialog && topModalDialog.isConnected) {
+    return createPortal(regionNode, topModalDialog);
+  }
+  return regionNode;
 }
