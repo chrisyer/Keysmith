@@ -4311,3 +4311,38 @@ fn ssh_approval_and_unlock_reasons_include_sanitized_context() {
     let unlock_en = format_ssh_unlock_reason("en", None);
     assert_eq!(unlock_en, "unlock Keysmith Vault for SSH request");
 }
+
+#[test]
+fn derive_subtitle_never_exposes_plaintext_notes_on_secure_notes() {
+    use keysmith_core::domain::{
+        derive_subtitle, ItemCategory, ItemPayload, WatchtowerFlags, ITEM_SCHEMA_V1,
+    };
+
+    let payload = ItemPayload {
+        schema: ITEM_SCHEMA_V1.to_string(),
+        category: ItemCategory::SecureNote,
+        subtitle: None,
+        icon: None,
+        tags: vec![],
+        urls: vec![],
+        sections: vec![],
+        passkeys: vec![],
+        notes: "TOP_SECRET_RECOVERY_SEED=abandon_ability_able".to_string(),
+        password_history: vec![],
+        watchtower: WatchtowerFlags::default(),
+        archived: false,
+        reprompt: false,
+        sso_provider: None,
+        linked_item_ids: vec![],
+        attachments: vec![],
+        created_at: "2026-11-30T00:00:00Z".to_string(),
+        updated_at: "2026-11-30T00:00:00Z".to_string(),
+        extra: Default::default(),
+    };
+    let sub = derive_subtitle(&payload);
+    assert!(
+        sub.is_empty(),
+        "SecureNote subtitle should remain empty instead of leaking plaintext notes, got {sub:?}"
+    );
+    assert!(!sub.contains("TOP_SECRET"));
+}

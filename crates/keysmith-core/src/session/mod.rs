@@ -1267,6 +1267,10 @@ impl AppCore {
     }
 
     pub fn maybe_create_scheduled_snapshot(&self) {
+        if self.is_local_mode() {
+            self.local.maybe_create_scheduled_snapshot();
+            return;
+        }
         self.cloud.maybe_create_scheduled_snapshot()
     }
 

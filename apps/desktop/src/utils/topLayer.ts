@@ -32,22 +32,10 @@ export function supportsTopLayerExit(): boolean {
 export async function closeTopLayer(element: HTMLDialogElement | null): Promise<void> {
   if (!element || !element.open) return;
 
-  if (!supportsTopLayerExit()) {
-    element.setAttribute('data-closing', '');
-    const animations = element.getAnimations({ subtree: true });
-    if (animations.length > 0) {
-      await Promise.race([
-        Promise.allSettled(animations.map((a) => a.finished)),
-        new Promise<void>((resolve) => setTimeout(resolve, 260)),
-      ]);
-    }
-    if (!element.hasAttribute('data-closing')) return;
+  if (element.hasAttribute('data-closing')) {
     element.removeAttribute('data-closing');
   }
-
-  if (element.open) {
-    element.close();
-  }
+  element.close();
 }
 
 const openModalStack: HTMLDialogElement[] = [];

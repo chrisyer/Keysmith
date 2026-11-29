@@ -513,7 +513,7 @@ export const fr = {
     syncChannelLive: 'Push en direct connecté',
     syncChannelPolling: 'Détection auto des changements',
     syncChannelPaused: 'En pause (Manuel)',
-    cachedAccounts: 'Comptes enregistrés ({count})',
+    cachedAccounts: 'Comptes et coffres enregistrés ({count})',
     currentActive: 'Actif',
     switchBtn: 'Basculer',
     appVersion: 'Version',

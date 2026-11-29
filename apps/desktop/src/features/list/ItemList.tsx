@@ -539,9 +539,11 @@ export function ItemList({ searchInputRef }: ItemListProps) {
                           <Star size={12} className="text-amber-500 fill-amber-500 shrink-0" />
                         )}
                       </div>
-                      <div className="text-xs text-[var(--text-secondary)] truncate mt-0.5">
-                        {item.subtitle}
-                      </div>
+                      {item.subtitle && (
+                        <div className="text-xs text-[var(--text-secondary)] truncate mt-0.5">
+                          {item.subtitle}
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       {item.ssoProvider && (

@@ -513,7 +513,7 @@ export const en = {
     syncChannelLive: 'Live push connected',
     syncChannelPolling: 'Auto change detection',
     syncChannelPaused: 'Paused (Manual)',
-    cachedAccounts: 'Saved Accounts ({count})',
+    cachedAccounts: 'Saved Accounts & Vaults ({count})',
     currentActive: 'Active',
     switchBtn: 'Switch',
     appVersion: 'Version',

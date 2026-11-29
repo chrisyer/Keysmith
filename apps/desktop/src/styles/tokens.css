@@ -634,7 +634,7 @@ textarea,
   }
 }
 
-/* Modal & Top-Layer Dialog Rules (dialog + animate-to-from-top-layer) */
+/* Modal & Top-Layer Dialog Rules */
 dialog:modal {
   overscroll-behavior: contain;
 }
@@ -642,24 +642,20 @@ dialog:modal {
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background-color: rgba(10, 12, 16, 0);
-  transition-property: background-color, backdrop-filter, display, overlay;
-  transition-duration: 0.2s;
-  transition-timing-function: ease-out;
-  transition-behavior: allow-discrete;
+}
+
+@keyframes ks-top-layer-enter {
+  from {
+    transform: scale(0.985) translateY(3px);
+  }
+  to {
+    transform: scale(1) translateY(0);
+  }
 }
 
 dialog.ks-dialog,
 [popover].ks-popover {
-  opacity: 0;
-  transition-property: opacity, transform, display, overlay;
-  transition-duration: 0.18s;
-  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
-  transition-behavior: allow-discrete;
-
-  @media (prefers-reduced-motion: no-preference) {
-    transform: scale(0.96) translateY(4px);
-  }
+  opacity: 1;
 }
 
 dialog.ks-dialog {
@@ -681,46 +677,24 @@ dialog.ks-dialog-dark {
   backdrop-filter: blur(24px);
 }
 
-:is(dialog.ks-dialog[open], [popover].ks-popover:is(:popover-open, .\:popover-open)):where(:not([data-closing])) {
+:is(dialog.ks-dialog[open], [popover].ks-popover:is(:popover-open, .\:popover-open)) {
   opacity: 1;
+}
 
-  @starting-style {
-    opacity: 0;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    transform: scale(1) translateY(0);
-
-    @starting-style {
-      transform: scale(0.96) translateY(4px);
-    }
+@media (prefers-reduced-motion: no-preference) {
+  :is(dialog.ks-dialog[open], [popover].ks-popover:is(:popover-open, .\:popover-open)):where(:not(.ks-anchored-popover):not(.ks-anchored-popover-end)) {
+    animation: ks-top-layer-enter 0.14s cubic-bezier(0.22, 1, 0.36, 1);
   }
 }
 
-dialog.ks-dialog[open]:where(:not([data-closing]))::backdrop {
+dialog.ks-dialog[open]::backdrop {
   background-color: rgba(10, 12, 16, 0.45);
   backdrop-filter: blur(4px);
-
-  @starting-style {
-    background-color: rgba(10, 12, 16, 0);
-  }
 }
 
-dialog.ks-dialog-dark[open]:where(:not([data-closing]))::backdrop {
+dialog.ks-dialog-dark[open]::backdrop {
   background-color: rgba(0, 0, 0, 0.68);
   backdrop-filter: blur(8px);
-
-  @starting-style {
-    background-color: rgba(0, 0, 0, 0);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  dialog.ks-dialog,
-  [popover].ks-popover,
-  dialog::backdrop {
-    transition-duration: 0.08s;
-  }
 }
 
 /* Polyfilled popover pre-load guard & open display */

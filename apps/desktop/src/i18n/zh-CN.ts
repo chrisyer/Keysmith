@@ -513,7 +513,7 @@ export const zhCN = {
     syncChannelLive: '实时推送已连接',
     syncChannelPolling: '自动检测变更中',
     syncChannelPaused: '已暂停（手动模式）',
-    cachedAccounts: '本地账户 ({count})',
+    cachedAccounts: '已保存的账户与密码库 ({count})',
     currentActive: '当前使用',
     switchBtn: '切换',
     appVersion: '版本信息',

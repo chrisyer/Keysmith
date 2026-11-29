@@ -513,7 +513,7 @@ export const zhTW = {
     syncChannelLive: '即時推送已連線',
     syncChannelPolling: '自動偵測變更中',
     syncChannelPaused: '已暫停（手動模式）',
-    cachedAccounts: '本機快取帳戶 ({count})',
+    cachedAccounts: '已儲存的帳戶與密碼庫 ({count})',
     currentActive: '使用中',
     switchBtn: '切換',
     appVersion: '版本',

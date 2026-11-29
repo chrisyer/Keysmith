@@ -451,6 +451,43 @@ pub fn save_local_snapshot_with_max(
     Ok(snap_path)
 }
 
+/// Validate a local recovery snapshot identifier (`snapshot-...keysmith`) to prevent path traversal.
+pub fn validate_local_snapshot_id(snapshot_id: &str) -> Result<&str, CoreError> {
+    let trimmed = snapshot_id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(CoreError::Validation("无效的本地快照 ID".to_string()));
+    }
+    let path = Path::new(trimmed);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None)
+            if has_extension_ignore_ascii_case(path, "keysmith") =>
+        {
+            Ok(trimmed)
+        }
+        _ => Err(CoreError::Validation("无效的本地快照 ID".to_string())),
+    }
+}
+
+/// Extract epoch milliseconds from a `snapshot-{ts_ms}-...` filename when present.
+pub fn parse_local_snapshot_timestamp_ms(file_name: &str) -> Option<i64> {
+    let rest = file_name.strip_prefix("snapshot-")?;
+    let ts_part = rest.split('-').next()?;
+    let ms = ts_part.parse::<i64>().ok()?;
+    if ms > 0 {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
 /// List existing encrypted `KSL1` snapshots in `snapshot_dir`, ordered newest-first.
 pub fn list_local_snapshots(
     app_data_dir: &Path,

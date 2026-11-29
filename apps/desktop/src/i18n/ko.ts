@@ -513,7 +513,7 @@ export const ko = {
     syncChannelLive: '실시간 푸시 연결됨',
     syncChannelPolling: '변경 사항 자동 감지 중',
     syncChannelPaused: '일시 중지됨 (수동)',
-    cachedAccounts: '저장된 계정 ({count})',
+    cachedAccounts: '저장된 계정 및 금고 ({count})',
     currentActive: '활성',
     switchBtn: '전환',
     appVersion: '버전',

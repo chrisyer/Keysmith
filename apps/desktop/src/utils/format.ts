@@ -1,17 +1,6 @@
 import { getIntlLocale, readStoredLanguage, resolveLocale, type Locale } from '../i18n';
 import type { ItemPayload } from '../types/domain';
 
-const NO_SUBTITLE_BY_LOCALE: Record<Locale, string> = {
-  en: 'No subtitle',
-  'zh-CN': '无副标题',
-  'zh-TW': '無副標題',
-  ja: 'サブタイトルなし',
-  ko: '부제 없음',
-  de: 'Kein Untertitel',
-  fr: 'Sans sous-titre',
-  es: 'Sin subtítulo',
-};
-
 const JUST_NOW_BY_LOCALE: Record<Locale, string> = {
   en: 'Just now',
   'zh-CN': '刚刚',
@@ -107,11 +96,7 @@ export function deriveSubtitle(payload: Pick<ItemPayload, 'category' | 'subtitle
     return extractDomain(payload.urls[0].uri);
   }
 
-  if (payload.notes.trim()) {
-    return payload.notes.trim().split('\n')[0].slice(0, 42);
-  }
-
-  return NO_SUBTITLE_BY_LOCALE[resolveLocale(readStoredLanguage())];
+  return '';
 }
 
 export function makeId(prefix = 'id'): string {

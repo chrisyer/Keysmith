@@ -1291,19 +1291,7 @@ pub fn derive_subtitle(item: &ItemPayload) -> String {
         }
     }
 
-    if !item.notes.trim().is_empty() {
-        return item
-            .notes
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(42)
-            .collect();
-    }
-
-    "无副标题".to_string()
+    String::new()
 }
 
 pub fn extract_domain(uri: &str) -> String {

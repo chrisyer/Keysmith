@@ -28,7 +28,8 @@ use crate::local_vault::format::{
     decode_ksl1_bytes, inspect_header_reader, LocalVaultAuth,
 };
 use crate::local_vault::io::{
-    list_local_snapshots, save_local_snapshot, working_path, working_vault_dir, LocalFileCoordinator,
+    list_local_snapshots, parse_local_snapshot_timestamp_ms, save_local_snapshot_with_max,
+    validate_local_snapshot_id, working_path, working_vault_dir, LocalFileCoordinator,
 };
 use crate::local_vault::merge::merge_and_bound_item_history;
 use crate::local_vault::schema::{
@@ -674,7 +675,9 @@ impl LocalBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("创建本地库任务失败: {e}")))??;
 
-        self.activate_bundle(bundle)
+        let state = self.activate_bundle(bundle)?;
+        self.maybe_create_scheduled_snapshot();
+        Ok(state)
     }
 
     pub async fn open(&self, input: LocalVaultOpenInput) -> Result<SessionState, CoreError> {
@@ -702,7 +705,9 @@ impl LocalBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("打开本地库任务失败: {e}")))??;
 
-        self.activate_bundle(bundle)
+        let state = self.activate_bundle(bundle)?;
+        self.maybe_create_scheduled_snapshot();
+        Ok(state)
     }
 
     pub async fn session_unlock_password(
@@ -815,7 +820,9 @@ impl LocalBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("生物识别打开本地库失败: {e}")))??;
 
-        self.activate_bundle(bundle)
+        let state = self.activate_bundle(bundle)?;
+        self.maybe_create_scheduled_snapshot();
+        Ok(state)
     }
 
     pub async fn change_credentials(
@@ -918,13 +925,17 @@ impl LocalBackend {
         remote_key_file_path: Option<String>,
         remote_key_file_bytes_base64: Option<String>,
     ) -> Result<LocalSyncResult, CoreError> {
-        let _lock = self.sync_lock.lock().await;
-        self.sync_now_locked(
-            remote_password,
-            remote_key_file_path,
-            remote_key_file_bytes_base64,
-        )
-        .await
+        let result = {
+            let _lock = self.sync_lock.lock().await;
+            self.sync_now_locked(
+                remote_password,
+                remote_key_file_path,
+                remote_key_file_bytes_base64,
+            )
+            .await?
+        };
+        self.maybe_create_scheduled_snapshot();
+        Ok(result)
     }
 
     async fn sync_now_locked(
@@ -2662,14 +2673,51 @@ impl LocalBackend {
 
     // --- Local Recovery Snapshots ---
 
+    fn read_snapshot_settings(&self) -> (u32, usize) {
+        let raw = self.storage.get_all_app_settings().unwrap_or_default();
+        let interval_days = raw
+            .get("snapshot_interval_days")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1);
+        let keep_count = raw
+            .get("snapshot_keep_count")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(5)
+            .clamp(1, 50);
+        (interval_days, keep_count)
+    }
+
+    fn snapshot_created_at(path: &Path, file_name: &str, meta: Option<&std::fs::Metadata>) -> String {
+        if let Some(ms) = parse_local_snapshot_timestamp_ms(file_name) {
+            if let Some(dt) = DateTime::<Utc>::from_timestamp_millis(ms) {
+                return dt.to_rfc3339();
+            }
+        }
+        if let Some(modified) = meta.and_then(|m| m.modified().ok()) {
+            let dt: DateTime<Utc> = modified.into();
+            return dt.to_rfc3339();
+        }
+        let _ = path;
+        String::new()
+    }
+
     pub fn snapshot_list(&self) -> Result<Vec<LocalSnapshotInfo>, CoreError> {
-        let (app_data_dir, vault_id_hex) = {
+        let (app_data_dir, coord, vault_id_hex, km_opt) = {
             let guard = self.read_state()?;
             let local = guard
                 .local_info
                 .as_ref()
                 .ok_or_else(|| CoreError::InvalidState("没有活跃的本地库".to_string()))?;
-            (guard.local_app_data_dir.clone(), local.vault_id.clone())
+            let km = guard
+                .unlocked
+                .as_ref()
+                .and_then(|u| u.backend.local().ok().map(|l| l.km.clone()));
+            (
+                guard.local_app_data_dir.clone(),
+                Arc::clone(&guard.local_coordinator),
+                local.vault_id.clone(),
+                km,
+            )
         };
         let paths = list_local_snapshots(&app_data_dir, &vault_id_hex)?;
         let mut out = Vec::with_capacity(paths.len());
@@ -2681,19 +2729,34 @@ impl LocalBackend {
                 .to_string();
             let meta = std::fs::metadata(&p).ok();
             let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let created_at = Self::snapshot_created_at(&p, &name, meta.as_ref());
+            let (item_count, vault_count) = km_opt
+                .as_ref()
+                .and_then(|km| {
+                    let bytes = coord.read_coordinated(&p).ok()?;
+                    let decoded =
+                        decode_ksl1_bytes(&bytes, LocalVaultAuth::TransformedKey(km)).ok()?;
+                    let doc =
+                        LocalVaultDocument::from_json_bytes(&decoded.body_json, Some(&vault_id_hex))
+                            .ok()?;
+                    let active_items = doc.items.iter().filter(|i| i.deleted_at.is_none()).count();
+                    Some((active_items, doc.vaults.len()))
+                })
+                .unwrap_or((0, 0));
             out.push(LocalSnapshotInfo {
                 id: name.clone(),
                 file_name: name,
-                created_at: String::new(),
+                created_at,
                 size_bytes,
-                item_count: 0,
-                vault_count: 0,
+                item_count,
+                vault_count,
             });
         }
         Ok(out)
     }
 
     pub fn snapshot_create(&self) -> Result<LocalSnapshotInfo, CoreError> {
+        let (_, keep_count) = self.read_snapshot_settings();
         let (app_data_dir, vault_id_bytes, vault_id_hex, outer_header, km, doc, atts, unknown_atts) = {
             let guard = self.read_state()?;
             let unlocked = guard
@@ -2720,23 +2783,31 @@ impl LocalBackend {
             &atts,
             &unknown_atts,
         )?;
-        let path = save_local_snapshot(&app_data_dir, &vault_id_hex, &bytes)?;
+        let path = save_local_snapshot_with_max(&app_data_dir, &vault_id_hex, &bytes, keep_count)?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("snapshot.keysmith")
             .to_string();
+        let meta = std::fs::metadata(&path).ok();
+        let created_at = Self::snapshot_created_at(&path, &file_name, meta.as_ref());
+        let item_count = doc.items.iter().filter(|i| i.deleted_at.is_none()).count();
         Ok(LocalSnapshotInfo {
             id: file_name.clone(),
             file_name,
-            created_at: now_utc_ms(),
+            created_at: if created_at.is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                created_at
+            },
             size_bytes: bytes.len() as u64,
-            item_count: doc.items.len(),
+            item_count,
             vault_count: doc.vaults.len(),
         })
     }
 
     pub fn snapshot_restore(&self, snapshot_id: &str) -> Result<ImportSummary, CoreError> {
+        let safe_id = validate_local_snapshot_id(snapshot_id)?;
         let (app_data_dir, coord, vault_id_hex, km) = {
             let guard = self.read_state()?;
             let unlocked = guard
@@ -2752,13 +2823,13 @@ impl LocalBackend {
             )
         };
         let sdir = crate::local_vault::io::snapshot_dir(&app_data_dir, &vault_id_hex)?;
-        let path = sdir.join(snapshot_id);
+        let path = sdir.join(safe_id);
         let bytes = coord.read_coordinated(&path)?;
         let decoded = decode_ksl1_bytes(&bytes, LocalVaultAuth::TransformedKey(&km))?;
         let header = inspect_header_reader(bytes.as_slice())?;
         let doc = LocalVaultDocument::from_json_bytes(&decoded.body_json, Some(&header.vault_id_hex()))?;
         let atts = crate::local_vault::sync::to_schema_attachments(&decoded.attachments);
-        let imported_items = doc.items.len();
+        let imported_items = doc.items.iter().filter(|i| i.deleted_at.is_none()).count();
         let imported_vaults = doc.vaults.len();
 
         self.save_and_refresh_after_mutation(move |local| {
@@ -2777,6 +2848,7 @@ impl LocalBackend {
     }
 
     pub fn snapshot_delete(&self, snapshot_id: &str) -> Result<(), CoreError> {
+        let safe_id = validate_local_snapshot_id(snapshot_id)?;
         let (app_data_dir, vault_id_hex) = {
             let guard = self.read_state()?;
             let local = guard
@@ -2786,11 +2858,60 @@ impl LocalBackend {
             (guard.local_app_data_dir.clone(), local.vault_id.clone())
         };
         let sdir = crate::local_vault::io::snapshot_dir(&app_data_dir, &vault_id_hex)?;
-        let target = sdir.join(snapshot_id);
+        let target = sdir.join(safe_id);
         if target.exists() {
             std::fs::remove_file(&target)
                 .map_err(|e| CoreError::Storage(format!("删除本地快照失败: {e}")))?;
         }
         Ok(())
+    }
+
+    pub fn maybe_create_scheduled_snapshot(&self) {
+        let (interval_days, _) = self.read_snapshot_settings();
+        if interval_days == 0 {
+            return;
+        }
+        let should_create = {
+            let Ok(guard) = self.read_state() else {
+                return;
+            };
+            if guard.mode != AccountMode::Local || guard.local_prefs.travel_mode {
+                return;
+            }
+            let Some(unlocked) = guard.unlocked.as_ref() else {
+                return;
+            };
+            let Ok(local) = unlocked.backend.local() else {
+                return;
+            };
+            if local.document.items.iter().all(|i| i.deleted_at.is_some()) {
+                return;
+            }
+            let Ok(paths) =
+                list_local_snapshots(&guard.local_app_data_dir, &local.info.vault_id)
+            else {
+                return;
+            };
+            match paths.first() {
+                None => true,
+                Some(latest_path) => {
+                    let name = latest_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let meta = std::fs::metadata(latest_path).ok();
+                    let created_at = Self::snapshot_created_at(latest_path, name, meta.as_ref());
+                    DateTime::parse_from_rfc3339(&created_at)
+                        .map(|dt| {
+                            Utc::now().signed_duration_since(dt.with_timezone(&Utc))
+                                >= Duration::days(interval_days as i64)
+                        })
+                        .unwrap_or(true)
+                }
+            }
+        };
+        if should_create {
+            let _ = self.snapshot_create();
+        }
     }
 }

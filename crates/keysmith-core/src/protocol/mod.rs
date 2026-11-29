@@ -672,6 +672,44 @@ struct GitHubReleaseDto {
     html_url: String,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+/// Returns `true` if `version` has a non-empty SemVer pre-release identifier (e.g. `0.2.0-alpha.1`).
+pub fn is_prerelease_version(version: &str) -> bool {
+    let stripped = version.trim().trim_start_matches(['v', 'V']);
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    matches!(without_build.split_once('-'), Some((_, pre)) if !pre.trim().is_empty())
+}
+
+fn select_best_github_release(
+    releases: &[GitHubReleaseDto],
+    include_prereleases: bool,
+) -> Option<&GitHubReleaseDto> {
+    let mut best: Option<&GitHubReleaseDto> = None;
+    for release in releases {
+        if release.draft {
+            continue;
+        }
+        let clean_tag = release.tag_name.trim().trim_start_matches(['v', 'V']);
+        if clean_tag.is_empty() {
+            continue;
+        }
+        if !include_prereleases && (release.prerelease || is_prerelease_version(clean_tag)) {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some(prev) => is_newer_semver(&prev.tag_name, &release.tag_name),
+        };
+        if replace {
+            best = Some(release);
+        }
+    }
+    best
 }
 
 /// Compare two SemVer 2.0 strings (with optional leading `v`, `-prerelease`, and `+build`).
@@ -738,12 +776,13 @@ pub fn is_newer_semver(current: &str, latest: &str) -> bool {
     }
 }
 
-/// Query GitHub Releases latest endpoint for newer application versions.
+/// Query GitHub Releases for newer application versions (including prereleases when already on one).
 pub async fn check_github_latest_release(
     repo: &str,
     current_version: &str,
 ) -> Result<crate::domain::AppUpdateInfo, CoreError> {
     let clean_current = current_version.trim().trim_start_matches(['v', 'V']).to_string();
+    let include_prereleases = is_prerelease_version(&clean_current);
     let checked_at = Some(chrono::Utc::now().to_rfc3339());
     let http = Client::builder()
         .user_agent(format!("Keysmith/{clean_current}"))
@@ -751,7 +790,12 @@ pub async fn check_github_latest_release(
         .build()
         .unwrap_or_else(|_| Client::new());
 
-    let url = format!("https://api.github.com/repos/{}/releases/latest", repo.trim());
+    let trimmed_repo = repo.trim();
+    let url = if include_prereleases {
+        format!("https://api.github.com/repos/{trimmed_repo}/releases?per_page=15")
+    } else {
+        format!("https://api.github.com/repos/{trimmed_repo}/releases/latest")
+    };
     let resp = http
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -766,15 +810,35 @@ pub async fn check_github_latest_release(
         )));
     }
 
-    let dto: GitHubReleaseDto = resp
-        .json()
-        .await
-        .map_err(|e| CoreError::Network(format!("Failed to parse release metadata: {e}")))?;
+    let selected: Option<GitHubReleaseDto> = if include_prereleases {
+        let list: Vec<GitHubReleaseDto> = resp
+            .json()
+            .await
+            .map_err(|e| CoreError::Network(format!("Failed to parse release metadata: {e}")))?;
+        select_best_github_release(&list, true).cloned()
+    } else {
+        let dto: GitHubReleaseDto = resp
+            .json()
+            .await
+            .map_err(|e| CoreError::Network(format!("Failed to parse release metadata: {e}")))?;
+        Some(dto).filter(|r| !r.draft && !r.prerelease)
+    };
+
+    let Some(dto) = selected else {
+        return Ok(crate::domain::AppUpdateInfo {
+            current_version: clean_current,
+            latest_version: None,
+            update_available: false,
+            release_url: Some(format!("https://github.com/{trimmed_repo}/releases")),
+            notes: None,
+            checked_at,
+        });
+    };
 
     let latest_clean = dto.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     let update_available = is_newer_semver(&clean_current, &latest_clean);
     let release_url = if dto.html_url.trim().is_empty() {
-        Some(format!("https://github.com/{}/releases/latest", repo.trim()))
+        Some(format!("https://github.com/{trimmed_repo}/releases/latest"))
     } else {
         Some(dto.html_url)
     };
@@ -2166,4 +2230,66 @@ fn extract_two_factor_providers(json: &Value) -> Vec<u8> {
         }
     }
     providers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_release(tag: &str, draft: bool, prerelease: bool) -> GitHubReleaseDto {
+        GitHubReleaseDto {
+            tag_name: tag.to_string(),
+            html_url: format!("https://github.com/example/repo/releases/tag/{tag}"),
+            body: None,
+            draft,
+            prerelease,
+        }
+    }
+
+    #[test]
+    fn prerelease_version_detection_handles_v_prefix_and_build_meta() {
+        assert!(is_prerelease_version("0.2.0-alpha.1"));
+        assert!(is_prerelease_version("v0.2.0-beta.2+build.9"));
+        assert!(!is_prerelease_version("0.2.0"));
+        assert!(!is_prerelease_version("v0.1.8+20261129"));
+        assert!(!is_prerelease_version("0.2.0-"));
+    }
+
+    #[test]
+    fn select_best_release_supports_prerelease_and_stable_channels() {
+        let releases = vec![
+            mk_release("v0.3.0-draft.1", true, true),
+            mk_release("v0.2.0-alpha.2", false, true),
+            mk_release("v0.2.0-alpha.1", false, true),
+            mk_release("v0.1.8", false, false),
+        ];
+
+        // Alpha user sees v0.2.0-alpha.2 (skips draft), and it is newer than 0.2.0-alpha.1
+        let alpha_pick = select_best_github_release(&releases, true).unwrap();
+        assert_eq!(alpha_pick.tag_name, "v0.2.0-alpha.2");
+        assert!(is_newer_semver("0.2.0-alpha.1", &alpha_pick.tag_name));
+
+        // Stable user skips prereleases & drafts and picks v0.1.8
+        let stable_pick = select_best_github_release(&releases, false).unwrap();
+        assert_eq!(stable_pick.tag_name, "v0.1.8");
+        assert!(!is_newer_semver("0.2.0-alpha.1", &stable_pick.tag_name));
+
+        // When only v0.2.0-alpha.1 and v0.1.8 are published, no update is available for v0.2.0-alpha.1
+        let current_only = vec![
+            mk_release("v0.2.0-alpha.1", false, true),
+            mk_release("v0.1.8", false, false),
+        ];
+        let picked = select_best_github_release(&current_only, true).unwrap();
+        assert_eq!(picked.tag_name, "v0.2.0-alpha.1");
+        assert!(!is_newer_semver("0.2.0-alpha.1", &picked.tag_name));
+
+        // Stable 0.2.0 supersedes 0.2.0-beta.1 & 0.2.0-alpha.2
+        let graduated = vec![
+            mk_release("v0.2.0-beta.1", false, true),
+            mk_release("v0.2.0", false, false),
+        ];
+        let grad_pick = select_best_github_release(&graduated, true).unwrap();
+        assert_eq!(grad_pick.tag_name, "v0.2.0");
+        assert!(is_newer_semver("0.2.0-alpha.1", &grad_pick.tag_name));
+    }
 }

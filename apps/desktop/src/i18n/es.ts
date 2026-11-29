@@ -513,7 +513,7 @@ export const es = {
     syncChannelLive: 'Push en vivo conectado',
     syncChannelPolling: 'Detección automática activa',
     syncChannelPaused: 'En pausa (Manual)',
-    cachedAccounts: 'Cuentas guardadas ({count})',
+    cachedAccounts: 'Cuentas y bóvedas guardadas ({count})',
     currentActive: 'Activa',
     switchBtn: 'Cambiar',
     appVersion: 'Versión',

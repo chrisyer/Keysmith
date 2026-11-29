@@ -1670,3 +1670,141 @@ fn e2e_fuzz_corpus_smoke_malformed_and_mutated_v1_inputs() {
         Some(LocalVaultErrorCode::InvalidCredentialsOrCorrupted)
     );
 }
+
+#[tokio::test]
+async fn e2e_local_snapshots_scheduled_metadata_keep_count_and_path_traversal_guard() {
+    use keysmith_core::domain::AppSettingsPatch;
+    use keysmith_core::local_vault::io::snapshot_dir;
+
+    let sync_root = TempDir::new("local-snapshots-e2e");
+    let target_file = sync_root.path.join("snaps.keysmith");
+
+    let dev = DeviceNode::new("snaps", sync_root.path.as_path(), false);
+    let state = dev
+        .core
+        .local_vault_create(fast_create_input(
+            &target_file,
+            "Snapshot Vault",
+            "SnapPass#2026",
+        ))
+        .await
+        .unwrap();
+    let vault_id_hex = state.local.as_ref().unwrap().vault_id.clone();
+
+    // Empty vault should NOT create a scheduled snapshot
+    dev.core.maybe_create_scheduled_snapshot();
+    assert!(dev.core.snapshot_list().unwrap().is_empty());
+
+    // Create one real item
+    dev.core
+        .item_create(ItemDraft {
+            id: None,
+            vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+            title: "SSH Root".to_string(),
+            favorite: false,
+            category: ItemCategory::Login,
+            subtitle: None,
+            icon: None,
+            tags: vec![],
+            urls: vec![],
+            sections: vec![],
+            passkeys: vec![],
+            notes: String::new(),
+            password_history: vec![],
+            watchtower: WatchtowerFlags::default(),
+            archived: false,
+            reprompt: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Interval 0 disables scheduled snapshot
+    dev.core
+        .app_settings_update(AppSettingsPatch {
+            language: None,
+            theme: None,
+            custom_shortcuts: None,
+            last_server_url: None,
+            masked_email: None,
+            custom_equivalent_domains: None,
+            disabled_autofill_domains: None,
+            auto_copy_totp_on_fill: None,
+            ssh_agent_enabled: None,
+            ssh_approval_policy: None,
+            snapshot_interval_days: Some(0),
+            snapshot_keep_count: Some(5),
+            macos_login_keychain_fallback: None,
+            sync_mode: None,
+        })
+        .unwrap();
+    dev.core.maybe_create_scheduled_snapshot();
+    assert!(dev.core.snapshot_list().unwrap().is_empty());
+
+    // Re-enable interval = 1 day -> creates first scheduled snapshot automatically
+    dev.core
+        .app_settings_update(AppSettingsPatch {
+            language: None,
+            theme: None,
+            custom_shortcuts: None,
+            last_server_url: None,
+            masked_email: None,
+            custom_equivalent_domains: None,
+            disabled_autofill_domains: None,
+            auto_copy_totp_on_fill: None,
+            ssh_agent_enabled: None,
+            ssh_approval_policy: None,
+            snapshot_interval_days: Some(1),
+            snapshot_keep_count: Some(5),
+            macos_login_keychain_fallback: None,
+            sync_mode: None,
+        })
+        .unwrap();
+    dev.core.maybe_create_scheduled_snapshot();
+    let snaps = dev.core.snapshot_list().unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&snaps[0].created_at).is_ok(),
+        "created_at must be valid RFC3339, got {:?}",
+        snaps[0].created_at
+    );
+    assert_eq!(snaps[0].item_count, 1);
+    assert_eq!(snaps[0].vault_count, 1);
+
+    // Calling again immediately does NOT create a duplicate
+    dev.core.maybe_create_scheduled_snapshot();
+    assert_eq!(dev.core.snapshot_list().unwrap().len(), 1);
+
+    // Creating 5 more snapshots honors keep_count = 5 (capped at 5, not 3)
+    for _ in 0..5 {
+        dev.core.snapshot_create().unwrap();
+    }
+    assert_eq!(dev.core.snapshot_list().unwrap().len(), 5);
+
+    // Path traversal IDs must be rejected by both restore and delete
+    let outside_secret = sync_root.path.join("outside-keep.keysmith");
+    fs::write(&outside_secret, b"do-not-delete").unwrap();
+    let sdir = snapshot_dir(&dev.app_data_dir, &vault_id_hex).unwrap();
+    assert!(sdir.exists());
+
+    for bad_id in [
+        "../outside-keep.keysmith",
+        "../../outside-keep.keysmith",
+        "/etc/passwd",
+        "sub/dir.keysmith",
+        "..",
+        "",
+        ".hidden.keysmith",
+        "not-keysmith.txt",
+    ] {
+        assert!(
+            matches!(dev.core.snapshot_restore(bad_id).await, Err(CoreError::Validation(_))),
+            "restore should reject bad snapshot id: {bad_id:?}"
+        );
+        assert!(
+            matches!(dev.core.snapshot_delete(bad_id), Err(CoreError::Validation(_))),
+            "delete should reject bad snapshot id: {bad_id:?}"
+        );
+    }
+    assert!(outside_secret.exists(), "outside file must never be touched");
+}

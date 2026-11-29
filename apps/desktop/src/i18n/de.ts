@@ -513,7 +513,7 @@ export const de = {
     syncChannelLive: 'Live-Push verbunden',
     syncChannelPolling: 'Automatische Änderungserkennung',
     syncChannelPaused: 'Pausiert (Manuell)',
-    cachedAccounts: 'Gespeicherte Konten ({count})',
+    cachedAccounts: 'Gespeicherte Konten & Tresore ({count})',
     currentActive: 'Aktiv',
     switchBtn: 'Wechseln',
     appVersion: 'Version',

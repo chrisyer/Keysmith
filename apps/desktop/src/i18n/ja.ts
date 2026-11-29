@@ -513,7 +513,7 @@ export const ja = {
     syncChannelLive: 'ライブ通知に接続中',
     syncChannelPolling: '変更を自動検出中',
     syncChannelPaused: '一時停止（手動モード）',
-    cachedAccounts: '保存済みアカウント ({count})',
+    cachedAccounts: '保存済みのアカウントと保管庫 ({count})',
     currentActive: '使用中',
     switchBtn: '切替',
     appVersion: 'バージョン',

@@ -225,6 +225,7 @@ export function SettingsModal() {
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [confirmRestoreSnapId, setConfirmRestoreSnapId] = useState<string | null>(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [confirmRemoveLocalId, setConfirmRemoveLocalId] = useState<string | null>(null);
   const [emergencyBusy, setEmergencyBusy] = useState(false);
 
   const [maskedProvider, setMaskedProvider] = useState<MaskedEmailProvider>('catch_all');
@@ -276,6 +277,28 @@ export function SettingsModal() {
     }
   }, [open, pendingImportFormat, setPendingImportFormat]);
 
+  const resetTransientImportExportState = () => {
+    setImportResult(null);
+    setImportPreview(null);
+    setSelectedImportIndices(new Set());
+    setImportFile(null);
+    if (importFileInputRef.current) {
+      importFileInputRef.current.value = '';
+    }
+    setImportPassphrase('');
+    setImportPassphraseShow(false);
+    setImportKdbxKeyFile({ path: '' });
+    setImportError(null);
+    setExportMasterPw('');
+    setExportMasterPwShow(false);
+    setVerifyKeyFile({ path: '' });
+    setExportPassphrase('');
+    setExportPassphraseShow(false);
+    setExportKdbxKeyFile({ path: '' });
+    setExportError(null);
+    setExportVaultSelectionTouched(false);
+  };
+
   useEffect(() => {
     if (!open) {
       setRecordingTarget(null);
@@ -283,12 +306,11 @@ export function SettingsModal() {
       setShowAdhocFallbackOption(false);
       setConfirmRestoreSnapId(null);
       setConfirmLogout(false);
+      setConfirmRemoveLocalId(null);
       setFaviconPrivacyConfirmOpen(false);
       setChangeCredsOpen(false);
       setChangeCredsError(null);
-      setImportError(null);
-      setExportError(null);
-      setExportVaultSelectionTouched(false);
+      resetTransientImportExportState();
       return;
     }
     let active = true;
@@ -302,6 +324,13 @@ export function SettingsModal() {
       active = false;
     };
   }, [open]);
+
+  useEffect(() => {
+    resetTransientImportExportState();
+    setConfirmRestoreSnapId(null);
+    setConfirmLogout(false);
+    setConfirmRemoveLocalId(null);
+  }, [mode, local?.vaultId, email, serverUrl]);
 
   useEffect(() => {
     if (!open) return;
@@ -3617,30 +3646,74 @@ export function SettingsModal() {
                               <span className="px-2.5 py-0.5 rounded-full bg-[var(--bg-selected)] text-[var(--accent-primary)] text-xs font-medium shrink-0">
                                 {dict.settings.currentActive}
                               </span>
+                            ) : confirmRemoveLocalId === prof.vaultId ? (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRemoveLocalId(null)}
+                                  className="px-2 py-1 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer"
+                                >
+                                  {dict.common.cancel}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    setConfirmRemoveLocalId(null);
+                                    try {
+                                      await removeLocalProfile(prof.vaultId);
+                                      showToast({
+                                        label: prof.displayName,
+                                        text: dict.localVault.removeFromRecentBtn,
+                                        kind: 'info',
+                                      });
+                                    } catch (err) {
+                                      showToast({
+                                        label: prof.displayName,
+                                        text: err instanceof Error ? err.message : String(err),
+                                        kind: 'warning',
+                                      });
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer"
+                                >
+                                  {dict.common.confirm}
+                                </button>
+                              </div>
                             ) : (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  setSettingsOpen(false);
-                                  try {
-                                    await switchLocalVault(prof.vaultId);
-                                  } catch (err) {
-                                    showToast({
-                                      label: prof.displayName,
-                                      text: err instanceof Error ? err.message : String(err),
-                                      kind: 'warning',
-                                    });
-                                    setPendingLocalAuthTarget({
-                                      kind: 'open_local',
-                                      path: prof.targetPath,
-                                    });
-                                    startAddingAccount();
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
-                              >
-                                {dict.settings.switchBtn}
-                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    setSettingsOpen(false);
+                                    try {
+                                      await switchLocalVault(prof.vaultId);
+                                    } catch (err) {
+                                      showToast({
+                                        label: prof.displayName,
+                                        text: err instanceof Error ? err.message : String(err),
+                                        kind: 'warning',
+                                      });
+                                      setPendingLocalAuthTarget({
+                                        kind: 'open_local',
+                                        path: prof.targetPath,
+                                      });
+                                      startAddingAccount();
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
+                                >
+                                  {dict.settings.switchBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  title={dict.localVault.removeFromRecentConfirm}
+                                  aria-label={dict.localVault.removeFromRecentBtn}
+                                  onClick={() => setConfirmRemoveLocalId(prof.vaultId)}
+                                  className="p-1.5 rounded-md border border-[var(--status-danger)]/35 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 cursor-pointer shrink-0"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
                             )}
                           </div>
                         );
