@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
-use crate::domain::DEFAULT_QUICK_ACCESS_SHORTCUT;
+use crate::domain::{LocalVaultProfile, DEFAULT_QUICK_ACCESS_SHORTCUT};
 use crate::error::CoreError;
 use crate::protocol::{CipherDto, CollectionDto, FolderDto, OrganizationDto, SendDto};
 
@@ -481,6 +482,19 @@ impl Storage {
                 item_count INTEGER NOT NULL DEFAULT 0,
                 vault_count INTEGER NOT NULL DEFAULT 0,
                 payload_enc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_vault_profiles (
+                vault_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                target_path TEXT NOT NULL,
+                target_bookmark BLOB,
+                last_opened_at TEXT NOT NULL,
+                last_target_sha256 TEXT,
+                pending_push INTEGER NOT NULL DEFAULT 0,
+                biometric_enabled INTEGER NOT NULL DEFAULT 0,
+                auto_lock_minutes INTEGER,
+                clipboard_clear_seconds INTEGER
             );
             "#,
         )
@@ -1666,6 +1680,161 @@ impl Storage {
         Ok(())
     }
 
+    // --- Local Vault Profiles (§2.4) ---
+
+    /// Insert or update a local vault profile in `local_vault_profiles`.
+    pub fn upsert_local_vault_profile(&self, profile: &LocalVaultProfile) -> Result<(), CoreError> {
+        let bookmark_blob = match profile.target_bookmark_base64.as_deref() {
+            Some(b64) => Some(BASE64.decode(b64).map_err(|e| {
+                CoreError::Validation(format!("本地库书签 Base64 解码失败: {e}"))
+            })?),
+            None => None,
+        };
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO local_vault_profiles (
+                vault_id, display_name, target_path, target_bookmark,
+                last_opened_at, last_target_sha256, pending_push,
+                biometric_enabled, auto_lock_minutes, clipboard_clear_seconds
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(vault_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                target_path = excluded.target_path,
+                target_bookmark = excluded.target_bookmark,
+                last_opened_at = excluded.last_opened_at,
+                last_target_sha256 = excluded.last_target_sha256,
+                pending_push = excluded.pending_push,
+                biometric_enabled = excluded.biometric_enabled,
+                auto_lock_minutes = excluded.auto_lock_minutes,
+                clipboard_clear_seconds = excluded.clipboard_clear_seconds
+            "#,
+            params![
+                profile.vault_id,
+                profile.display_name,
+                profile.target_path,
+                bookmark_blob,
+                profile.last_opened_at,
+                profile.last_target_sha256,
+                if profile.pending_push { 1i64 } else { 0i64 },
+                if profile.biometric_enabled { 1i64 } else { 0i64 },
+                profile.auto_lock_minutes.map(|v| v as i64),
+                profile.clipboard_clear_seconds.map(|v| v as i64),
+            ],
+        )
+        .map_err(|e| CoreError::Storage(format!("写入本地库配置失败: {e}")))?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    /// List all local vault profiles ordered by most recently opened first.
+    pub fn list_local_vault_profiles(&self) -> Result<Vec<LocalVaultProfile>, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT
+                    vault_id, display_name, target_path, target_bookmark,
+                    last_opened_at, last_target_sha256, pending_push,
+                    biometric_enabled, auto_lock_minutes, clipboard_clear_seconds
+                FROM local_vault_profiles
+                ORDER BY last_opened_at DESC, vault_id ASC
+                "#,
+            )
+            .map_err(|e| CoreError::Storage(format!("查询本地库列表失败: {e}")))?;
+        let rows = stmt
+            .query_map([], map_local_vault_profile_row)
+            .map_err(|e| CoreError::Storage(format!("读取本地库列表失败: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch a single local vault profile by `vault_id`.
+    pub fn get_local_vault_profile(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<LocalVaultProfile>, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.query_row(
+            r#"
+            SELECT
+                vault_id, display_name, target_path, target_bookmark,
+                last_opened_at, last_target_sha256, pending_push,
+                biometric_enabled, auto_lock_minutes, clipboard_clear_seconds
+            FROM local_vault_profiles
+            WHERE vault_id = ?1
+            "#,
+            params![vault_id],
+            map_local_vault_profile_row,
+        )
+        .optional()
+        .map_err(|e| CoreError::Storage(format!("读取本地库配置失败: {e}")))
+    }
+
+    /// Remove a local vault profile entry from SQLite (idempotent).
+    pub fn delete_local_vault_profile(&self, vault_id: &str) -> Result<(), CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.execute(
+            "DELETE FROM local_vault_profiles WHERE vault_id = ?1",
+            params![vault_id],
+        )
+        .map_err(|e| CoreError::Storage(format!("删除本地库配置失败: {e}")))?;
+        Ok(())
+    }
+
+    /// Update sync state (`last_target_sha256` and `pending_push`) for a local vault profile.
+    /// When `last_target_sha256` is `None`, the previously recorded hash is preserved.
+    pub fn update_local_vault_sync_state(
+        &self,
+        vault_id: &str,
+        last_target_sha256: Option<&str>,
+        pending_push: bool,
+    ) -> Result<(), CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        let updated = conn
+            .execute(
+                r#"
+                UPDATE local_vault_profiles
+                SET
+                    last_target_sha256 = COALESCE(?2, last_target_sha256),
+                    pending_push = ?3
+                WHERE vault_id = ?1
+                "#,
+                params![
+                    vault_id,
+                    last_target_sha256,
+                    if pending_push { 1i64 } else { 0i64 },
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("更新本地库同步状态失败: {e}")))?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "本地库配置不存在: {vault_id}"
+            )));
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
     pub fn wal_checkpoint(&self) -> Result<(), CoreError> {
         let conn = self
             .conn
@@ -1680,6 +1849,195 @@ impl Storage {
     }
 }
 
+fn map_local_vault_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalVaultProfile> {
+    let bookmark_blob: Option<Vec<u8>> = row.get(3)?;
+    Ok(LocalVaultProfile {
+        vault_id: row.get(0)?,
+        display_name: row.get(1)?,
+        target_path: row.get(2)?,
+        target_bookmark_base64: bookmark_blob.map(|bytes| BASE64.encode(bytes)),
+        last_opened_at: row.get(4)?,
+        last_target_sha256: row.get(5)?,
+        pending_push: row.get::<_, i64>(6)? != 0,
+        biometric_enabled: row.get::<_, i64>(7)? != 0,
+        auto_lock_minutes: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+        clipboard_clear_seconds: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+    })
+}
+
 pub fn new_device_identifier() -> String {
     Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_profile(vault_id: &str, last_opened_at: &str) -> LocalVaultProfile {
+        LocalVaultProfile {
+            vault_id: vault_id.to_string(),
+            display_name: format!("Vault {vault_id}"),
+            target_path: format!("/tmp/{vault_id}.keysmith"),
+            target_bookmark_base64: Some(BASE64.encode(b"bookmark-bytes")),
+            last_opened_at: last_opened_at.to_string(),
+            last_target_sha256: Some("a".repeat(64)),
+            pending_push: false,
+            biometric_enabled: true,
+            auto_lock_minutes: Some(10),
+            clipboard_clear_seconds: Some(45),
+        }
+    }
+
+    #[test]
+    fn local_vault_profiles_crud_and_sync_state() {
+        let storage = Storage::open_in_memory().unwrap();
+
+        assert!(storage.list_local_vault_profiles().unwrap().is_empty());
+        assert!(storage
+            .get_local_vault_profile("missing")
+            .unwrap()
+            .is_none());
+
+        let p1 = sample_profile("7f3c2d8a4e114b908c5f22a1b4c8d9e0", "2026-11-29T10:00:00.000Z");
+        let mut p2 = sample_profile("11111111222233334444555566667777", "2026-11-29T12:00:00.000Z");
+        p2.target_bookmark_base64 = None;
+        p2.auto_lock_minutes = None;
+        p2.clipboard_clear_seconds = None;
+
+        storage.upsert_local_vault_profile(&p1).unwrap();
+        storage.upsert_local_vault_profile(&p2).unwrap();
+
+        let fetched = storage
+            .get_local_vault_profile(&p1.vault_id)
+            .unwrap()
+            .expect("profile should exist");
+        assert_eq!(fetched, p1);
+
+        // Listed newest-opened first
+        let list = storage.list_local_vault_profiles().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].vault_id, p2.vault_id);
+        assert_eq!(list[1].vault_id, p1.vault_id);
+
+        // Upsert updates existing row
+        let mut p1_updated = p1.clone();
+        p1_updated.display_name = "Renamed Vault".to_string();
+        p1_updated.last_opened_at = "2026-11-29T13:00:00.000Z".to_string();
+        storage.upsert_local_vault_profile(&p1_updated).unwrap();
+        let list = storage.list_local_vault_profiles().unwrap();
+        assert_eq!(list[0].vault_id, p1.vault_id);
+        assert_eq!(list[0].display_name, "Renamed Vault");
+
+        // update_local_vault_sync_state with None preserves last_target_sha256
+        storage
+            .update_local_vault_sync_state(&p1.vault_id, None, true)
+            .unwrap();
+        let after_pending = storage
+            .get_local_vault_profile(&p1.vault_id)
+            .unwrap()
+            .unwrap();
+        assert!(after_pending.pending_push);
+        assert_eq!(after_pending.last_target_sha256, p1.last_target_sha256);
+
+        // update_local_vault_sync_state with Some updates hash and clears pending_push
+        let new_hash = "b".repeat(64);
+        storage
+            .update_local_vault_sync_state(&p1.vault_id, Some(&new_hash), false)
+            .unwrap();
+        let after_sync = storage
+            .get_local_vault_profile(&p1.vault_id)
+            .unwrap()
+            .unwrap();
+        assert!(!after_sync.pending_push);
+        assert_eq!(after_sync.last_target_sha256.as_deref(), Some(new_hash.as_str()));
+
+        // Missing profile returns NotFound
+        assert!(matches!(
+            storage.update_local_vault_sync_state("unknown-id", None, true),
+            Err(CoreError::NotFound(_))
+        ));
+
+        // Delete is idempotent
+        storage.delete_local_vault_profile(&p1.vault_id).unwrap();
+        assert!(storage
+            .get_local_vault_profile(&p1.vault_id)
+            .unwrap()
+            .is_none());
+        storage.delete_local_vault_profile(&p1.vault_id).unwrap();
+    }
+
+    #[test]
+    fn migration_on_existing_cloud_db_adds_local_vault_profiles_without_data_loss() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "keysmith-storage-mig-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("legacy.db");
+
+        // Simulate a pre-upgrade DB containing Cloud tables & rows, without local_vault_profiles
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    server_url TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    kdf_type INTEGER NOT NULL,
+                    kdf_iterations INTEGER NOT NULL,
+                    kdf_memory INTEGER,
+                    kdf_parallelism INTEGER,
+                    protected_symmetric_key TEXT NOT NULL,
+                    encrypted_private_key TEXT,
+                    public_key TEXT,
+                    access_token TEXT,
+                    refresh_token TEXT,
+                    last_sync_at TEXT,
+                    biometric_enabled INTEGER NOT NULL DEFAULT 0,
+                    auto_lock_minutes INTEGER NOT NULL DEFAULT 15,
+                    clipboard_clear_seconds INTEGER NOT NULL DEFAULT 30,
+                    device_identifier TEXT NOT NULL
+                );
+                INSERT INTO accounts (
+                    id, server_url, email, display_name, kdf_type, kdf_iterations,
+                    protected_symmetric_key, device_identifier
+                ) VALUES (
+                    'cloud-acc-1', 'https://vault.example.com', 'alice@example.com',
+                    'Alice', 0, 600000, 'enc-key', 'dev-1'
+                );
+                CREATE TABLE vaults (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    name_enc TEXT NOT NULL,
+                    revision_date TEXT NOT NULL,
+                    dirty_op TEXT
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let storage = Storage::open(&db_path).unwrap();
+
+        // Cloud account remains intact
+        let acct = storage
+            .load_account_by_id("cloud-acc-1")
+            .unwrap()
+            .expect("existing cloud account must survive migration");
+        assert_eq!(acct.email, "alice@example.com");
+
+        // local_vault_profiles is now available
+        let profile = sample_profile("aabbccddeeff00112233445566778899", "2026-11-29T12:00:00.000Z");
+        storage.upsert_local_vault_profile(&profile).unwrap();
+        assert_eq!(
+            storage.get_local_vault_profile(&profile.vault_id).unwrap(),
+            Some(profile)
+        );
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
