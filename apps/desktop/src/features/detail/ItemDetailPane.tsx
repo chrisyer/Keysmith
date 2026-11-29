@@ -93,6 +93,7 @@ function FieldRow({
 }: FieldRowProps) {
   const { dict, fmt } = useI18n();
   const [justCopied, setJustCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const displayLabel = localizeBuiltinFieldLabel(field.label, dict, field.purpose);
 
   if (field.fieldType === 'totp' && field.value.trim()) {
@@ -141,6 +142,10 @@ function FieldRow({
     field.fieldType === 'ssh_private_key' ||
     field.fieldType === 'ssh_public_key' ||
     field.value.includes('\n');
+  const multilineLines = isMultiline ? field.value.split('\n') : [];
+  const isLongMultiline = isMultiline && multilineLines.length > 6;
+  const visibleMultilineValue =
+    isLongMultiline && !expanded ? multilineLines.slice(0, 6).join('\n') : field.value;
 
   const isMono =
     field.sensitive ||
@@ -166,6 +171,26 @@ function FieldRow({
               <span className="font-mono-tabular tracking-[0.18em] text-[var(--text-secondary)]">
                 ••••••••••••
               </span>
+            ) : isLongMultiline && field.value ? (
+              <div className="rounded-lg bg-[var(--bg-detail)]/75 border border-[var(--border-subtle)] px-3 py-2 font-mono-tabular text-[12.5px] leading-relaxed">
+                <ColoredPassword
+                  value={visibleMultilineValue}
+                  revealed={revealed}
+                  className="whitespace-pre-wrap text-[12.5px]"
+                />
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExpanded((v) => !v);
+                  }}
+                  className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-sans font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                >
+                  {expanded
+                    ? dict.detail.collapsePreview
+                    : fmt(dict.detail.expandLines, { count: multilineLines.length })}
+                </button>
+              </div>
             ) : (
               <ColoredPassword
                 value={field.value || '—'}
@@ -173,6 +198,26 @@ function FieldRow({
                 className={isMultiline ? 'whitespace-pre-wrap text-[13px]' : ''}
               />
             )
+          ) : isLongMultiline && field.value ? (
+            <div className="rounded-lg bg-[var(--bg-detail)]/75 border border-[var(--border-subtle)] px-3 py-2 font-mono-tabular text-[12.5px] leading-relaxed">
+              <span className="whitespace-pre-wrap break-all text-[var(--text-primary)]">
+                {visibleMultilineValue}
+              </span>
+              <div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExpanded((v) => !v);
+                  }}
+                  className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-sans font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                >
+                  {expanded
+                    ? dict.detail.collapsePreview
+                    : fmt(dict.detail.expandLines, { count: multilineLines.length })}
+                </button>
+              </div>
+            </div>
           ) : (
             <span
               className={`${isMono ? 'font-mono-tabular' : ''} ${
@@ -221,6 +266,24 @@ function FieldRow({
             className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity cursor-pointer"
           >
             <Maximize2 size={15} />
+          </button>
+        )}
+        {field.fieldType === 'url' && field.value.trim() && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (repromptLocked && field.sensitive) {
+                onRequireReprompt?.();
+                return;
+              }
+              void openExternalUrl(field.value);
+            }}
+            title={dict.detail.openUrlAria}
+            aria-label={dict.detail.openUrlAria}
+            className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
+          >
+            <ExternalLink size={15} />
           </button>
         )}
         {field.copyable && field.value && (

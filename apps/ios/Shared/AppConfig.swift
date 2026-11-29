@@ -9,7 +9,7 @@ public enum AppConfig {
     public static let keychainAccessGroup = "dev.keysmith.shared"
     public static let keychainService = "dev.keysmith.biometric.unlock"
     public static let urlScheme = "keysmith"
-    public static let appVersion = "0.1.7"
+    public static let appVersion = "0.1.8"
 
     public static func userAgent(isExtension: Bool) -> String {
         #if os(iOS)

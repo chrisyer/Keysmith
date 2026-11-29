@@ -153,7 +153,7 @@ export function useKeyboardShortcuts(searchInputRef: React.RefObject<HTMLInputEl
           return;
         }
         if (ui.isEditing) {
-          ui.stopEditing();
+          window.dispatchEvent(new CustomEvent('ks:editor-request-cancel'));
         } else {
           ui.startEditingExisting();
         }

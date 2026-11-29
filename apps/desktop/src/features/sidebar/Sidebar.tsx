@@ -18,6 +18,7 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  SlidersHorizontal,
   Star,
   Trash2,
   UserPlus,
@@ -336,17 +337,18 @@ export function Sidebar() {
                     </span>
                   </button>
                   {!vault.isOrganization && (
-                    <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5">
+                    <div className="ks-row-reveal flex items-center gap-0.5">
                       <button
                         type="button"
-                        aria-label={vault.name}
+                        title={vault.isDefault ? dict.vaultModal.editTitle : dict.vaultModal.renameTitle}
+                        aria-label={`${vault.isDefault ? dict.vaultModal.editTitle : dict.vaultModal.renameTitle}: ${vault.name}`}
                         onClick={() => {
                           vaultPopoverRef.current?.hidePopover?.();
                           setVaultModal({ mode: 'rename', vaultId: vault.id, initialName: vault.name });
                         }}
                         className="p-1 rounded hover:bg-[var(--bg-selected)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
-                        <Pencil size={11} />
+                        {vault.isDefault ? <SlidersHorizontal size={11} /> : <Pencil size={11} />}
                       </button>
                       {!vault.isDefault && (
                         <button

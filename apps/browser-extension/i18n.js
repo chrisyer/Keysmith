@@ -73,13 +73,13 @@
 
       // Locked / Disconnected
       lockedTitleDesktop: 'Keysmith Desktop is Locked',
-      lockedDescDesktop: 'Unlock your vault in the Keysmith desktop app (Touch ID or Master Password), then click Refresh.',
+      lockedDescDesktop: 'Unlock your vault in the Keysmith desktop app ({biometric} or Master Password), then click Refresh.',
       disconnectedTitle: 'Start Keysmith Desktop First',
       disconnectedDesc: 'This extension connects over Native Messaging. Open Keysmith desktop and click Re-check.',
       lockedTitleSignedOut: 'Not Signed In',
-      btnUnlockTouchId: 'Unlock with Touch ID',
-      btnUnlockingTouchId: 'Verifying Touch ID...',
-      toastTouchIdFailed: 'Touch ID verification failed',
+      btnUnlockTouchId: 'Unlock with {biometric}',
+      btnUnlockingTouchId: 'Verifying {biometric}...',
+      toastTouchIdFailed: '{biometric} verification failed',
       btnOpenDesktop: 'Open Keysmith Desktop',
       btnRecheck: 'Re-check',
       advSummary: 'Troubleshooting (Native Messaging)',
@@ -287,7 +287,7 @@
       pkLockedWaiting: 'Waiting for Keysmith unlock… Once unlocked, your passkeys will appear automatically.',
       pkBtnRetry: 'Check Again',
       newGenPasswordLabel: 'Generated Password',
-      repromptBiometricBtn: 'Verify with Touch ID / Biometrics',
+      repromptBiometricBtn: 'Verify with {biometric} / Biometrics',
       repromptVerifying: 'Verifying...',
       repromptFailed: 'Biometric verification failed or cancelled',
       btnEdit: 'Edit',
@@ -361,13 +361,13 @@
       tabVault: '密码库',
       tabGenerator: '生成器',
       lockedTitleDesktop: 'Keysmith 桌面端已锁定',
-      lockedDescDesktop: '请在 Keysmith 桌面应用中解锁保险库（支持 Touch ID / 主密码），然后点击刷新。',
+      lockedDescDesktop: '请在 Keysmith 桌面应用中解锁保险库（支持 {biometric} / 主密码），然后点击刷新。',
       disconnectedTitle: '请先启动 Keysmith 桌面端',
       disconnectedDesc: '扩展通过系统安全的 Native Messaging 通道直连桌面应用，打开 Keysmith 后点击「重新检测」即可。',
       lockedTitleSignedOut: '尚未登录 Keysmith 账户',
-      btnUnlockTouchId: '使用 Touch ID 解锁',
-      btnUnlockingTouchId: '正在验证 Touch ID...',
-      toastTouchIdFailed: 'Touch ID 验证失败',
+      btnUnlockTouchId: '使用 {biometric} 解锁',
+      btnUnlockingTouchId: '正在验证 {biometric}...',
+      toastTouchIdFailed: '{biometric} 验证失败',
       btnOpenDesktop: '打开 Keysmith 桌面端',
       btnRecheck: '重新检测',
       advSummary: '高级排查（扩展通信通道）',
@@ -561,7 +561,7 @@
       pkLockedWaiting: '等待 Keysmith 解锁… 解锁后将自动加载您的通行密钥。',
       pkBtnRetry: '重新检测',
       newGenPasswordLabel: '新生成密码',
-      repromptBiometricBtn: '使用 Touch ID / 生物识别验证',
+      repromptBiometricBtn: '使用 {biometric} / 生物识别验证',
       repromptVerifying: '正在验证...',
       repromptFailed: '生物识别验证失败或已取消',
       btnEdit: '编辑',
@@ -631,13 +631,13 @@
       tabVault: '密碼庫',
       tabGenerator: '產生器',
       lockedTitleDesktop: 'Keysmith 桌面端已鎖定',
-      lockedDescDesktop: '請在 Keysmith 桌面應用程式中解鎖保險庫（Touch ID 或主密碼），然後點選重新整理。',
+      lockedDescDesktop: '請在 Keysmith 桌面應用程式中解鎖保險庫（{biometric} 或主密碼），然後點選重新整理。',
       disconnectedTitle: '請先啟動 Keysmith 桌面端',
       disconnectedDesc: '擴充功能透過 Native Messaging 直連桌面應用程式，開啟 Keysmith 後點選「重新偵測」。',
       lockedTitleSignedOut: '尚未登入 Keysmith 帳戶',
-      btnUnlockTouchId: '使用 Touch ID 解鎖',
-      btnUnlockingTouchId: '正在驗證 Touch ID...',
-      toastTouchIdFailed: 'Touch ID 驗證失敗',
+      btnUnlockTouchId: '使用 {biometric} 解鎖',
+      btnUnlockingTouchId: '正在驗證 {biometric}...',
+      toastTouchIdFailed: '{biometric} 驗證失敗',
       btnOpenDesktop: '開啟 Keysmith 桌面端',
       btnRecheck: '重新偵測',
       advSummary: '進階疑難排解（Native Messaging）',
@@ -831,7 +831,7 @@
       pkLockedWaiting: '等待 Keysmith 解鎖… 解鎖後將自動載入您的通行金鑰。',
       pkBtnRetry: '重新偵測',
       newGenPasswordLabel: '新產生密碼',
-      repromptBiometricBtn: '使用 Touch ID / 生物辨識驗證',
+      repromptBiometricBtn: '使用 {biometric} / 生物辨識驗證',
       repromptVerifying: '正在驗證...',
       repromptFailed: '生物辨識驗證失敗或已取消',
       btnEdit: '編輯',
@@ -905,9 +905,9 @@
       disconnectedTitle: 'まず Keysmith デスクトップを起動してください',
       disconnectedDesc: '拡張機能は Native Messaging でデスクトップアプリと連携します。Keysmith を開いて「再チェック」を押してください。',
       lockedTitleSignedOut: 'Keysmith アカウントに未ログイン',
-      btnUnlockTouchId: 'Touch ID でロック解除',
-      btnUnlockingTouchId: 'Touch ID を認証中...',
-      toastTouchIdFailed: 'Touch ID の認証に失敗しました',
+      btnUnlockTouchId: '{biometric} でロック解除',
+      btnUnlockingTouchId: '{biometric} を認証中...',
+      toastTouchIdFailed: '{biometric} の認証に失敗しました',
       btnOpenDesktop: 'Keysmith デスクトップを開く',
       btnRecheck: '再チェック',
       advSummary: 'トラブルシューティング (Native Messaging)',
@@ -1101,7 +1101,7 @@
       pkLockedWaiting: 'Keysmith のロック解除を待機中… 解除後にパスキーが自動的に表示されます。',
       pkBtnRetry: '再確認',
       newGenPasswordLabel: '生成されたパスワード',
-      repromptBiometricBtn: 'Touch ID / 生体認証で確認',
+      repromptBiometricBtn: '{biometric} / 生体認証で確認',
       repromptVerifying: '確認中...',
       repromptFailed: '生体認証に失敗またはキャンセルされました',
       btnEdit: '編集',
@@ -1171,13 +1171,13 @@
       tabVault: '비밀번호 금고',
       tabGenerator: '생성기',
       lockedTitleDesktop: 'Keysmith 데스크톱이 잠겨 있습니다',
-      lockedDescDesktop: 'Keysmith 데스크톱 앱에서 Touch ID 또는 마스터 비밀번호로 잠금을 해제한 뒤 새로고침하세요.',
+      lockedDescDesktop: 'Keysmith 데스크톱 앱에서 {biometric} 또는 마스터 비밀번호로 잠금을 해제한 뒤 새로고침하세요.',
       disconnectedTitle: '먼저 Keysmith 데스크톱을 실행하세요',
       disconnectedDesc: '확장 프로그램은 Native Messaging으로 연결됩니다. Keysmith를 연 뒤 다시 확인을 누르세요.',
       lockedTitleSignedOut: 'Keysmith에 로그인되지 않음',
-      btnUnlockTouchId: 'Touch ID로 잠금 해제',
-      btnUnlockingTouchId: 'Touch ID 인증 중...',
-      toastTouchIdFailed: 'Touch ID 인증 실패',
+      btnUnlockTouchId: '{biometric}로 잠금 해제',
+      btnUnlockingTouchId: '{biometric} 인증 중...',
+      toastTouchIdFailed: '{biometric} 인증 실패',
       btnOpenDesktop: 'Keysmith 데스크톱 열기',
       btnRecheck: '다시 확인',
       advSummary: '문제 해결 (Native Messaging)',
@@ -1371,7 +1371,7 @@
       pkLockedWaiting: 'Keysmith 잠금 해제 대기 중… 잠금을 해제하면 패스키가 자동으로 표시됩니다.',
       pkBtnRetry: '다시 확인',
       newGenPasswordLabel: '새로 생성된 비밀번호',
-      repromptBiometricBtn: 'Touch ID / 생체 인식으로 확인',
+      repromptBiometricBtn: '{biometric} / 생체 인식으로 확인',
       repromptVerifying: '확인 중...',
       repromptFailed: '생체 인식 확인 실패 또는 취소됨',
       btnEdit: '편집',
@@ -1445,9 +1445,9 @@
       disconnectedTitle: 'Keysmith Desktop zuerst starten',
       disconnectedDesc: 'Verbindung läuft über Native Messaging. Starten Sie Keysmith und klicken Sie auf Erneut prüfen.',
       lockedTitleSignedOut: 'Nicht angemeldet',
-      btnUnlockTouchId: 'Mit Touch ID entsperren',
-      btnUnlockingTouchId: 'Touch ID wird geprüft...',
-      toastTouchIdFailed: 'Touch ID-Überprüfung fehlgeschlagen',
+      btnUnlockTouchId: 'Mit {biometric} entsperren',
+      btnUnlockingTouchId: '{biometric} wird geprüft...',
+      toastTouchIdFailed: '{biometric}-Überprüfung fehlgeschlagen',
       btnOpenDesktop: 'Keysmith Desktop öffnen',
       btnRecheck: 'Erneut prüfen',
       advSummary: 'Fehlerbehebung (Native Messaging)',
@@ -1641,7 +1641,7 @@
       pkLockedWaiting: 'Warte auf Entsperrung von Keysmith… Danach werden Ihre Passkeys automatisch geladen.',
       pkBtnRetry: 'Erneut prüfen',
       newGenPasswordLabel: 'Generiertes Passwort',
-      repromptBiometricBtn: 'Mit Touch ID / Biometrie bestätigen',
+      repromptBiometricBtn: 'Mit {biometric} / Biometrie bestätigen',
       repromptVerifying: 'Wird überprüft...',
       repromptFailed: 'Biometrische Prüfung fehlgeschlagen oder abgebrochen',
       btnEdit: 'Bearbeiten',
@@ -1715,9 +1715,9 @@
       disconnectedTitle: 'Lancez d’abord Keysmith Desktop',
       disconnectedDesc: 'L’extension communique via Native Messaging. Ouvrez Keysmith puis cliquez sur Revérifier.',
       lockedTitleSignedOut: 'Non connecté',
-      btnUnlockTouchId: 'Déverrouiller avec Touch ID',
-      btnUnlockingTouchId: 'Vérification Touch ID...',
-      toastTouchIdFailed: 'Échec de la vérification Touch ID',
+      btnUnlockTouchId: 'Déverrouiller avec {biometric}',
+      btnUnlockingTouchId: 'Vérification {biometric}...',
+      toastTouchIdFailed: 'Échec de la vérification {biometric}',
       btnOpenDesktop: 'Ouvrir Keysmith Desktop',
       btnRecheck: 'Revérifier',
       advSummary: 'Dépannage (Native Messaging)',
@@ -1911,7 +1911,7 @@
       pkLockedWaiting: 'En attente du déverrouillage de Keysmith… Vos passkeys apparaîtront automatiquement.',
       pkBtnRetry: 'Revérifier',
       newGenPasswordLabel: 'Mot de passe généré',
-      repromptBiometricBtn: 'Vérifier par Touch ID / biométrie',
+      repromptBiometricBtn: 'Vérifier par {biometric} / biométrie',
       repromptVerifying: 'Vérification...',
       repromptFailed: 'Échec ou annulation de la biométrie',
       btnEdit: 'Modifier',
@@ -1981,13 +1981,13 @@
       tabVault: 'Bóveda',
       tabGenerator: 'Generador',
       lockedTitleDesktop: 'Keysmith Escritorio está bloqueado',
-      lockedDescDesktop: 'Desbloquea tu bóveda en la app de escritorio (Touch ID o contraseña maestra) y pulsa Actualizar.',
+      lockedDescDesktop: 'Desbloquea tu bóveda en la app de escritorio ({biometric} o contraseña maestra) y pulsa Actualizar.',
       disconnectedTitle: 'Inicia primero Keysmith Escritorio',
       disconnectedDesc: 'La extensión usa Native Messaging. Abre Keysmith Escritorio y pulsa Volver a comprobar.',
       lockedTitleSignedOut: 'Sesión no iniciada',
-      btnUnlockTouchId: 'Desbloquear con Touch ID',
-      btnUnlockingTouchId: 'Verificando Touch ID...',
-      toastTouchIdFailed: 'Error al verificar Touch ID',
+      btnUnlockTouchId: 'Desbloquear con {biometric}',
+      btnUnlockingTouchId: 'Verificando {biometric}...',
+      toastTouchIdFailed: 'Error al verificar {biometric}',
       btnOpenDesktop: 'Abrir Keysmith Escritorio',
       btnRecheck: 'Comprobar',
       advSummary: 'Solución de problemas (Native Messaging)',
@@ -2181,7 +2181,7 @@
       pkLockedWaiting: 'Esperando el desbloqueo de Keysmith… Tus passkeys aparecerán automáticamente.',
       pkBtnRetry: 'Comprobar de nuevo',
       newGenPasswordLabel: 'Contraseña generada',
-      repromptBiometricBtn: 'Verificar con Touch ID / biometría',
+      repromptBiometricBtn: 'Verificar con {biometric} / biometría',
       repromptVerifying: 'Verificando...',
       repromptFailed: 'Error o cancelación biométrica',
       btnEdit: 'Editar',
@@ -2288,12 +2288,31 @@
     return initPromise;
   }
 
+  function getBiometricLabel() {
+    var plat = '';
+    try {
+      if (typeof navigator !== 'undefined') {
+        plat = navigator.platform || navigator.userAgent || '';
+      }
+    } catch (_) {
+      // ignore
+    }
+    if (/Win/i.test(plat)) return 'Windows Hello';
+    if (!/Win/i.test(plat) && /Linux/i.test(plat)) return 'Polkit';
+    if (/Mac/i.test(plat) && !/iPhone|iPad|iPod/i.test(plat)) return 'Touch ID';
+    return 'Biometrics';
+  }
+
   function t(key, vars) {
     var table = MESSAGES[currentLocale] || MESSAGES.en;
     var template = table[key] !== undefined ? table[key] : MESSAGES.en[key];
     if (template === undefined) return key;
-    if (!vars) return template;
-    return String(template).replace(/\{(\w+)\}/g, function (_, k) {
+    var text = String(template);
+    if (text.indexOf('{biometric}') !== -1 && (!vars || vars.biometric === undefined)) {
+      text = text.replace(/\{biometric\}/g, getBiometricLabel());
+    }
+    if (!vars) return text;
+    return text.replace(/\{(\w+)\}/g, function (_, k) {
       return vars[k] !== undefined ? String(vars[k]) : '{' + k + '}';
     });
   }

@@ -69,6 +69,34 @@ for (const loc of locales) {
   for (const key of testKeys) {
     const val = i18nSandbox.KeysmithI18n.t(key, { rpId: 'paypal.com', title: 'Demo' });
     assert.ok(val && val !== key, `Missing or untranslated key ${loc}.${key}`);
+    assert.ok(!val.includes('{biometric}'), `Unresolved {biometric} in ${loc}.${key}: ${val}`);
+  }
+}
+
+for (const [platform, expectedBio] of [
+  ['Win32', 'Windows Hello'],
+  ['Linux x86_64', 'Polkit'],
+  ['MacIntel', 'Touch ID'],
+]) {
+  const platSandbox = { chrome: {}, navigator: { language: 'en', platform } };
+  platSandbox.globalThis = platSandbox;
+  vm.runInNewContext(i18nCode, platSandbox);
+  await platSandbox.KeysmithI18n.ready();
+  for (const loc of locales) {
+    await platSandbox.KeysmithI18n.setLanguageMode(loc);
+    for (const bioKey of [
+      'btnUnlockTouchId',
+      'btnUnlockingTouchId',
+      'toastTouchIdFailed',
+      'repromptBiometricBtn',
+    ]) {
+      const val = platSandbox.KeysmithI18n.t(bioKey);
+      assert.ok(
+        val.includes(expectedBio),
+        `Expected ${expectedBio} in ${loc}.${bioKey} on ${platform}, got: ${val}`,
+      );
+      assert.ok(!val.includes('{biometric}'), `Unresolved {biometric} in ${loc}.${bioKey}`);
+    }
   }
 }
 
@@ -824,6 +852,301 @@ const contentCode = fs.readFileSync('apps/browser-extension/content.js', 'utf8')
     1,
     'Must render exactly 1 OTP inline icon when site has saved 2FA',
   );
+}
+
+// 10. Verify registration capture works with generated password + masked username, broad SPA signup buttons, and background pendingSave persistence
+{
+  let runtimeMessageListener = null;
+  let docClickListener = null;
+  const sentMessages = [];
+
+  class FakeSignupInput {
+    constructor({ type = 'text', autocomplete = '', name = '' }) {
+      this.tagName = 'INPUT';
+      this.type = type;
+      this.name = name;
+      this.value = '';
+      this.disabled = false;
+      this.readOnly = false;
+      this.isConnected = true;
+      this.form = null;
+      this._attrs = { autocomplete, name };
+    }
+    getAttribute(attr) {
+      return this._attrs[attr] ?? '';
+    }
+    getBoundingClientRect() {
+      return { left: 20, right: 260, top: 40, bottom: 80, width: 240, height: 40 };
+    }
+    dispatchEvent() {}
+    addEventListener() {}
+  }
+
+  class FakeSpaButton {
+    constructor({ text, type = 'button' }) {
+      this.tagName = 'BUTTON';
+      this.type = type;
+      this.textContent = text;
+      this.form = null;
+      this.disabled = false;
+      this.readOnly = false;
+      this.isConnected = true;
+    }
+    closest(selector) {
+      if (selector.includes('button[type="button"]') || selector.includes('[role="button"]')) {
+        return this;
+      }
+      return null;
+    }
+    matches(selector) {
+      return this.type === 'submit' && selector.includes('button[type="submit"]');
+    }
+    getAttribute() {
+      return '';
+    }
+  }
+
+  const emailInput = new FakeSignupInput({ type: 'email', autocomplete: 'email', name: 'email' });
+  const pwInput = new FakeSignupInput({
+    type: 'password',
+    autocomplete: 'new-password',
+    name: 'new_password',
+  });
+  const confirmInput = new FakeSignupInput({
+    type: 'password',
+    autocomplete: 'new-password',
+    name: 'confirm_password',
+  });
+  const cancelBtn = new FakeSpaButton({ text: 'Cancel', type: 'button' });
+  const createBtn = new FakeSpaButton({ text: 'Create account', type: 'button' });
+  const scopeContainer = {
+    querySelectorAll(sel) {
+      return sel.includes('input') ? [emailInput, pwInput, confirmInput] : [];
+    },
+  };
+  for (const inp of [emailInput, pwInput, confirmInput]) {
+    inp.closest = () => scopeContainer;
+  }
+  cancelBtn.closest = (sel) => (sel.includes('button[type="button"]') ? cancelBtn : scopeContainer);
+  createBtn.closest = (sel) => (sel.includes('button[type="button"]') ? createBtn : scopeContainer);
+
+  const sb = {
+    window: null,
+    globalThis: null,
+    KeysmithI18n: i18nSandbox.KeysmithI18n,
+    HTMLInputElement: FakeSignupInput,
+    HTMLSelectElement: class {},
+    HTMLTextAreaElement: class {},
+    Event: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    KeyboardEvent: class {},
+    MutationObserver: class {
+      observe() {}
+    },
+    WeakMap,
+    Set,
+    Array,
+    URL,
+    setTimeout,
+    clearTimeout,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    postMessage: () => {},
+    requestAnimationFrame: () => {},
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    innerWidth: 1024,
+    innerHeight: 768,
+    location: {
+      protocol: 'https:',
+      href: 'https://acme.example/signup',
+      origin: 'https://acme.example',
+      hostname: 'acme.example',
+      pathname: '/signup',
+      search: '',
+      hash: '',
+    },
+    document: {
+      readyState: 'complete',
+      title: 'Sign up · Acme',
+      documentElement: null,
+      body: {},
+      addEventListener: (ev, fn) => {
+        if (ev === 'click') docClickListener = fn;
+      },
+      querySelectorAll: (sel) => (sel.includes('input') ? [emailInput, pwInput, confirmInput] : []),
+    },
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage: (msg, cb) => {
+          sentMessages.push(msg);
+          if (msg.type === 'CHECK_LOGIN_SAVE') {
+            cb && cb({ ok: true, result: { shouldPrompt: false } });
+            return;
+          }
+          cb && cb({ connected: true, status: 'Unlocked', matches: [] });
+        },
+        onMessage: {
+          addListener: (fn) => {
+            runtimeMessageListener = fn;
+          },
+        },
+      },
+    },
+  };
+  sb.window = sb;
+  sb.globalThis = sb;
+  vm.runInNewContext(contentCode, sb);
+  assert.ok(runtimeMessageListener && docClickListener);
+
+  runtimeMessageListener(
+    { type: 'FILL_GENERATED_USERNAME', username: 'alias+acme@mask.me' },
+    {},
+    () => {},
+  );
+  runtimeMessageListener(
+    { type: 'FILL_GENERATED_PASSWORD', password: 'Gen#Password123' },
+    {},
+    () => {},
+  );
+  assert.equal(emailInput.value, 'alias+acme@mask.me');
+  assert.equal(pwInput.value, 'Gen#Password123');
+  assert.equal(confirmInput.value, 'Gen#Password123');
+
+  // Generic type="button" Cancel should NOT trigger credential save check
+  docClickListener({ target: cancelBtn });
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(
+    sentMessages.filter((m) => m.type === 'CHECK_LOGIN_SAVE').length,
+    0,
+    'Cancel button must not trigger CHECK_LOGIN_SAVE',
+  );
+
+  // Non-form SPA "Create account" button MUST immediately capture generated creds even within 3s
+  docClickListener({ target: createBtn });
+  await new Promise((r) => setTimeout(r, 70));
+  const checkMsg = sentMessages.find((m) => m.type === 'CHECK_LOGIN_SAVE');
+  assert.ok(checkMsg, 'SPA Create account button must trigger CHECK_LOGIN_SAVE');
+  assert.equal(checkMsg.username, 'alias+acme@mask.me');
+  assert.equal(checkMsg.password, 'Gen#Password123');
+  assert.equal(checkMsg.title, 'Sign up · Acme');
+
+  // Background.js CHECK_LOGIN_SAVE must atomically persist pendingSave:${origin}
+  const bgCode = fs.readFileSync('apps/browser-extension/background.js', 'utf8');
+  const sessionStore = new Map();
+  let bgMessageListener = null;
+  let nativePortListener = null;
+  const bgSandbox = {
+    self: null,
+    globalThis: null,
+    KeysmithI18n: i18nSandbox.KeysmithI18n,
+    URL,
+    Map,
+    Set,
+    Array,
+    Promise,
+    Date,
+    setTimeout,
+    clearTimeout,
+    importScripts: () => {},
+    chrome: {
+      storage: {
+        local: {
+          get: async () => ({}),
+          set: async () => {},
+        },
+        session: {
+          get: async (k) => (sessionStore.has(k) ? { [k]: sessionStore.get(k) } : {}),
+          set: async (obj) => {
+            for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v);
+          },
+          remove: async (k) => sessionStore.delete(k),
+        },
+      },
+      contextMenus: {
+        removeAll: (cb) => cb && cb(),
+        create: () => {},
+        onClicked: { addListener: () => {} },
+      },
+      action: {
+        setBadgeText: async () => {},
+        setBadgeBackgroundColor: async () => {},
+      },
+      tabs: {
+        query: async () => [],
+        onActivated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      commands: {
+        onCommand: { addListener: () => {} },
+      },
+      runtime: {
+        lastError: null,
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onMessage: {
+          addListener: (fn) => {
+            bgMessageListener = fn;
+          },
+        },
+        connectNative: () => ({
+          onMessage: {
+            addListener: (fn) => {
+              nativePortListener = fn;
+            },
+          },
+          onDisconnect: { addListener: () => {} },
+          postMessage: (req) => {
+            queueMicrotask(() => {
+              if (req.method === 'check_login_save') {
+                nativePortListener({
+                  id: req.id,
+                  ok: true,
+                  result: { shouldPrompt: true, mode: 'new', suggestedTitle: 'Acme' },
+                });
+              } else {
+                nativePortListener({ id: req.id, ok: true, result: {} });
+              }
+            });
+          },
+          disconnect: () => {},
+        }),
+      },
+    },
+  };
+  bgSandbox.self = bgSandbox;
+  bgSandbox.globalThis = bgSandbox;
+  vm.runInNewContext(bgCode, bgSandbox);
+  assert.ok(bgMessageListener, 'Expected background.js runtime.onMessage listener');
+
+  const checkResp = await new Promise((resolve) =>
+    bgMessageListener(
+      {
+        type: 'CHECK_LOGIN_SAVE',
+        origin: 'https://acme.example',
+        url: 'https://acme.example/signup',
+        title: 'Sign up · Acme',
+        username: 'alias+acme@mask.me',
+        password: 'Gen#Password123',
+      },
+      {},
+      resolve,
+    ),
+  );
+  assert.equal(checkResp.ok, true);
+  assert.equal(checkResp.result.shouldPrompt, true);
+
+  const pendingResp = await new Promise((resolve) =>
+    bgMessageListener({ type: 'PENDING_SAVE_GET', origin: 'https://acme.example' }, {}, resolve),
+  );
+  assert.equal(pendingResp?.payload?.info?.shouldPrompt, true);
+  assert.equal(pendingResp?.payload?.creds?.username, 'alias+acme@mask.me');
+  assert.equal(pendingResp?.payload?.creds?.password, 'Gen#Password123');
+  assert.equal(pendingResp?.payload?.creds?.title, 'Sign up · Acme');
 }
 
 console.log('Extension test suite passed successfully.');
