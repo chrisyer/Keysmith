@@ -1,0 +1,44 @@
+[workspace]
+
+[package]
+name = "keysmith-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+hmac = "0.12"
+keysmith-core = { path = ".." }
+libfuzzer-sys = "0.4"
+sha2 = "0.10"
+
+[[bin]]
+name = "fuzz_outer_header"
+path = "fuzz_targets/fuzz_outer_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kdf_dict"
+path = "fuzz_targets/fuzz_kdf_dict.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_inner_and_attachments"
+path = "fuzz_targets/fuzz_inner_and_attachments.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ksj1_journal"
+path = "fuzz_targets/fuzz_ksj1_journal.rs"
+test = false
+doc = false
+bench = false
