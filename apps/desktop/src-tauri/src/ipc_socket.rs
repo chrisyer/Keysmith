@@ -1993,6 +1993,17 @@ fn extract_str_array(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn passkey_eligible_for_get_request(
+    pk: &keysmith_core::domain::PasskeyCredential,
+    allow_ids: &[String],
+) -> bool {
+    if !allow_ids.is_empty() {
+        passkey_matches_credential_list(pk, allow_ids)
+    } else {
+        pk.discoverable
+    }
+}
+
 fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, String> {
     let rp_id_raw = params
         .get("rpId")
@@ -2064,6 +2075,11 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
     } else {
         parse_url_host(origin)
     };
+    let parsed_rp = if resolved_rp_id.is_empty() {
+        None
+    } else {
+        parse_url_host(&resolved_rp_id)
+    };
 
     let mut passkeys = Vec::new();
     let mut candidates = Vec::new();
@@ -2081,6 +2097,7 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
             continue;
         };
 
+        let mut item_has_matching_rp_passkey = false;
         for pk in &item.payload.passkeys {
             if pk.private_key_pkcs8.trim().is_empty() {
                 continue;
@@ -2095,10 +2112,11 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
             if !rp_matches {
                 continue;
             }
+            item_has_matching_rp_passkey = true;
             if !exclude_ids.is_empty() && passkey_matches_credential_list(pk, &exclude_ids) {
                 excluded = true;
             }
-            if !allow_ids.is_empty() && !passkey_matches_credential_list(pk, &allow_ids) {
+            if !passkey_eligible_for_get_request(pk, &allow_ids) {
                 continue;
             }
             passkeys.push(json!({
@@ -2109,6 +2127,7 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
                 "rpName": pk.rp_name,
                 "userName": pk.user_name,
                 "userDisplayName": pk.user_display_name,
+                "discoverable": pk.discoverable,
                 "createdAt": pk.created_at,
                 "lastUsedAt": pk.last_used_at,
                 "reprompt": item.payload.reprompt,
@@ -2116,13 +2135,19 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
         }
 
         if matches!(item.payload.category, ItemCategory::Login | ItemCategory::Passkey) {
-            let matches_origin = if let Some((ref orig_url, ref orig_host)) = parsed_origin {
-                item_matches_url(&item, origin, orig_url, orig_host, &custom_equiv)
-            } else if let Some((ref rp_url, ref rp_host)) = parse_url_host(&resolved_rp_id) {
-                item_matches_url(&item, &resolved_rp_id, rp_url, rp_host, &custom_equiv)
-            } else {
-                false
-            };
+            let matches_origin = parsed_origin
+                .as_ref()
+                .map(|(orig_url, orig_host)| {
+                    item_matches_url(&item, origin, orig_url, orig_host, &custom_equiv)
+                })
+                .unwrap_or(false)
+                || parsed_rp
+                    .as_ref()
+                    .map(|(rp_url, rp_host)| {
+                        item_matches_url(&item, &resolved_rp_id, rp_url, rp_host, &custom_equiv)
+                    })
+                    .unwrap_or(false)
+                || item_has_matching_rp_passkey;
             if matches_origin {
                 let (username, _, _) = extract_credentials(&item);
                 candidates.push(json!({
@@ -2130,11 +2155,14 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
                     "title": item.title,
                     "username": username,
                     "passkeyCount": item.payload.passkeys.len(),
+                    "favorite": item.favorite,
                     "reprompt": item.payload.reprompt,
                 }));
             }
         }
     }
+
+    candidates.sort_by_key(|c| !c.get("favorite").and_then(|v| v.as_bool()).unwrap_or(false));
 
     Ok(json!({
         "locked": false,
@@ -3071,5 +3099,45 @@ mod tests {
         assert_eq!(cli_revealed["password"], "super-secret-password");
         assert_eq!(cli_revealed["payload"]["sections"][0]["fields"][0]["value"], "super-secret-password");
         assert!(cli_revealed["payload"]["passkeys"][0].get("privateKeyPkcs8").is_none());
+    }
+
+    #[test]
+    fn passkey_discoverable_filter_respects_allow_credentials() {
+        let make_pk = |cred_id: &str, discoverable: bool| keysmith_core::domain::PasskeyCredential {
+            credential_id: cred_id.to_string(),
+            rp_id: "bitwarden.com".to_string(),
+            rp_name: "Bitwarden".to_string(),
+            user_handle: "dXNlci0x".to_string(),
+            user_name: "user@example.com".to_string(),
+            user_display_name: "User".to_string(),
+            algorithm: -7,
+            private_key_pkcs8: "dummy".to_string(),
+            public_key_spki: "dummy".to_string(),
+            sign_count: 0,
+            discoverable,
+            aaguid: "00000000-0000-0000-0000-000000000000".to_string(),
+            transports: vec!["internal".to_string()],
+            backed_up: true,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            last_used_at: None,
+        };
+
+        let non_discoverable = make_pk("2XkRMA59T1-fIlMFjLB_-Q", false);
+        let discoverable = make_pk("3YkRMA59T1-fIlMFjLB_-Q", true);
+
+        // Passwordless / empty allowCredentials must only surface discoverable passkeys
+        assert!(!passkey_eligible_for_get_request(&non_discoverable, &[]));
+        assert!(passkey_eligible_for_get_request(&discoverable, &[]));
+
+        // Explicit allowCredentials (e.g. 2FA WebAuthn) allows matching non-discoverable keys
+        let allow_non_discoverable = vec!["2XkRMA59T1-fIlMFjLB_-Q".to_string()];
+        assert!(passkey_eligible_for_get_request(
+            &non_discoverable,
+            &allow_non_discoverable
+        ));
+        assert!(!passkey_eligible_for_get_request(
+            &discoverable,
+            &allow_non_discoverable
+        ));
     }
 }

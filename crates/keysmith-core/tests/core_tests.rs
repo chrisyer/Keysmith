@@ -1797,7 +1797,7 @@ fn passkey_create_and_assert_es256_webauthn_valid() {
         },
     )
     .unwrap();
-    assert_eq!(next_count, 1);
+    assert_eq!(next_count, 0);
 
     let assert_auth_data = decode_b64u_or_b64(
         assert_json["response"]["authenticatorData"]
@@ -1809,7 +1809,7 @@ fn passkey_create_and_assert_es256_webauthn_valid() {
     assert_eq!(assert_auth_data[32], 0x1d);
     assert_eq!(
         u32::from_be_bytes(assert_auth_data[33..37].try_into().unwrap()),
-        1
+        0
     );
 
     let assert_client_data = decode_b64u_or_b64(
@@ -1825,6 +1825,32 @@ fn passkey_create_and_assert_es256_webauthn_valid() {
         decode_b64u_or_b64(assert_json["response"]["signature"].as_str().unwrap()).unwrap();
     let sig = DerSignature::from_bytes(&sig_bytes).unwrap();
     verifying_key.verify(&signed_msg, &sig).unwrap();
+
+    // Non-zero stored counters (e.g. imported hardware/cloud credentials) keep incrementing.
+    let mut non_zero_counter_pk = create_out.credential.clone();
+    non_zero_counter_pk.sign_count = 4;
+    let (incremented_count, incremented_assert_json) = assert_passkey_credential(
+        &non_zero_counter_pk,
+        &PasskeyAssertParams {
+            origin: "https://app.example.com".to_string(),
+            rp_id: "example.com".to_string(),
+            challenge_b64u: encode_b64u(b"assert-challenge-nonzero"),
+            cross_origin: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(incremented_count, 5);
+    let incremented_auth_data = decode_b64u_or_b64(
+        incremented_assert_json["response"]["authenticatorData"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        u32::from_be_bytes(incremented_auth_data[33..37].try_into().unwrap()),
+        5
+    );
 }
 
 #[test]
@@ -1911,7 +1937,7 @@ fn bitwarden_login_fido2_credentials_roundtrip_and_assert() {
         },
     )
     .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 0);
 }
 
 #[test]
@@ -1985,7 +2011,7 @@ fn passkey_normalization_credential_id_variants_and_cross_origin_assert() {
         },
     )
     .unwrap();
-    assert_eq!(next_count, 1);
+    assert_eq!(next_count, 0);
 
     let client_json_b64 = assert_json["response"]["clientDataJSON"]
         .as_str()
@@ -2181,7 +2207,7 @@ fn passkey_prefixed_b64_and_hex_credential_ids_decode_and_assert() {
         },
     )
     .unwrap();
-    assert_eq!(next_cnt, 1);
+    assert_eq!(next_cnt, 0);
     assert_eq!(assertion["id"].as_str().unwrap(), b64u);
 }
 
@@ -2305,6 +2331,28 @@ fn ed25519_passkey_prf_extension_and_related_origins() {
     let salt1 = encode_b64u(b"vault-encryption-salt-v1");
     let salt2 = encode_b64u(b"vault-encryption-salt-v2");
 
+    // When both Ed25519 (-8) and ES256 (-7) are listed, ES256 is preferred even if -8 comes first.
+    let es256_preferred = create_passkey_credential(&PasskeyCreateParams {
+        origin: "https://vault.bitwarden.com".to_string(),
+        rp_id: "bitwarden.com".to_string(),
+        rp_name: "Bitwarden".to_string(),
+        user_id_b64u: encode_b64u(b"bw-user-1"),
+        user_name: "alice@example.com".to_string(),
+        user_display_name: "Alice".to_string(),
+        challenge_b64u: encode_b64u(b"bw-create-chal"),
+        pub_key_cred_params: vec![-8, -7, -257],
+        discoverable: true,
+        cross_origin: false,
+        authenticator_attachment: Some("platform".to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(es256_preferred.credential.algorithm, -7);
+    assert_eq!(
+        es256_preferred.response_json["response"]["publicKeyAlgorithm"],
+        serde_json::json!(-7)
+    );
+
     let created = create_passkey_credential(&PasskeyCreateParams {
         origin: "https://accounts.google.com".to_string(),
         rp_id: "google.com".to_string(),
@@ -2313,7 +2361,7 @@ fn ed25519_passkey_prf_extension_and_related_origins() {
         user_name: "alice@gmail.com".to_string(),
         user_display_name: "Alice".to_string(),
         challenge_b64u: encode_b64u(b"ed25519-create-chal"),
-        pub_key_cred_params: vec![-8, -7],
+        pub_key_cred_params: vec![-8],
         discoverable: true,
         cross_origin: false,
         authenticator_attachment: Some("platform".to_string()),
@@ -2367,7 +2415,7 @@ fn ed25519_passkey_prf_extension_and_related_origins() {
         },
     )
     .unwrap();
-    assert_eq!(sign_cnt, 1);
+    assert_eq!(sign_cnt, 0);
 
     // PRF output for identical salt must be deterministic
     let assert_prf_first = assert_json["clientExtensionResults"]["prf"]["results"]["first"]
@@ -3690,4 +3738,431 @@ async fn macos_login_keychain_fallback_defaults_off_and_cleans_up_on_disable() {
     assert!(!disabled.macos_login_keychain_fallback);
     assert!(bio_reopened.legacy_deleted.load(Ordering::SeqCst));
     assert!(!reopened.session_get_state().biometric_enabled);
+}
+
+#[test]
+fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
+    let usk = UserSymmetricKey::generate();
+
+    // 1. Update an existing native Bitwarden Login (cipher_type = 1) with recovery key + custom section
+    let bw_login = CipherDto {
+        id: "c-bw-login-rec".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        cipher_type: 1,
+        name: Some(usk.encrypt_string("GitHub Native").unwrap()),
+        notes: None,
+        favorite: false,
+        login: Some(CipherLoginDto {
+            username: Some(usk.encrypt_string("alice").unwrap()),
+            password: Some(usk.encrypt_string("Pass!2026").unwrap()),
+            totp: None,
+            uris: vec![CipherLoginUriDto {
+                uri: Some(usk.encrypt_string("https://github.com").unwrap()),
+                uri_match: Some(0),
+                extra: Default::default(),
+            }],
+            fido2_credentials: Vec::new(),
+            extra: Default::default(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        fields: vec![CipherFieldDto {
+            name: Some(usk.encrypt_string("Recovery Hint").unwrap()),
+            value: Some(usk.encrypt_string("Safe box").unwrap()),
+            field_type: 1,
+            linked_id: None,
+            extra: Default::default(),
+        }],
+        password_history: Vec::new(),
+        attachments: Vec::new(),
+        reprompt: Some(0),
+        revision_date: Some("2026-01-01T00:00:00Z".to_string()),
+        creation_date: Some("2025-01-01T00:00:00Z".to_string()),
+        deleted_date: None,
+        extra: Default::default(),
+    };
+
+    let item = cipher_to_item(&bw_login, &usk).unwrap();
+    let mut sections = item.payload.sections.clone();
+    // Adding recovery codes / custom fields into sections[0] (title == "") and a new section
+    sections[0].fields.push(ItemField {
+        id: "f-rec-multi".to_string(),
+        label: "恢复密钥".to_string(),
+        field_type: FieldType::Multiline,
+        value: "AAAA-1111\nBBBB-2222\nCCCC-3333".to_string(),
+        sensitive: true,
+        copyable: true,
+        purpose: Some(FieldPurpose::RecoveryCodes),
+    });
+    sections[0].fields.push(ItemField {
+        id: "f-rec-single".to_string(),
+        label: "恢复代码".to_string(),
+        field_type: FieldType::Multiline,
+        value: "SINGLE-KEY-999".to_string(),
+        sensitive: true,
+        copyable: true,
+        purpose: Some(FieldPurpose::RecoveryCodes),
+    });
+    sections.push(ItemSection {
+        id: "sec-backup".to_string(),
+        title: "安全备份".to_string(),
+        fields: vec![ItemField {
+            id: "f-sec-note".to_string(),
+            label: "安全备注".to_string(),
+            field_type: FieldType::Multiline,
+            value: "line1\nline2".to_string(),
+            sensitive: false,
+            copyable: true,
+            purpose: None,
+        }],
+    });
+
+    let draft = ItemDraft {
+        id: Some(item.id.clone()),
+        vault_id: item.vault_id.clone(),
+        title: item.title.clone(),
+        favorite: item.favorite,
+        category: item.payload.category,
+        subtitle: item.payload.subtitle.clone(),
+        icon: item.payload.icon.clone(),
+        tags: item.payload.tags.clone(),
+        urls: item.payload.urls.clone(),
+        sections,
+        passkeys: item.payload.passkeys.clone(),
+        notes: item.payload.notes.clone(),
+        password_history: item.payload.password_history.clone(),
+        watchtower: item.payload.watchtower,
+        archived: false,
+        reprompt: false,
+        ..Default::default()
+    };
+
+    let (next_cipher, _) =
+        draft_to_cipher(&item.id, &draft, Some(&bw_login), Some(&item), &usk).unwrap();
+    assert_eq!(next_cipher.cipher_type, 1);
+
+    let decoded = cipher_to_item(&next_cipher, &usk).unwrap();
+    let custom_sec = decoded
+        .payload
+        .sections
+        .iter()
+        .find(|s| s.title == "自定义字段")
+        .expect("custom fields section must exist");
+    let custom_labels: Vec<&str> = custom_sec.fields.iter().map(|f| f.label.as_str()).collect();
+    assert_eq!(
+        custom_labels,
+        vec!["恢复密钥", "恢复代码", "Recovery Hint", "安全备注"]
+    );
+
+    let rec_multi = custom_sec
+        .fields
+        .iter()
+        .find(|f| f.label == "恢复密钥")
+        .unwrap();
+    assert_eq!(rec_multi.field_type, FieldType::Multiline);
+    assert!(rec_multi.sensitive);
+    assert_eq!(rec_multi.purpose, Some(FieldPurpose::RecoveryCodes));
+    assert_eq!(rec_multi.value, "AAAA-1111\nBBBB-2222\nCCCC-3333");
+
+    let rec_single = custom_sec
+        .fields
+        .iter()
+        .find(|f| f.label == "恢复代码")
+        .unwrap();
+    assert_eq!(rec_single.field_type, FieldType::Multiline);
+    assert!(rec_single.sensitive);
+    assert_eq!(rec_single.purpose, Some(FieldPurpose::RecoveryCodes));
+    assert_eq!(rec_single.value, "SINGLE-KEY-999");
+
+    let sec_note = custom_sec
+        .fields
+        .iter()
+        .find(|f| f.label == "安全备注")
+        .unwrap();
+    assert_eq!(sec_note.field_type, FieldType::Multiline);
+    assert!(!sec_note.sensitive);
+    assert_eq!(sec_note.value, "line1\nline2");
+
+    // 2. Re-save after editing 恢复密钥 -> no duplication, updated value persists
+    let mut second_sections = decoded.payload.sections.clone();
+    for sec in &mut second_sections {
+        for f in &mut sec.fields {
+            if f.label == "恢复密钥" {
+                f.value = "AAAA-1111\nDDDD-4444".to_string();
+            }
+        }
+    }
+    let second_draft = ItemDraft {
+        id: Some(decoded.id.clone()),
+        vault_id: decoded.vault_id.clone(),
+        title: decoded.title.clone(),
+        favorite: decoded.favorite,
+        category: decoded.payload.category,
+        subtitle: decoded.payload.subtitle.clone(),
+        icon: decoded.payload.icon.clone(),
+        tags: decoded.payload.tags.clone(),
+        urls: decoded.payload.urls.clone(),
+        sections: second_sections,
+        passkeys: decoded.payload.passkeys.clone(),
+        notes: decoded.payload.notes.clone(),
+        password_history: decoded.payload.password_history.clone(),
+        watchtower: decoded.payload.watchtower,
+        archived: false,
+        reprompt: false,
+        ..Default::default()
+    };
+    let (second_cipher, _) = draft_to_cipher(
+        &decoded.id,
+        &second_draft,
+        Some(&next_cipher),
+        Some(&decoded),
+        &usk,
+    )
+    .unwrap();
+    let redecoded = cipher_to_item(&second_cipher, &usk).unwrap();
+    let re_custom = redecoded
+        .payload
+        .sections
+        .iter()
+        .find(|s| s.title == "自定义字段")
+        .unwrap();
+    assert_eq!(re_custom.fields.len(), 4);
+    assert_eq!(
+        re_custom
+            .fields
+            .iter()
+            .find(|f| f.label == "恢复密钥")
+            .unwrap()
+            .value,
+        "AAAA-1111\nDDDD-4444"
+    );
+
+    // 3. Create new native Bitwarden Login with passkeys + recovery key in sections[0]
+    let create_pk_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Passkey + Recovery".to_string(),
+        category: ItemCategory::Login,
+        sections: vec![ItemSection {
+            id: "sec-0".to_string(),
+            title: String::new(),
+            fields: vec![
+                ItemField {
+                    id: "f-u".to_string(),
+                    label: "用户名".to_string(),
+                    field_type: FieldType::Text,
+                    value: "bob".to_string(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Username),
+                },
+                ItemField {
+                    id: "f-p".to_string(),
+                    label: "密码".to_string(),
+                    field_type: FieldType::Password,
+                    value: "Secret#123".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Password),
+                },
+                ItemField {
+                    id: "f-r".to_string(),
+                    label: "恢复密钥".to_string(),
+                    field_type: FieldType::Multiline,
+                    value: "REC-1\nREC-2".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::RecoveryCodes),
+                },
+            ],
+        }],
+        passkeys: vec![PasskeyCredential {
+            credential_id: "cred-1".to_string(),
+            rp_id: "example.com".to_string(),
+            rp_name: "Example".to_string(),
+            user_handle: "dXNlci0x".to_string(),
+            user_name: "bob".to_string(),
+            user_display_name: "Bob".to_string(),
+            algorithm: -7,
+            private_key_pkcs8: "pkcs8".to_string(),
+            public_key_spki: "spki".to_string(),
+            sign_count: 0,
+            discoverable: true,
+            aaguid: "00000000-0000-0000-0000-000000000000".to_string(),
+            transports: vec!["internal".to_string()],
+            backed_up: true,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            last_used_at: None,
+        }],
+        ..Default::default()
+    };
+    let (created_pk_cipher, _) =
+        draft_to_cipher("c-new-pk", &create_pk_draft, None, None, &usk).unwrap();
+    assert_eq!(created_pk_cipher.cipher_type, 1);
+    let created_pk_item = cipher_to_item(&created_pk_cipher, &usk).unwrap();
+    assert_eq!(created_pk_item.payload.passkeys.len(), 1);
+    let pk_rec = created_pk_item
+        .payload
+        .sections
+        .iter()
+        .find(|s| s.title == "自定义字段")
+        .unwrap()
+        .fields
+        .iter()
+        .find(|f| f.label == "恢复密钥")
+        .unwrap();
+    assert_eq!(pk_rec.value, "REC-1\nREC-2");
+    assert_eq!(pk_rec.field_type, FieldType::Multiline);
+    assert_eq!(pk_rec.purpose, Some(FieldPurpose::RecoveryCodes));
+
+    // 4. Native Card (cipher_type = 3) and Identity (cipher_type = 4) preserve recovery key & built-ins
+    let bw_card = CipherDto {
+        id: "c-bw-card-rec".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        cipher_type: 3,
+        name: Some(usk.encrypt_string("Corp Visa").unwrap()),
+        notes: None,
+        favorite: false,
+        login: None,
+        secure_note: None,
+        card: Some(CipherCardDto {
+            cardholder_name: Some(usk.encrypt_string("Alice").unwrap()),
+            brand: Some(usk.encrypt_string("Visa").unwrap()),
+            number: Some(usk.encrypt_string("4111111111114242").unwrap()),
+            exp_month: Some(usk.encrypt_string("12").unwrap()),
+            exp_year: Some(usk.encrypt_string("2028").unwrap()),
+            code: Some(usk.encrypt_string("321").unwrap()),
+            extra: Default::default(),
+        }),
+        identity: None,
+        fields: Vec::new(),
+        password_history: Vec::new(),
+        attachments: Vec::new(),
+        reprompt: Some(0),
+        revision_date: None,
+        creation_date: None,
+        deleted_date: None,
+        extra: Default::default(),
+    };
+    let card_item = cipher_to_item(&bw_card, &usk).unwrap();
+    let mut card_sections = card_item.payload.sections.clone();
+    card_sections[0].fields.push(ItemField {
+        id: "f-card-rec".to_string(),
+        label: "恢复密钥".to_string(),
+        field_type: FieldType::Multiline,
+        value: "CARD-REC-1\nCARD-REC-2".to_string(),
+        sensitive: true,
+        copyable: true,
+        purpose: Some(FieldPurpose::RecoveryCodes),
+    });
+    let card_draft = ItemDraft {
+        id: Some(card_item.id.clone()),
+        vault_id: card_item.vault_id.clone(),
+        title: card_item.title.clone(),
+        category: ItemCategory::CreditCard,
+        sections: card_sections,
+        ..Default::default()
+    };
+    let (next_card, _) = draft_to_cipher(
+        &card_item.id,
+        &card_draft,
+        Some(&bw_card),
+        Some(&card_item),
+        &usk,
+    )
+    .unwrap();
+    let decoded_card = cipher_to_item(&next_card, &usk).unwrap();
+    let card_custom = decoded_card
+        .payload
+        .sections
+        .iter()
+        .find(|s| s.title == "自定义字段")
+        .unwrap();
+    assert_eq!(card_custom.fields.len(), 1);
+    assert_eq!(card_custom.fields[0].value, "CARD-REC-1\nCARD-REC-2");
+    assert!(decoded_card
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .any(|f| f.label == "卡组织" && f.value == "Visa"));
+
+    let bw_ident = CipherDto {
+        id: "c-bw-id-rec".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        cipher_type: 4,
+        name: Some(usk.encrypt_string("Passport Profile").unwrap()),
+        notes: None,
+        favorite: false,
+        login: None,
+        secure_note: None,
+        card: None,
+        identity: Some(CipherIdentityDto {
+            first_name: Some(usk.encrypt_string("Alice").unwrap()),
+            last_name: Some(usk.encrypt_string("Wang").unwrap()),
+            company: Some(usk.encrypt_string("Acme").unwrap()),
+            email: Some(usk.encrypt_string("alice@acme.test").unwrap()),
+            phone: Some(usk.encrypt_string("+1-555-0100").unwrap()),
+            address1: Some(usk.encrypt_string("100 Main St").unwrap()),
+            city: Some(usk.encrypt_string("Austin").unwrap()),
+            ssn: Some(usk.encrypt_string("123-45-6789").unwrap()),
+            ..Default::default()
+        }),
+        fields: Vec::new(),
+        password_history: Vec::new(),
+        attachments: Vec::new(),
+        reprompt: Some(0),
+        revision_date: None,
+        creation_date: None,
+        deleted_date: None,
+        extra: Default::default(),
+    };
+    let id_item = cipher_to_item(&bw_ident, &usk).unwrap();
+    let mut id_sections = id_item.payload.sections.clone();
+    id_sections[0].fields.push(ItemField {
+        id: "f-id-rec".to_string(),
+        label: "恢复密钥".to_string(),
+        field_type: FieldType::Multiline,
+        value: "ID-REC-1\nID-REC-2".to_string(),
+        sensitive: true,
+        copyable: true,
+        purpose: Some(FieldPurpose::RecoveryCodes),
+    });
+    let id_draft = ItemDraft {
+        id: Some(id_item.id.clone()),
+        vault_id: id_item.vault_id.clone(),
+        title: id_item.title.clone(),
+        category: ItemCategory::Identity,
+        sections: id_sections,
+        ..Default::default()
+    };
+    let (next_ident, _) =
+        draft_to_cipher(&id_item.id, &id_draft, Some(&bw_ident), Some(&id_item), &usk).unwrap();
+    let decoded_ident = cipher_to_item(&next_ident, &usk).unwrap();
+    let ident_custom = decoded_ident
+        .payload
+        .sections
+        .iter()
+        .find(|s| s.title == "自定义字段")
+        .unwrap();
+    assert_eq!(ident_custom.fields.len(), 1);
+    assert_eq!(ident_custom.fields[0].value, "ID-REC-1\nID-REC-2");
+    assert!(decoded_ident
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .any(|f| f.label == "地址" && f.value == "100 Main St, Austin"));
+    assert!(decoded_ident
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .any(|f| f.label == "身份证/社保号" && f.value == "123-45-6789"));
 }

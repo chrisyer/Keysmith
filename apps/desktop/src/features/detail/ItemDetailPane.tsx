@@ -167,7 +167,11 @@ function FieldRow({
                 ••••••••••••
               </span>
             ) : (
-              <ColoredPassword value={field.value || '—'} revealed={revealed || !field.value} />
+              <ColoredPassword
+                value={field.value || '—'}
+                revealed={revealed || !field.value}
+                className={isMultiline ? 'whitespace-pre-wrap text-[13px]' : ''}
+              />
             )
           ) : (
             <span

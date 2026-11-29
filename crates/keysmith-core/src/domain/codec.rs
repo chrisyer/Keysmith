@@ -287,6 +287,98 @@ fn decode_remote_attachments(cipher: &CipherDto, usk: &UserSymmetricKey) -> Vec<
         .collect()
 }
 
+fn is_recovery_codes_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    lower.contains("recovery code")
+        || lower.contains("recovery key")
+        || lower.contains("backup code")
+        || lower.contains("seed phrase")
+        || lower.contains("wiederherstellungscode")
+        || lower.contains("recuperación")
+        || lower.contains("récupération")
+        || label.contains("恢复代码")
+        || label.contains("恢复密钥")
+        || label.contains("恢复码")
+        || label.contains("备用码")
+        || label.contains("备份码")
+        || label.contains("助记词")
+        || label.contains("復原碼")
+        || label.contains("復原金鑰")
+        || label.contains("リカバリーコード")
+        || label.contains("복구 코드")
+}
+
+fn is_multiline_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        trimmed,
+        "多行文本" | "多行文字" | "複数行テキスト" | "여러 줄 텍스트"
+    ) || matches!(
+        lower.as_str(),
+        "multiline text" | "texte multiligne" | "texto multilínea" | "mehrzeiliger text"
+    )
+}
+
+fn take_native_field<'a>(
+    all_fields: &[&'a ItemField],
+    consumed: &mut [bool],
+    predicate: impl Fn(&ItemField) -> bool,
+) -> Option<&'a ItemField> {
+    for (idx, field) in all_fields.iter().enumerate() {
+        if !consumed[idx] && predicate(field) {
+            consumed[idx] = true;
+            return Some(*field);
+        }
+    }
+    None
+}
+
+fn collect_unconsumed_native_fields(
+    all_fields: &[&ItemField],
+    consumed: &[bool],
+    clean_sso: Option<&str>,
+    clean_linked: &[String],
+    usk: &UserSymmetricKey,
+) -> Result<Vec<CipherFieldDto>, CoreError> {
+    let mut fields = Vec::new();
+    for (idx, f) in all_fields.iter().enumerate() {
+        if consumed[idx]
+            || f.label == "_ks_sso_provider"
+            || f.label == "_ks_linked_items"
+            || (f.label.trim().is_empty() && f.value.is_empty())
+        {
+            continue;
+        }
+        fields.push(CipherFieldDto {
+            name: enc_opt(usk, &f.label)?,
+            value: enc_opt(usk, &f.value)?,
+            field_type: if f.sensitive { 1 } else { 0 },
+            linked_id: None,
+            extra: Default::default(),
+        });
+    }
+    if let Some(sso) = clean_sso {
+        fields.push(CipherFieldDto {
+            name: enc_opt(usk, "_ks_sso_provider")?,
+            value: enc_opt(usk, sso)?,
+            field_type: 0,
+            linked_id: None,
+            extra: Default::default(),
+        });
+    }
+    if !clean_linked.is_empty() {
+        fields.push(CipherFieldDto {
+            name: enc_opt(usk, "_ks_linked_items")?,
+            value: enc_opt(usk, &clean_linked.join(","))?,
+            field_type: 0,
+            linked_id: None,
+            extra: Default::default(),
+        });
+    }
+    Ok(fields)
+}
+
 /// Decode a Bitwarden/Vaultwarden Cipher (either `keysmith.item.v1` or native Bitwarden type 1/2/3/4).
 pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<ItemDetail, CoreError> {
     let title = {
@@ -689,14 +781,22 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                 continue;
             }
             let sensitive = cf.field_type == 1;
+            let effective_label = if label.is_empty() {
+                format!("字段 {}", idx + 1)
+            } else {
+                label
+            };
+            let is_recovery = is_recovery_codes_label(&effective_label);
+            let is_multiline = value.contains('\n')
+                || value.contains('\r')
+                || is_recovery
+                || is_multiline_label(&effective_label);
             custom.push(ItemField {
                 id: format!("f-bw-{}-{idx}", cipher.id),
-                label: if label.is_empty() {
-                    format!("字段 {}", idx + 1)
-                } else {
-                    label
-                },
-                field_type: if sensitive {
+                label: effective_label,
+                field_type: if is_multiline {
+                    FieldType::Multiline
+                } else if sensitive {
                     FieldType::Password
                 } else {
                     FieldType::Text
@@ -704,7 +804,11 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                 value,
                 sensitive,
                 copyable: true,
-                purpose: None,
+                purpose: if is_recovery {
+                    Some(FieldPurpose::RecoveryCodes)
+                } else {
+                    None
+                },
             });
         }
         if !custom.is_empty() {
@@ -969,27 +1073,26 @@ pub fn draft_to_cipher(
                 .iter()
                 .flat_map(|s| s.fields.iter())
                 .collect();
+            let mut consumed = vec![false; all_fields.len()];
 
             match next.cipher_type {
                 1 => {
                     let mut login = next.login.take().unwrap_or_default();
-                    let username = all_fields
-                        .iter()
-                        .find(|f| f.purpose == Some(FieldPurpose::Username))
-                        .map(|f| f.value.as_str())
-                        .unwrap_or("");
-                    let password = all_fields
-                        .iter()
-                        .find(|f| f.purpose == Some(FieldPurpose::Password))
-                        .map(|f| f.value.as_str())
-                        .unwrap_or("");
-                    let totp = all_fields
-                        .iter()
-                        .find(|f| {
-                            f.field_type == FieldType::Totp || f.purpose == Some(FieldPurpose::Totp)
-                        })
-                        .map(|f| f.value.as_str())
-                        .unwrap_or("");
+                    let username = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.purpose == Some(FieldPurpose::Username)
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    let password = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.purpose == Some(FieldPurpose::Password)
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    let totp = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.field_type == FieldType::Totp || f.purpose == Some(FieldPurpose::Totp)
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
 
                     login.username = enc_opt(usk, username)?;
                     login.password = enc_opt(usk, password)?;
@@ -1014,97 +1117,165 @@ pub fn draft_to_cipher(
                 }
                 3 => {
                     let mut card = next.card.take().unwrap_or_default();
-                    if let Some(f) = all_fields.iter().find(|f| {
-                        f.label.contains("持卡人")
+                    let holder = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-holder-")
+                            || f.label.contains("持卡人")
                             || f.label.to_ascii_lowercase().contains("cardholder")
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    card.cardholder_name = enc_opt(usk, holder)?;
+
+                    let number = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.purpose == Some(FieldPurpose::CardNumber)
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    card.number = enc_opt(usk, number)?;
+
+                    let code = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.purpose == Some(FieldPurpose::CardCvv)
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    card.code = enc_opt(usk, code)?;
+
+                    if let Some(f) = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.purpose == Some(FieldPurpose::CardExpiry)
                     }) {
-                        card.cardholder_name = enc_opt(usk, &f.value)?;
-                    }
-                    if let Some(f) = all_fields
-                        .iter()
-                        .find(|f| f.purpose == Some(FieldPurpose::CardNumber))
-                    {
-                        card.number = enc_opt(usk, &f.value)?;
-                    }
-                    if let Some(f) = all_fields
-                        .iter()
-                        .find(|f| f.purpose == Some(FieldPurpose::CardCvv))
-                    {
-                        card.code = enc_opt(usk, &f.value)?;
-                    }
-                    if let Some(f) = all_fields
-                        .iter()
-                        .find(|f| f.purpose == Some(FieldPurpose::CardExpiry))
-                    {
-                        let parts: Vec<&str> = f.value.split('-').collect();
-                        if parts.len() == 2 {
-                            card.exp_year = enc_opt(usk, parts[0])?;
-                            card.exp_month = enc_opt(usk, parts[1])?;
+                        if f.value.trim().is_empty() {
+                            card.exp_year = None;
+                            card.exp_month = None;
+                        } else {
+                            let parts: Vec<&str> = f.value.split('-').collect();
+                            if parts.len() == 2 {
+                                card.exp_year = enc_opt(usk, parts[0])?;
+                                card.exp_month = enc_opt(usk, parts[1])?;
+                            }
                         }
+                    } else {
+                        card.exp_year = None;
+                        card.exp_month = None;
                     }
+
+                    let brand = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-brand-")
+                            || f.label == "卡组织"
+                            || f.label.to_ascii_lowercase().contains("brand")
+                            || f.label.to_ascii_lowercase() == "card type"
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    card.brand = enc_opt(usk, brand)?;
                     next.card = Some(card);
                 }
                 4 => {
                     let mut identity = next.identity.take().unwrap_or_default();
-                    if let Some(f) = all_fields.iter().find(|f| {
-                        f.label == "名" || f.label.to_ascii_lowercase().contains("first name")
+                    let first = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-fn-")
+                            || f.label == "名"
+                            || f.label.to_ascii_lowercase().contains("first name")
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.first_name = enc_opt(usk, first)?;
+
+                    let last = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-ln-")
+                            || f.label == "姓"
+                            || f.label.to_ascii_lowercase().contains("last name")
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.last_name = enc_opt(usk, last)?;
+
+                    let company = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-co-")
+                            || f.label == "公司"
+                            || f.label.to_ascii_lowercase().contains("company")
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.company = enc_opt(usk, company)?;
+
+                    let email = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-em-") || f.field_type == FieldType::Email
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.email = enc_opt(usk, email)?;
+
+                    let phone = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-ph-") || f.field_type == FieldType::Phone
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.phone = enc_opt(usk, phone)?;
+
+                    let prev_addr = [
+                        dec_opt(usk, identity.address1.as_deref()),
+                        dec_opt(usk, identity.address2.as_deref()),
+                        dec_opt(usk, identity.city.as_deref()),
+                        dec_opt(usk, identity.country.as_deref()),
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                    if let Some(f) = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-ad-") || f.field_type == FieldType::Address
                     }) {
-                        identity.first_name = enc_opt(usk, &f.value)?;
+                        if f.value != prev_addr {
+                            identity.address1 = enc_opt(usk, &f.value)?;
+                            identity.address2 = None;
+                            identity.city = None;
+                            identity.country = None;
+                        }
+                    } else {
+                        identity.address1 = None;
+                        identity.address2 = None;
+                        identity.city = None;
+                        identity.country = None;
                     }
-                    if let Some(f) = all_fields.iter().find(|f| {
-                        f.label == "姓" || f.label.to_ascii_lowercase().contains("last name")
-                    }) {
-                        identity.last_name = enc_opt(usk, &f.value)?;
-                    }
-                    if let Some(f) = all_fields.iter().find(|f| f.field_type == FieldType::Email) {
-                        identity.email = enc_opt(usk, &f.value)?;
-                    }
-                    if let Some(f) = all_fields.iter().find(|f| f.field_type == FieldType::Phone) {
-                        identity.phone = enc_opt(usk, &f.value)?;
-                    }
+
+                    let ssn = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-ssn-")
+                            || f.label == "身份证/社保号"
+                            || f.label.to_ascii_lowercase().contains("ssn")
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.ssn = enc_opt(usk, ssn)?;
+
+                    let passport = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-pp-")
+                            || f.label == "护照号"
+                            || f.label.to_ascii_lowercase().contains("passport")
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.passport_number = enc_opt(usk, passport)?;
+
+                    let license = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-lic-")
+                            || f.label == "驾照号"
+                            || f.label.to_ascii_lowercase().contains("license")
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    identity.license_number = enc_opt(usk, license)?;
                     next.identity = Some(identity);
                 }
                 _ => {}
             }
 
-            let mut custom_fields_dto = if let Some(bw_sec) =
-                draft.sections.iter().find(|s| s.title == "自定义字段")
-            {
-                bw_sec
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        Ok(CipherFieldDto {
-                            name: enc_opt(usk, &f.label)?,
-                            value: enc_opt(usk, &f.value)?,
-                            field_type: if f.sensitive { 1 } else { 0 },
-                            linked_id: None,
-                            extra: Default::default(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, CoreError>>()?
-            } else {
-                Vec::new()
-            };
-            if let Some(ref sso) = clean_sso {
-                custom_fields_dto.push(CipherFieldDto {
-                    name: enc_opt(usk, "_ks_sso_provider")?,
-                    value: enc_opt(usk, sso)?,
-                    field_type: 0,
-                    linked_id: None,
-                    extra: Default::default(),
-                });
-            }
-            if !clean_linked.is_empty() {
-                custom_fields_dto.push(CipherFieldDto {
-                    name: enc_opt(usk, "_ks_linked_items")?,
-                    value: enc_opt(usk, &clean_linked.join(","))?,
-                    field_type: 0,
-                    linked_id: None,
-                    extra: Default::default(),
-                });
-            }
-            next.fields = custom_fields_dto;
+            next.fields = collect_unconsumed_native_fields(
+                &all_fields,
+                &consumed,
+                clean_sso.as_deref(),
+                &clean_linked,
+                usk,
+            )?;
 
             next.password_history = next_history
                 .iter()
@@ -1133,21 +1304,22 @@ pub fn draft_to_cipher(
             .iter()
             .flat_map(|s| s.fields.iter())
             .collect();
-        let username = all_fields
-            .iter()
-            .find(|f| f.purpose == Some(FieldPurpose::Username))
-            .map(|f| f.value.as_str())
-            .unwrap_or("");
-        let password = all_fields
-            .iter()
-            .find(|f| f.purpose == Some(FieldPurpose::Password))
-            .map(|f| f.value.as_str())
-            .unwrap_or("");
-        let totp = all_fields
-            .iter()
-            .find(|f| f.field_type == FieldType::Totp || f.purpose == Some(FieldPurpose::Totp))
-            .map(|f| f.value.as_str())
-            .unwrap_or("");
+        let mut consumed = vec![false; all_fields.len()];
+        let username = take_native_field(&all_fields, &mut consumed, |f| {
+            f.purpose == Some(FieldPurpose::Username)
+        })
+        .map(|f| f.value.as_str())
+        .unwrap_or("");
+        let password = take_native_field(&all_fields, &mut consumed, |f| {
+            f.purpose == Some(FieldPurpose::Password)
+        })
+        .map(|f| f.value.as_str())
+        .unwrap_or("");
+        let totp = take_native_field(&all_fields, &mut consumed, |f| {
+            f.field_type == FieldType::Totp || f.purpose == Some(FieldPurpose::Totp)
+        })
+        .map(|f| f.value.as_str())
+        .unwrap_or("");
         let uris = draft
             .urls
             .iter()
@@ -1161,25 +1333,13 @@ pub fn draft_to_cipher(
             })
             .collect::<Result<Vec<_>, CoreError>>()?;
         let fido2_credentials = build_fido2_credentials_dto(usk, &draft.passkeys, Vec::new())?;
-        let mut meta_fields = Vec::new();
-        if let Some(ref sso) = clean_sso {
-            meta_fields.push(CipherFieldDto {
-                name: enc_opt(usk, "_ks_sso_provider")?,
-                value: enc_opt(usk, sso)?,
-                field_type: 0,
-                linked_id: None,
-                extra: Default::default(),
-            });
-        }
-        if !clean_linked.is_empty() {
-            meta_fields.push(CipherFieldDto {
-                name: enc_opt(usk, "_ks_linked_items")?,
-                value: enc_opt(usk, &clean_linked.join(","))?,
-                field_type: 0,
-                linked_id: None,
-                extra: Default::default(),
-            });
-        }
+        let meta_fields = collect_unconsumed_native_fields(
+            &all_fields,
+            &consumed,
+            clean_sso.as_deref(),
+            &clean_linked,
+            usk,
+        )?;
         let cipher = CipherDto {
             id: id.to_string(),
             organization_id: None,

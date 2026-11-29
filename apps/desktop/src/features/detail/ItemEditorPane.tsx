@@ -1032,7 +1032,11 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
             <div className="flex flex-col gap-2.5">
               {section.fields.map((field, fIdx) => {
                 const isSecret = field.sensitive || field.fieldType === 'password' || field.fieldType === 'totp' || field.fieldType === 'ssh_private_key';
-                const isMultiline = field.fieldType === 'multiline' || field.fieldType === 'ssh_private_key' || field.fieldType === 'ssh_public_key';
+                const isMultiline =
+                  field.fieldType === 'multiline' ||
+                  field.fieldType === 'ssh_private_key' ||
+                  field.fieldType === 'ssh_public_key' ||
+                  field.value.includes('\n');
                 const isSectionDragging = pointerDrag?.sectionId === section.id;
                 const isDraggedCard = isSectionDragging && pointerDrag.fromIdx === fIdx;
                 const showDropBefore =

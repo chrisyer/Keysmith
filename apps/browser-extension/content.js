@@ -2397,6 +2397,45 @@
     );
   }
 
+  function pickDefaultPasskeyCandidate(candidates, options) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+    const rawUserName = String(options?.user?.name || '').trim().toLowerCase();
+    const rawDisplayName = String(options?.user?.displayName || '').trim().toLowerCase();
+
+    if (rawUserName) {
+      const exactUser = candidates.find(
+        (c) => String(c?.username || '').trim().toLowerCase() === rawUserName
+      );
+      if (exactUser) return exactUser;
+    }
+
+    if (rawDisplayName) {
+      const exactDisplay = candidates.find(
+        (c) => String(c?.username || '').trim().toLowerCase() === rawDisplayName
+      );
+      if (exactDisplay) return exactDisplay;
+    }
+
+    const userLocal = rawUserName.includes('@') ? rawUserName.split('@')[0] : rawUserName;
+    const displayLocal = rawDisplayName.includes('@')
+      ? rawDisplayName.split('@')[0]
+      : rawDisplayName;
+    if (userLocal || displayLocal) {
+      const localMatch = candidates.find((c) => {
+        const candUser = String(c?.username || '').trim().toLowerCase();
+        if (!candUser) return false;
+        const candLocal = candUser.includes('@') ? candUser.split('@')[0] : candUser;
+        return (
+          (userLocal && (candLocal === userLocal || candUser === userLocal)) ||
+          (displayLocal && (candLocal === displayLocal || candUser === displayLocal))
+        );
+      });
+      if (localMatch) return localMatch;
+    }
+
+    return candidates[0];
+  }
+
   function showPasskeyCreateModal(options, origin, listInfo, relayToken = null, tabUrl = '') {
     return new Promise((resolve) => {
       if (!ensureOverlay() || !modalContainer) {
@@ -2472,10 +2511,6 @@
       targetLbl.textContent = t('pkLabelSaveTo');
       const select = document.createElement('select');
       select.className = 'ks-select';
-      const newOpt = document.createElement('option');
-      newOpt.value = '';
-      newOpt.textContent = t('pkNewLoginOpt', { name: options?.rp?.name || rpId });
-      select.appendChild(newOpt);
       for (const cand of candidates) {
         const opt = document.createElement('option');
         opt.value = cand.itemId;
@@ -2485,11 +2520,13 @@
         });
         select.appendChild(opt);
       }
-      if (candidates.length > 0) {
-        const sameUser = candidates.find(
-          (c) => c.username && c.username.toLowerCase() === userName.toLowerCase()
-        );
-        if (sameUser) select.value = sameUser.itemId;
+      const newOpt = document.createElement('option');
+      newOpt.value = '';
+      newOpt.textContent = t('pkNewLoginOpt', { name: options?.rp?.name || rpId });
+      select.appendChild(newOpt);
+      const defaultCandidate = pickDefaultPasskeyCandidate(candidates, options);
+      if (defaultCandidate) {
+        select.value = defaultCandidate.itemId;
       }
       targetWrap.append(targetLbl, select);
       modal.appendChild(targetWrap);
