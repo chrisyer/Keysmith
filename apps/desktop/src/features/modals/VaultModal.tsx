@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { Lock, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { ModalDialog } from '../../components/ModalDialog';
 import { useI18n } from '../../i18n';
@@ -30,6 +30,13 @@ export function VaultModal() {
     ? vaults.find((v) => v.id === vaultModal.vaultId)
     : undefined;
   const isDefaultVault = Boolean(vaultModal?.mode === 'rename' && existingVault?.isDefault);
+  const prevName = (existingVault?.name ?? vaultModal?.initialName ?? '').trim();
+  const prevTravelSafe = Boolean(existingVault?.travelSafe);
+  const trimmedName = name.trim();
+  const hasChanges =
+    (!isDefaultVault && trimmedName.length > 0 && trimmedName !== prevName) ||
+    travelSafe !== prevTravelSafe;
+  const isSubmitDisabled = saving || (vaultModal?.mode === 'create' ? !trimmedName : !hasChanges);
 
   useEffect(() => {
     if (vaultModal) {
@@ -50,7 +57,6 @@ export function VaultModal() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!vaultModal || saving) return;
-    const trimmedName = name.trim();
     if (!isDefaultVault && !trimmedName) return;
 
     setSaving(true);
@@ -64,8 +70,6 @@ export function VaultModal() {
         setActiveVault(created.id);
         showToast({ label: 'Vault', text: fmt(dict.vaultModal.createdToast, { name: created.name }), kind: 'info' });
       } else if (vaultModal.vaultId) {
-        const prevName = (existingVault?.name ?? vaultModal.initialName ?? '').trim();
-        const prevTravelSafe = Boolean(existingVault?.travelSafe);
         const shouldRename = !isDefaultVault && trimmedName.length > 0 && trimmedName !== prevName;
         const shouldUpdateTravelSafe = travelSafe !== prevTravelSafe;
 
@@ -128,17 +132,30 @@ export function VaultModal() {
             <label htmlFor="vault-name-input" className="block text-xs text-[var(--text-secondary)] mb-1.5">
               {dict.vaultModal.nameLabel}
             </label>
-            <input
-              id="vault-name-input"
-              type="text"
-              required={!isDefaultVault}
-              disabled={isDefaultVault}
-              autoFocus={!isDefaultVault}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={dict.vaultModal.namePlaceholder}
-              className="ks-input w-full border-[var(--border-strong)] disabled:opacity-60 disabled:cursor-not-allowed"
-            />
+            <div className="relative">
+              <input
+                id="vault-name-input"
+                type="text"
+                required={!isDefaultVault}
+                disabled={isDefaultVault}
+                autoFocus={!isDefaultVault}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={dict.vaultModal.namePlaceholder}
+                className={`ks-input w-full ${
+                  isDefaultVault
+                    ? 'pr-8 bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-subtle)] cursor-not-allowed select-none'
+                    : 'border-[var(--border-strong)]'
+                }`}
+              />
+              {isDefaultVault && (
+                <Lock
+                  size={13}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+                />
+              )}
+            </div>
             {isDefaultVault && (
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">{dict.vaultModal.defaultNameHint}</p>
             )}
@@ -191,8 +208,8 @@ export function VaultModal() {
             </button>
             <button
               type="submit"
-              disabled={saving}
-              className="px-3.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+              disabled={isSubmitDisabled}
+              className="px-3.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium text-white cursor-pointer"
             >
               {vaultModal.mode === 'create' ? dict.common.create : dict.common.save}
             </button>

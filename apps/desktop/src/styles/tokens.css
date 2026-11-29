@@ -479,6 +479,14 @@ textarea,
     color: var(--text-muted);
   }
 
+  .ks-input:disabled {
+    background-color: var(--bg-card);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+    cursor: not-allowed;
+    opacity: 0.85;
+  }
+
   /* Auto-sizing textareas (form-fields-automatically-fit-contents; rows attr & vertical resize serve as fallback) */
   .ks-autogrow-textarea,
   .ks-autogrow-textarea-notes {
