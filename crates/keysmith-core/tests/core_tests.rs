@@ -4166,3 +4166,111 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         .flat_map(|s| s.fields.iter())
         .any(|f| f.label == "身份证/社保号" && f.value == "123-45-6789"));
 }
+
+#[test]
+fn ssh_sign_openssh_supports_ed25519_rsa_and_ecdsa_and_approval_policy_persists() {
+    use keysmith_core::ssh::{
+        ssh_generate_ed25519, ssh_sign_openssh, SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512,
+    };
+    use rand::rngs::OsRng;
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256, Sha512};
+    use ssh_key::{
+        private::{EcdsaKeypair, KeypairData, RsaKeypair},
+        Algorithm, EcdsaCurve, LineEnding, PrivateKey, PublicKey,
+    };
+
+    let msg = b"ssh-agent-challenge-payload";
+
+    // 1. Ed25519
+    let ed_pair = ssh_generate_ed25519(Some("ed-test")).unwrap();
+    let ed_out = ssh_sign_openssh(&ed_pair.private_key_openssh, msg, 0).unwrap();
+    assert_eq!(ed_out.algorithm, "ssh-ed25519");
+    assert_eq!(ed_out.raw_signature.len(), 64);
+    let ed_pub = PublicKey::from_openssh(&ed_pair.public_key).unwrap();
+    let ed_ssh_sig =
+        ssh_key::Signature::new(Algorithm::Ed25519, ed_out.raw_signature.clone()).unwrap();
+    <PublicKey as Verifier<ssh_key::Signature>>::verify(&ed_pub, msg, &ed_ssh_sig).unwrap();
+
+    // 2. RSA (rsa-sha2-512, rsa-sha2-256, ssh-rsa)
+    let rsa_priv = rsa::RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let rsa_kp = RsaKeypair::try_from(&rsa_priv).unwrap();
+    let rsa_openssh = PrivateKey::new(KeypairData::Rsa(rsa_kp), "rsa-test")
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let rsa_pub = rsa_priv.to_public_key();
+
+    let rsa512 = ssh_sign_openssh(&rsa_openssh, msg, SSH_AGENT_RSA_SHA2_512).unwrap();
+    assert_eq!(rsa512.algorithm, "rsa-sha2-512");
+    rsa_pub
+        .verify(
+            rsa::Pkcs1v15Sign::new::<Sha512>(),
+            &Sha512::digest(msg),
+            &rsa512.raw_signature,
+        )
+        .unwrap();
+
+    let rsa256 = ssh_sign_openssh(&rsa_openssh, msg, SSH_AGENT_RSA_SHA2_256).unwrap();
+    assert_eq!(rsa256.algorithm, "rsa-sha2-256");
+    rsa_pub
+        .verify(
+            rsa::Pkcs1v15Sign::new::<Sha256>(),
+            &Sha256::digest(msg),
+            &rsa256.raw_signature,
+        )
+        .unwrap();
+
+    let rsa1 = ssh_sign_openssh(&rsa_openssh, msg, 0).unwrap();
+    assert_eq!(rsa1.algorithm, "ssh-rsa");
+    rsa_pub
+        .verify(
+            rsa::Pkcs1v15Sign {
+                hash_len: Some(20),
+                prefix: Box::from([
+                    0x30u8, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00,
+                    0x04, 0x14,
+                ]),
+            },
+            &Sha1::digest(msg),
+            &rsa1.raw_signature,
+        )
+        .unwrap();
+
+    // 3. ECDSA P-256
+    let ec_kp = EcdsaKeypair::random(&mut OsRng, EcdsaCurve::NistP256).unwrap();
+    let ec_priv_key = PrivateKey::new(KeypairData::Ecdsa(ec_kp), "ecdsa-test").unwrap();
+    let ec_pub = PublicKey::from(ec_priv_key.public_key().clone());
+    let ec_openssh = ec_priv_key.to_openssh(LineEnding::LF).unwrap().to_string();
+    let ec_out = ssh_sign_openssh(&ec_openssh, msg, 0).unwrap();
+    assert_eq!(ec_out.algorithm, "ecdsa-sha2-nistp256");
+    let ec_ssh_sig = ssh_key::Signature::new(
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        },
+        ec_out.raw_signature.clone(),
+    )
+    .unwrap();
+    <PublicKey as Verifier<ssh_key::Signature>>::verify(&ec_pub, msg, &ec_ssh_sig).unwrap();
+
+    // 4. ssh_approval_policy persists via app_settings_update / app_settings_get
+    let storage = Storage::open_in_memory().unwrap();
+    let core = AppCore::with_storage(
+        storage,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    assert_eq!(core.app_settings_get().unwrap().ssh_approval_policy, "60s");
+    for policy in ["always", "until_lock", "60s"] {
+        let updated = core
+            .app_settings_update(AppSettingsPatch {
+                ssh_approval_policy: Some(policy.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.ssh_approval_policy, policy);
+        assert_eq!(core.app_settings_get().unwrap().ssh_approval_policy, policy);
+    }
+}

@@ -32,7 +32,19 @@ pub struct BrowserIntegrationStatus {
     pub extension_id: String,
     pub host_path: String,
     pub extension_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_version: Option<String>,
     pub browsers: Vec<BrowserInstallInfo>,
+}
+
+fn read_extension_manifest_version(extension_dir: Option<&Path>) -> Option<String> {
+    let manifest_path = extension_dir?.join("manifest.json");
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 struct BrowserDef {
@@ -462,6 +474,7 @@ pub fn auto_install_nmh_in_home(
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
         host_path: host_str,
         extension_dir: extension_dir.map(|p| p.to_string_lossy().to_string()),
+        extension_version: read_extension_manifest_version(extension_dir),
         browsers,
     }
 }
@@ -535,6 +548,7 @@ pub fn auto_install_linux_nmh_in_config_dir(
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
         host_path: host_str,
         extension_dir: extension_dir.map(|p| p.to_string_lossy().to_string()),
+        extension_version: read_extension_manifest_version(extension_dir),
         browsers,
     }
 }
@@ -645,6 +659,7 @@ fn auto_install_windows_browsers(
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
         host_path: host_str,
         extension_dir: extension_dir.map(|p| p.to_string_lossy().to_string()),
+        extension_version: read_extension_manifest_version(extension_dir),
         browsers,
     }
 }

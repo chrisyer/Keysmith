@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
   Check,
@@ -45,6 +46,7 @@ import type {
   MaskedEmailProvider,
   PlatformCapabilities,
   SshAgentStatus,
+  SshApprovalPolicy,
   SyncMode,
 } from '../../types/domain';
 import { formatDateTime } from '../../utils/format';
@@ -101,6 +103,7 @@ export function SettingsModal() {
 
   const updatePreferences = useSessionStore((s) => s.updatePreferences);
   const updateAppSettings = useSessionStore((s) => s.updateAppSettings);
+  const refreshSessionState = useSessionStore((s) => s.refreshSessionState);
   const updateProfile = useSessionStore((s) => s.updateProfile);
   const switchAccount = useSessionStore((s) => s.switchAccount);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
@@ -126,6 +129,7 @@ export function SettingsModal() {
   const [copiedSshSnippet, setCopiedSshSnippet] = useState(false);
   const [platformCaps, setPlatformCaps] = useState<PlatformCapabilities | null>(null);
   const [copiedPolkitCmd, setCopiedPolkitCmd] = useState(false);
+  const [showAdhocFallbackOption, setShowAdhocFallbackOption] = useState(false);
   const [profileNameDraft, setProfileNameDraft] = useState(displayName);
   const contentScrollRef = useRef<HTMLDivElement>(null);
 
@@ -148,6 +152,8 @@ export function SettingsModal() {
 
   const [snapshots, setSnapshots] = useState<LocalSnapshotInfo[]>([]);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
+  const [confirmRestoreSnapId, setConfirmRestoreSnapId] = useState<string | null>(null);
+  const [confirmLogout, setConfirmLogout] = useState(false);
   const [emergencyBusy, setEmergencyBusy] = useState(false);
 
   const [maskedProvider, setMaskedProvider] = useState<MaskedEmailProvider>('catch_all');
@@ -191,6 +197,9 @@ export function SettingsModal() {
     if (!open) {
       setRecordingTarget(null);
       setShortcutFeedback(null);
+      setShowAdhocFallbackOption(false);
+      setConfirmRestoreSnapId(null);
+      setConfirmLogout(false);
       return;
     }
     let active = true;
@@ -206,6 +215,8 @@ export function SettingsModal() {
   }, [open]);
 
   useEffect(() => {
+    setConfirmRestoreSnapId(null);
+    setConfirmLogout(false);
     if (open) {
       contentScrollRef.current?.scrollTo({ top: 0 });
     }
@@ -225,11 +236,6 @@ export function SettingsModal() {
       ? '\\\\.\\pipe\\keysmith-ssh-agent'
       : '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock';
   const effectiveSshSocketPath = sshStatus?.socketPath ?? defaultSshSocketPath;
-  const bioBindingNote = isWindowsOs
-    ? dict.settings.biometricBindingNoteWindows
-    : isLinuxOs
-      ? dict.settings.biometricBindingNoteLinux
-      : dict.settings.biometricBindingNoteMac;
   const sshBioTitle = isWindowsOs
     ? dict.settings.sshSection.bioTitleWindows
     : isLinuxOs
@@ -606,60 +612,100 @@ export function SettingsModal() {
                   : dict.settings.touchIdDesc;
               return (
               <div className="flex flex-col gap-2.5 text-[13px]">
-                <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
-                  <div>
-                    <div className="font-medium text-[var(--text-primary)]">{bioTitle}</div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">{bioDesc}</div>
-                    <div className="text-[11px] text-[var(--text-muted)] mt-1">{bioBindingNote}</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={biometricEnabled}
-                    onChange={async (e) => {
-                      try {
-                        await updatePreferences({ biometricEnabled: e.target.checked });
-                      } catch (err) {
-                        showToast({
-                          label: bioTitle,
-                          text: err instanceof Error ? err.message : String(err),
-                          kind: 'warning',
-                        });
-                      }
-                    }}
-                    className="ks-checkbox"
-                    aria-label={bioTitle}
-                  />
-                </label>
-
-                {isMacOs && (
-                  <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer">
+                <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+                  <label className="flex items-center justify-between gap-4 p-3.5 cursor-pointer">
                     <div>
-                      <div className="font-medium text-[var(--text-primary)]">
-                        {dict.settings.macosLoginKeychainFallback}
-                      </div>
-                      <div className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
-                        {dict.settings.macosLoginKeychainFallbackDesc}
-                      </div>
+                      <div className="font-medium text-[var(--text-primary)]">{bioTitle}</div>
+                      <div className="text-xs text-[var(--text-secondary)] mt-0.5">{bioDesc}</div>
                     </div>
                     <input
                       type="checkbox"
-                      checked={Boolean(appSettings.macosLoginKeychainFallback)}
+                      checked={biometricEnabled}
                       onChange={async (e) => {
+                        const next = e.target.checked;
                         try {
-                          await updateAppSettings({ macosLoginKeychainFallback: e.target.checked });
+                          await updatePreferences({ biometricEnabled: next });
+                          setShowAdhocFallbackOption(false);
                         } catch (err) {
+                          const msg = err instanceof Error ? err.message : String(err);
+                          if (next && (msg.includes('-34018') || msg.includes('Login Keychain'))) {
+                            setShowAdhocFallbackOption(true);
+                          }
                           showToast({
-                            label: dict.settings.macosLoginKeychainFallback,
-                            text: err instanceof Error ? err.message : String(err),
+                            label: bioTitle,
+                            text: msg,
                             kind: 'warning',
                           });
                         }
                       }}
-                      className="ks-checkbox"
-                      aria-label={dict.settings.macosLoginKeychainFallback}
+                      className="ks-checkbox shrink-0"
+                      aria-label={bioTitle}
                     />
                   </label>
-                )}
+
+                  {isMacOs && (biometricEnabled || showAdhocFallbackOption) && (
+                    <label className="flex items-center justify-between gap-4 pl-6 pr-3.5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40 cursor-pointer">
+                      <div>
+                        <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {dict.settings.macosLoginKeychainFallback}
+                        </div>
+                        <div className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                          {dict.settings.macosLoginKeychainFallbackDesc}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(appSettings.macosLoginKeychainFallback)}
+                        onChange={async (e) => {
+                          const enabled = e.target.checked;
+                          try {
+                            await updateAppSettings({ macosLoginKeychainFallback: enabled });
+                            if (enabled) {
+                              if (!biometricEnabled) {
+                                await updatePreferences({ biometricEnabled: true });
+                              }
+                              setShowAdhocFallbackOption(false);
+                            } else {
+                              await refreshSessionState();
+                              setShowAdhocFallbackOption(false);
+                            }
+                          } catch (err) {
+                            showToast({
+                              label: dict.settings.macosLoginKeychainFallback,
+                              text: err instanceof Error ? err.message : String(err),
+                              kind: 'warning',
+                            });
+                          }
+                        }}
+                        className="ks-checkbox shrink-0"
+                        aria-label={dict.settings.macosLoginKeychainFallback}
+                      />
+                    </label>
+                  )}
+
+                  {biometricEnabled && (
+                    <label className="flex items-center justify-between gap-4 pl-6 pr-3.5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40">
+                      <div>
+                        <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {dict.settings.biometricMaxDays}
+                        </div>
+                        <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                          {dict.settings.biometricMaxDaysDesc}
+                        </div>
+                      </div>
+                      <select
+                        value={biometricMaxDays}
+                        onChange={(e) => void updatePreferences({ biometricMaxDays: Number(e.target.value) })}
+                        className="ks-select min-w-[128px] shrink-0"
+                      >
+                        <option value={0}>{dict.settings.daysNever}</option>
+                        <option value={1}>{dict.settings.days1}</option>
+                        <option value={7}>{dict.settings.days7}</option>
+                        <option value={30}>{dict.settings.days30}</option>
+                      </select>
+                    </label>
+                  )}
+                </div>
 
                 {isLinuxOs && platformCaps && !platformCaps.polkitPolicyInstalled && (
                   <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-[var(--text-primary)] flex flex-col gap-2">
@@ -692,23 +738,6 @@ export function SettingsModal() {
                     </div>
                   </div>
                 )}
-
-                <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]">
-                  <div>
-                    <div className="font-medium text-[var(--text-primary)]">{dict.settings.biometricMaxDays}</div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.biometricMaxDaysDesc}</div>
-                  </div>
-                  <select
-                    value={biometricMaxDays}
-                    onChange={(e) => void updatePreferences({ biometricMaxDays: Number(e.target.value) })}
-                    className="ks-select min-w-[128px] shrink-0"
-                  >
-                    <option value={0}>{dict.settings.daysNever}</option>
-                    <option value={1}>{dict.settings.days1}</option>
-                    <option value={7}>{dict.settings.days7}</option>
-                    <option value={30}>{dict.settings.days30}</option>
-                  </select>
-                </label>
 
                 <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]">
                   <div>
@@ -1014,82 +1043,110 @@ export function SettingsModal() {
                     />
                   </label>
 
-                  <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-col gap-1.5">
-                    <span className="text-xs text-[var(--text-secondary)]">
-                      {dict.settings.sshSection.socketLabel}
-                    </span>
-                    <div className="flex items-start gap-1.5 min-w-0">
-                      <code
-                        title={effectiveSshSocketPath}
-                        className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
-                      >
-                        {effectiveSshSocketPath}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void tauriClient.clipboardCopySecret(
-                            effectiveSshSocketPath,
-                            dict.settings.sshSection.socketLabel,
-                            false,
-                          );
-                          setCopiedSshSocket(true);
-                          setTimeout(() => setCopiedSshSocket(false), 1500);
-                        }}
-                        aria-label={dict.common.copy}
-                        className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer shrink-0"
-                      >
-                        {copiedSshSocket ? (
-                          <Check size={13} className="text-[var(--status-success)]" />
-                        ) : (
-                          <Copy size={13} />
-                        )}
-                      </button>
+                  {(appSettings.sshAgentEnabled ?? false) && (
+                    <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-col gap-1.5">
+                      <span className="text-xs text-[var(--text-secondary)]">
+                        {dict.settings.sshSection.socketLabel}
+                      </span>
+                      <div className="flex items-start gap-1.5 min-w-0">
+                        <code
+                          title={effectiveSshSocketPath}
+                          className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                        >
+                          {effectiveSshSocketPath}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void tauriClient.clipboardCopySecret(
+                              effectiveSshSocketPath,
+                              dict.settings.sshSection.socketLabel,
+                              false,
+                            );
+                            setCopiedSshSocket(true);
+                            setTimeout(() => setCopiedSshSocket(false), 1500);
+                          }}
+                          aria-label={dict.common.copy}
+                          className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer shrink-0"
+                        >
+                          {copiedSshSocket ? (
+                            <Check size={13} className="text-[var(--status-success)]" />
+                          ) : (
+                            <Copy size={13} />
+                          )}
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
 
-                {/* 2. Biometric Sign Approval + Live Status */}
-                <label className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-start justify-between gap-4 cursor-pointer">
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <Fingerprint size={16} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-[var(--text-primary)]">
-                          {sshBioTitle}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                            sshBiometricConfirm
-                              ? 'bg-[var(--status-success)]/12 text-[var(--status-success)]'
-                              : 'bg-[var(--bg-detail)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
-                          }`}
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              sshBiometricConfirm ? 'bg-[var(--status-success)]' : 'bg-[var(--text-muted)]'
-                            }`}
-                          />
-                          {sshBiometricConfirm
-                            ? dict.settings.sshSection.bioStatusOn
-                            : dict.settings.sshSection.bioStatusOff}
-                        </span>
+                {/* 2. Biometric Sign Approval + Nested Cache Policy */}
+                {(appSettings.sshAgentEnabled ?? false) && (
+                  <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+                    <label className="p-4 flex items-start justify-between gap-4 cursor-pointer">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Fingerprint size={16} className="text-[var(--accent-primary)] shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-[var(--text-primary)]">
+                              {sshBioTitle}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                                sshBiometricConfirm
+                                  ? 'bg-[var(--status-success)]/12 text-[var(--status-success)]'
+                                  : 'bg-[var(--bg-detail)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
+                              }`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  sshBiometricConfirm ? 'bg-[var(--status-success)]' : 'bg-[var(--text-muted)]'
+                                }`}
+                              />
+                              {sshBiometricConfirm
+                                ? dict.settings.sshSection.bioStatusOn
+                                : dict.settings.sshSection.bioStatusOff}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+                            {sshBioDesc}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
-                        {sshBioDesc}
-                      </p>
-                    </div>
+                      <input
+                        type="checkbox"
+                        checked={sshBiometricConfirm}
+                        onChange={(e) => void updatePreferences({ sshBiometricConfirm: e.target.checked })}
+                        className="ks-checkbox shrink-0 mt-0.5"
+                        aria-label={sshBioTitle}
+                      />
+                    </label>
+
+                    {sshBiometricConfirm && (
+                      <label className="flex items-center justify-between gap-4 pl-10 pr-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40">
+                        <span className="text-xs font-medium text-[var(--text-primary)]">
+                          {dict.settings.sshSection.approvalPolicyLabel}
+                        </span>
+                        <select
+                          value={appSettings.sshApprovalPolicy ?? '60s'}
+                          onChange={(e) =>
+                            void updateAppSettings({
+                              sshApprovalPolicy: e.target.value as SshApprovalPolicy,
+                            })
+                          }
+                          className="ks-select min-w-[172px] shrink-0"
+                        >
+                          <option value="always">{dict.settings.sshSection.approvalAlways}</option>
+                          <option value="60s">{dict.settings.sshSection.approval60s}</option>
+                          <option value="until_lock">{dict.settings.sshSection.approvalUntilLock}</option>
+                        </select>
+                      </label>
+                    )}
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={sshBiometricConfirm}
-                    onChange={(e) => void updatePreferences({ sshBiometricConfirm: e.target.checked })}
-                    className="ks-checkbox shrink-0 mt-0.5"
-                    aria-label={sshBioTitle}
-                  />
-                </label>
+                )}
 
                 {/* 3. One-Click ~/.ssh/config Setup */}
+                {((appSettings.sshAgentEnabled ?? false) || sshStatus?.sshConfigConfigured) && (
                 <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
@@ -1121,6 +1178,17 @@ export function SettingsModal() {
                       </p>
                     </div>
                   </div>
+
+                  {sshStatus?.sshConfigConflictAgent && (
+                    <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                      <span className="break-all">
+                        {fmt(dict.settings.sshSection.configConflictWarning, {
+                          agent: sshStatus.sshConfigConflictAgent,
+                        })}
+                      </span>
+                    </div>
+                  )}
 
                   <pre className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11.5px] leading-relaxed text-[var(--text-primary)] overflow-x-auto whitespace-pre ks-scroll select-all">{`Host *\n  IdentityAgent "${effectiveSshSocketPath}"`}</pre>
 
@@ -1216,6 +1284,7 @@ export function SettingsModal() {
                     </button>
                   </div>
                 </div>
+                )}
               </div>
             )}
 
@@ -1318,6 +1387,16 @@ export function SettingsModal() {
                     </div>
 
                     <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2.5">
+                      {browserStatus.extensionVersion && (
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-[var(--text-secondary)]">
+                            {dict.settings.browserSection.extensionVersionLabel}
+                          </span>
+                          <span className="font-mono-tabular font-medium text-[var(--text-primary)] px-2 py-0.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)]">
+                            v{browserStatus.extensionVersion}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex flex-col gap-1">
                         <span className="text-[11px] text-[var(--text-secondary)]">
                           {dict.settings.browserSection.extensionIdLabel}
@@ -1824,49 +1903,76 @@ export function SettingsModal() {
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={snapshotBusy}
-                              onClick={async () => {
-                                setSnapshotBusy(true);
-                                try {
-                                  const res = await tauriClient.snapshotRestore(snap.id);
-                                  await refreshAll(getFilter());
-                                  showToast({
-                                    label: dict.settings.snapshotsTitle,
-                                    text: fmt(dict.settings.importSummary, {
-                                      vaults: res.importedVaults,
-                                      items: res.importedItems,
-                                      skipped: res.skippedItems,
-                                    }),
-                                    kind: 'info',
-                                  });
-                                } catch (err) {
-                                  showToast({
-                                    label: dict.settings.snapshotsTitle,
-                                    text: err instanceof Error ? err.message : String(err),
-                                    kind: 'warning',
-                                  });
-                                } finally {
-                                  setSnapshotBusy(false);
-                                }
-                              }}
-                              className="px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
-                            >
-                              {dict.settings.snapshotRestoreBtn}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={snapshotBusy}
-                              onClick={async () => {
-                                await tauriClient.snapshotDelete(snap.id);
-                                setSnapshots((prev) => prev.filter((x) => x.id !== snap.id));
-                              }}
-                              aria-label={dict.common.delete}
-                              className="p-1.5 rounded-md hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                            >
-                              <Trash2 size={12} />
-                            </button>
+                            {confirmRestoreSnapId === snap.id ? (
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] text-[var(--status-warning)]">
+                                  {dict.settings.confirmRestoreText}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={() => setConfirmRestoreSnapId(null)}
+                                  className="px-2 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                                >
+                                  {dict.common.cancel}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={async () => {
+                                    setSnapshotBusy(true);
+                                    setConfirmRestoreSnapId(null);
+                                    try {
+                                      const res = await tauriClient.snapshotRestore(snap.id);
+                                      await refreshAll(getFilter());
+                                      showToast({
+                                        label: dict.settings.snapshotsTitle,
+                                        text: fmt(dict.settings.importSummary, {
+                                          vaults: res.importedVaults,
+                                          items: res.importedItems,
+                                          skipped: res.skippedItems,
+                                        }),
+                                        kind: 'info',
+                                      });
+                                    } catch (err) {
+                                      showToast({
+                                        label: dict.settings.snapshotsTitle,
+                                        text: err instanceof Error ? err.message : String(err),
+                                        kind: 'warning',
+                                      });
+                                    } finally {
+                                      setSnapshotBusy(false);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-md bg-[var(--status-warning)] hover:opacity-90 text-[11px] font-medium text-white cursor-pointer"
+                                >
+                                  {dict.common.confirm}
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={() => setConfirmRestoreSnapId(snap.id)}
+                                  className="px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  {dict.settings.snapshotRestoreBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={async () => {
+                                    await tauriClient.snapshotDelete(snap.id);
+                                    setSnapshots((prev) => prev.filter((x) => x.id !== snap.id));
+                                  }}
+                                  aria-label={dict.common.delete}
+                                  className="p-1.5 rounded-md hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -2048,17 +2154,40 @@ export function SettingsModal() {
                     {dict.settings.syncNowBtn} ({formatShortcutMac(shortcuts.syncVault)})
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsOpen(false);
-                      void logout(false);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--status-danger)]/40 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 text-[13px] font-medium cursor-pointer"
-                  >
-                    <LogOut size={14} />
-                    {dict.settings.logoutRemoveBtn}
-                  </button>
+                  {confirmLogout ? (
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-[var(--status-danger)]">
+                        {dict.settings.confirmLogoutText}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmLogout(false)}
+                        className="px-2.5 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer"
+                      >
+                        {dict.common.cancel}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmLogout(false);
+                          setSettingsOpen(false);
+                          void logout(false);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer"
+                      >
+                        {dict.common.confirm}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmLogout(true)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--status-danger)]/40 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 text-[13px] font-medium cursor-pointer"
+                    >
+                      <LogOut size={14} />
+                      {dict.settings.logoutRemoveBtn}
+                    </button>
+                  )}
                 </div>
               </div>
               );

@@ -26,7 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::events::{
     LargeTypePayload, SessionStateChangedPayload, SyncDataChangedPayload, UiFocusItemPayload,
     EVENT_LARGE_TYPE_UPDATED, EVENT_SESSION_STATE_CHANGED, EVENT_SYNC_DATA_CHANGED,
-    EVENT_SYNC_STATUS, EVENT_UI_FOCUS_ITEM, EVENT_UI_SETTINGS_CHANGED,
+    EVENT_SYNC_STATUS, EVENT_UI_FOCUS_ITEM, EVENT_UI_SETTINGS_CHANGED, EVENT_UI_WINDOW_SHOWN,
 };
 use crate::macos::{
     activate_app_foreground, apply_window_vibrancy, auto_type_sequence,
@@ -191,6 +191,7 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        let _ = app.emit_to("main", EVENT_UI_WINDOW_SHOWN, ());
     }
 }
 
@@ -268,6 +269,7 @@ pub fn show_quick_access_window(app: &AppHandle) -> Result<(), CoreError> {
         return Ok(());
     }
 
+    state.core.session_touch_activity();
     state
         .quick_access_last_shown_ms
         .store(now_epoch_ms(), Ordering::SeqCst);
@@ -1280,6 +1282,58 @@ pub(crate) fn update_ssh_config_managed_block(
     out
 }
 
+pub(crate) fn detect_conflicting_identity_agent(
+    content: &str,
+    socket_display_path: &str,
+) -> Option<String> {
+    let mut in_global_scope = true;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == SSH_CONFIG_BEGIN_MARKER {
+            return None;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("host") {
+            let is_directive = rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('=');
+            if is_directive {
+                let patterns = trimmed[4..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+                in_global_scope = patterns.split_whitespace().any(|p| p == "*");
+                continue;
+            }
+        }
+        if let Some(rest) = lower.strip_prefix("identityagent") {
+            let is_directive = rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('=');
+            if !is_directive {
+                continue;
+            }
+            let raw_val = trimmed["identityagent".len()..]
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+                .trim();
+            let val = raw_val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw_val)
+                .trim();
+            if val.contains("dev.keysmith.desktop/ssh-agent.sock")
+                || (!socket_display_path.is_empty() && val == socket_display_path)
+            {
+                return None;
+            }
+            if in_global_scope && !val.is_empty() && !val.eq_ignore_ascii_case("none") {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn compute_ssh_agent_status(core: &AppCore) -> Result<SshAgentStatus, CoreError> {
     let settings = core.app_settings_get().unwrap_or_default();
     let session = core.session_get_state();
@@ -1294,6 +1348,8 @@ fn compute_ssh_agent_status(core: &AppCore) -> Result<SshAgentStatus, CoreError>
     let ssh_config_path = format_portable_home_path(&ssh_config_file);
     let existing_cfg = std::fs::read_to_string(&ssh_config_file).unwrap_or_default();
     let ssh_config_configured = is_ssh_config_configured(&existing_cfg, &socket_path);
+    let ssh_config_conflict_agent =
+        detect_conflicting_identity_agent(&existing_cfg, &socket_path);
 
     let enabled = settings.ssh_agent_enabled;
     let socket_listening = cfg!(unix) && enabled && raw_sock_path.exists();
@@ -1310,6 +1366,7 @@ fn compute_ssh_agent_status(core: &AppCore) -> Result<SshAgentStatus, CoreError>
         socket_path,
         ssh_config_path,
         ssh_config_configured,
+        ssh_config_conflict_agent,
         loaded_key_count,
     })
 }
@@ -1444,6 +1501,7 @@ pub async fn autofill_auto_type(
     if let Some(win) = app.get_webview_window("quick-access") {
         let _ = win.hide();
     }
+    state.core.session_touch_activity();
 
     run_blocking(move || auto_type_sequence(&steps)).await?
 }
@@ -1463,6 +1521,7 @@ pub async fn clipboard_copy_secret(
     label: String,
     is_sensitive: bool,
 ) -> Result<(), CoreError> {
+    state.core.session_touch_activity();
     let core = Arc::clone(&state.core);
     run_blocking(move || core.clipboard_copy_secret(&text, &label, is_sensitive)).await?
 }
@@ -1838,8 +1897,12 @@ pub async fn app_settings_update(
     let theme_changed = patch.theme.is_some();
     let sync_mode_changed = patch.sync_mode.is_some();
     let macos_fallback_changed = patch.macos_login_keychain_fallback.is_some();
+    let clear_ssh_cache = patch.ssh_approval_policy.as_deref() == Some("always");
     let core = Arc::clone(&state.core);
     let updated = run_blocking(move || core.app_settings_update(patch)).await??;
+    if clear_ssh_cache {
+        crate::ipc_socket::clear_ssh_approval_cache();
+    }
     if lang_changed {
         let _ = crate::refresh_localized_menus(&app, &updated.language);
     }
@@ -1887,5 +1950,27 @@ mod ssh_config_tests {
         let removed = update_ssh_config_managed_block(&enabled_twice, sock, false);
         assert!(!is_ssh_config_configured(&removed, sock));
         assert_eq!(removed, user_cfg);
+    }
+
+    #[test]
+    fn detects_conflicting_global_identity_agent_before_keysmith() {
+        let sock = "~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock";
+        let one_pw_first = format!(
+            "Host *\n  IdentityAgent \"~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock\"\n\n{SSH_CONFIG_BEGIN_MARKER}\nHost *\n  IdentityAgent \"{sock}\"\n{SSH_CONFIG_END_MARKER}\n"
+        );
+        assert_eq!(
+            detect_conflicting_identity_agent(&one_pw_first, sock).as_deref(),
+            Some("~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock")
+        );
+
+        let host_specific_before = format!(
+            "Host jumpbox\n  IdentityAgent \"/tmp/custom.sock\"\n\n{SSH_CONFIG_BEGIN_MARKER}\nHost *\n  IdentityAgent \"{sock}\"\n{SSH_CONFIG_END_MARKER}\n"
+        );
+        assert_eq!(detect_conflicting_identity_agent(&host_specific_before, sock), None);
+
+        let keysmith_first = format!(
+            "{SSH_CONFIG_BEGIN_MARKER}\nHost *\n  IdentityAgent \"{sock}\"\n{SSH_CONFIG_END_MARKER}\n\nHost *\n  IdentityAgent \"~/other.sock\"\n"
+        );
+        assert_eq!(detect_conflicting_identity_agent(&keysmith_first, sock), None);
     }
 }

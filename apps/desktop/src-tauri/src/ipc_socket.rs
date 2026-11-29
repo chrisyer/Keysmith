@@ -273,9 +273,10 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
     {
         if let Some(dir) = resolve_app_data_dir() {
             let ssh_sock = dir.join("ssh-agent.sock");
+            let app_ssh = app.clone();
             let core_ssh = Arc::clone(&core);
             tauri::async_runtime::spawn(async move {
-                spawn_embedded_ssh_agent(ssh_sock, core_ssh).await;
+                spawn_embedded_ssh_agent(app_ssh, ssh_sock, core_ssh).await;
             });
         }
     }
@@ -444,6 +445,13 @@ async fn dispatch_rpc(
     method: &str,
     params: &Value,
 ) -> Result<Value, String> {
+    if !matches!(
+        method,
+        "status" | "open_desktop" | "unlock_biometric" | "ssh_list_keys"
+    ) && core.session_get_state().status == AuthStatus::Unlocked
+    {
+        core.session_touch_activity();
+    }
     match method {
         "status" => {
             let state = core.session_get_state();
@@ -574,7 +582,7 @@ async fn dispatch_rpc(
                 .collect();
             Ok(json!({ "keys": keys }))
         }
-        "ssh_sign_ed25519" => rpc_ssh_sign_ed25519(core, params).await,
+        "ssh_sign_ed25519" => rpc_ssh_sign_ed25519(app, core, params).await,
         "passkey_match" => rpc_passkey_match(core, params),
         other => Err(format!("Unsupported RPC method: {other}")),
     }
@@ -2628,6 +2636,9 @@ async fn rpc_passkey_assert(
 }
 
 static SSH_BIO_APPROVAL_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static SSH_UNLOCK_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static SSH_RECENT_UNLOCK_AT: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static SSH_LAST_UNLOCK_FAILURE_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 fn ssh_approval_cache() -> &'static Mutex<HashMap<String, Instant>> {
     SSH_BIO_APPROVAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -2637,9 +2648,75 @@ pub fn clear_ssh_approval_cache() {
     if let Ok(mut map) = ssh_approval_cache().lock() {
         map.clear();
     }
+    if let Some(slot) = SSH_RECENT_UNLOCK_AT.get() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
 }
 
-async fn rpc_ssh_sign_ed25519(core: &Arc<AppCore>, params: &Value) -> Result<Value, String> {
+async fn try_biometric_unlock_for_ssh(app: &AppHandle, core: &Arc<AppCore>) -> Result<bool, String> {
+    let initial = core.session_get_state();
+    if initial.status == AuthStatus::Unlocked {
+        return Ok(false);
+    }
+    if initial.status != AuthStatus::Locked || !initial.biometric_enabled {
+        return Err("Keysmith vault is locked; please unlock first".to_string());
+    }
+
+    let _unlock_guard = SSH_UNLOCK_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    let current = core.session_get_state();
+    if current.status == AuthStatus::Unlocked {
+        return Ok(false);
+    }
+    if current.status != AuthStatus::Locked || !current.biometric_enabled {
+        return Err("Keysmith vault is locked; please unlock first".to_string());
+    }
+
+    {
+        let failure_slot = SSH_LAST_UNLOCK_FAILURE_AT.get_or_init(|| Mutex::new(None));
+        let guard = failure_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *guard {
+            if prev.elapsed() < Duration::from_secs(5) {
+                return Err(
+                    "Biometric unlock recently cancelled; please retry shortly".to_string(),
+                );
+            }
+        }
+    }
+
+    match core.session_unlock_biometric().await {
+        Ok(unlocked) => {
+            emit_session_state(app, &unlocked, "biometric");
+            apply_window_preferences(app, &unlocked);
+            if let Some(st) = app.try_state::<AppState>() {
+                poke_signalr(&st);
+            }
+            let recent_slot = SSH_RECENT_UNLOCK_AT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = recent_slot.lock() {
+                *guard = Some((unlocked.account_id.clone(), Instant::now()));
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            let failure_slot = SSH_LAST_UNLOCK_FAILURE_AT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = failure_slot.lock() {
+                *guard = Some(Instant::now());
+            }
+            Err(err.to_string())
+        }
+    }
+}
+
+async fn rpc_ssh_sign_ed25519(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+    params: &Value,
+) -> Result<Value, String> {
     if !core
         .app_settings_get()
         .map(|s| s.ssh_agent_enabled)
@@ -2647,7 +2724,11 @@ async fn rpc_ssh_sign_ed25519(core: &Arc<AppCore>, params: &Value) -> Result<Val
     {
         return Err("Keysmith SSH Agent is disabled in Settings".to_string());
     }
-    let session = core.session_get_state();
+    let mut session = core.session_get_state();
+    if session.status == AuthStatus::Locked {
+        try_biometric_unlock_for_ssh(app, core).await?;
+        session = core.session_get_state();
+    }
     if session.status != AuthStatus::Unlocked {
         return Err("Keysmith vault is locked; please unlock first".to_string());
     }
@@ -2661,6 +2742,10 @@ async fn rpc_ssh_sign_ed25519(core: &Arc<AppCore>, params: &Value) -> Result<Val
         .get("data")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing data parameter".to_string())?;
+    let flags = params
+        .get("flags")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     let raw_data = B64
         .decode(data_b64.trim())
         .map_err(|e| format!("Failed to decode base64 data: {e}"))?;
@@ -2703,46 +2788,72 @@ async fn rpc_ssh_sign_ed25519(core: &Arc<AppCore>, params: &Value) -> Result<Val
             .map(|f| f.value.clone())
             .ok_or_else(|| format!("SSH key \"{}\" is missing private key material", item.title))?;
 
+        let settings = core.app_settings_get().unwrap_or_default();
+        let approval_policy = settings.ssh_approval_policy.as_str();
         let needs_confirm = session.ssh_biometric_confirm || item.payload.reprompt;
         if needs_confirm {
             let cache_key = format!("{}:{target_blob}", session.account_id);
-            let cached_valid = {
-                let mut map = ssh_approval_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.retain(|_, ts| ts.elapsed() < Duration::from_secs(60));
-                map.contains_key(&cache_key)
-            };
+            let unlocked_just_now = SSH_RECENT_UNLOCK_AT
+                .get()
+                .and_then(|slot| slot.lock().ok())
+                .and_then(|guard| {
+                    guard.as_ref().and_then(|(acc_id, ts)| {
+                        if acc_id == &session.account_id && ts.elapsed() < Duration::from_secs(15) {
+                            Some(())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .is_some();
+            let cached_valid = unlocked_just_now
+                || match approval_policy {
+                    "always" => false,
+                    "until_lock" => ssh_approval_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&cache_key),
+                    _ => {
+                        let mut map = ssh_approval_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.retain(|_, ts| ts.elapsed() < Duration::from_secs(60));
+                        map.contains_key(&cache_key)
+                    }
+                };
             if !cached_valid {
-                let lang = core
-                    .app_settings_get()
-                    .map(|s| s.language)
-                    .unwrap_or_else(|_| "en".to_string());
                 let reason = format!(
                     "{} ({})",
-                    localized_biometric_reason(&lang, "ssh"),
+                    localized_biometric_reason(&settings.language, "ssh"),
                     item.title
                 );
                 core.session_verify_user_presence(Some(&reason))
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Ok(mut map) = ssh_approval_cache().lock() {
-                    map.insert(cache_key, Instant::now());
+                if approval_policy != "always" {
+                    if let Ok(mut map) = ssh_approval_cache().lock() {
+                        map.insert(cache_key, Instant::now());
+                    }
                 }
             }
         }
 
-        let sig = core
-            .ssh_sign_ed25519(&priv_key, &raw_data)
+        core.session_touch_activity();
+        let out = core
+            .ssh_sign_openssh(&priv_key, &raw_data, flags)
             .map_err(|e| e.to_string())?;
-        return Ok(json!({ "signature": B64.encode(&sig) }));
+        return Ok(json!({
+            "signature": B64.encode(&out.raw_signature),
+            "signatureBlob": B64.encode(&out.signature_blob),
+            "algorithm": out.algorithm,
+        }));
     }
 
-    Err("No matching Ed25519 private key found in unlocked vault".to_string())
+    Err("No matching SSH private key found in unlocked vault".to_string())
 }
 
 #[cfg(unix)]
-async fn spawn_embedded_ssh_agent(sock_path: PathBuf, core: Arc<AppCore>) {
+async fn spawn_embedded_ssh_agent(app: AppHandle, sock_path: PathBuf, core: Arc<AppCore>) {
     if let Some(parent) = sock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
         use std::os::unix::fs::PermissionsExt;
@@ -2768,8 +2879,9 @@ async fn spawn_embedded_ssh_agent(sock_path: PathBuf, core: Arc<AppCore>) {
             eprintln!("[security] rejected ssh-agent.sock connection from foreign peer UID");
             continue;
         }
+        let a = app.clone();
         let c = Arc::clone(&core);
-        tokio::spawn(handle_ssh_agent_client(stream, c));
+        tokio::spawn(handle_ssh_agent_client(stream, a, c));
     }
 }
 
@@ -2795,7 +2907,11 @@ fn ssh_read_string<'a>(slice: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 #[cfg(unix)]
-async fn handle_ssh_agent_client(mut stream: tokio::net::UnixStream, core: Arc<AppCore>) {
+async fn handle_ssh_agent_client(
+    mut stream: tokio::net::UnixStream,
+    app: AppHandle,
+    core: Arc<AppCore>,
+) {
     const SSH_AGENT_FAILURE: u8 = 5;
     const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
     const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
@@ -2829,6 +2945,12 @@ async fn handle_ssh_agent_client(mut stream: tokio::net::UnixStream, core: Arc<A
                     out.extend_from_slice(&0u32.to_be_bytes());
                     out
                 } else {
+                    if core.session_get_state().status == AuthStatus::Locked {
+                        let _ = try_biometric_unlock_for_ssh(&app, &core).await;
+                    }
+                    if core.session_get_state().status == AuthStatus::Unlocked {
+                        core.session_touch_activity();
+                    }
                     match core.ssh_list_identities() {
                         Ok(idents) => {
                             let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
@@ -2869,9 +2991,19 @@ async fn handle_ssh_agent_client(mut stream: tokio::net::UnixStream, core: Arc<A
                             "data": B64.encode(data),
                             "flags": flags,
                         });
-                        match rpc_ssh_sign_ed25519(&core, &req_params).await {
+                        match rpc_ssh_sign_ed25519(&app, &core, &req_params).await {
                             Ok(val) => {
-                                if let Some(sig_b64) =
+                                if let Some(blob_b64) =
+                                    val.get("signatureBlob").and_then(|v| v.as_str())
+                                {
+                                    if let Ok(sig_blob) = B64.decode(blob_b64) {
+                                        let mut out = vec![SSH_AGENT_SIGN_RESPONSE];
+                                        ssh_write_string(&mut out, &sig_blob);
+                                        out
+                                    } else {
+                                        vec![SSH_AGENT_FAILURE]
+                                    }
+                                } else if let Some(sig_b64) =
                                     val.get("signature").and_then(|v| v.as_str())
                                 {
                                     if let Ok(raw_sig) = B64.decode(sig_b64) {

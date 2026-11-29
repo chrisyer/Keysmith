@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { tauriClient } from '../services/tauriClient';
+import { isTauriRuntime, tauriClient } from '../services/tauriClient';
 import { useSessionStore } from '../stores/sessionStore';
 
 export function useActivityTracker() {
@@ -28,19 +28,23 @@ export function useActivityTracker() {
     window.addEventListener('mousemove', bump, { passive: true });
     window.addEventListener('pointerdown', bump, { passive: true });
 
-    const interval = window.setInterval(() => {
-      if (autoLockMinutes <= 0) return;
-      const idleMs = Date.now() - lastActivityRef.current;
-      if (idleMs >= autoLockMinutes * 60_000) {
-        void lock('inactivity');
-      }
-    }, 5_000);
+    const interval = isTauriRuntime()
+      ? null
+      : window.setInterval(() => {
+          if (autoLockMinutes <= 0) return;
+          const idleMs = Date.now() - lastActivityRef.current;
+          if (idleMs >= autoLockMinutes * 60_000) {
+            void lock('inactivity');
+          }
+        }, 5_000);
 
     return () => {
       window.removeEventListener('keydown', bump);
       window.removeEventListener('mousemove', bump);
       window.removeEventListener('pointerdown', bump);
-      window.clearInterval(interval);
+      if (interval !== null) {
+        window.clearInterval(interval);
+      }
     };
   }, [status, autoLockMinutes, lock]);
 }

@@ -199,7 +199,10 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   const iconPopoverRef = useRef<HTMLDivElement>(null);
   const commonPresets = getCommonFieldPresets(dict);
 
+  const draftSessionKey = isNew ? `new:${initialDraft.category}` : `edit:${initialDraft.id ?? ''}`;
+  const [baselineDraft, setBaselineDraft] = useState<ItemDraft>(() => structuredClone(initialDraft));
   const [draft, setDraft] = useState<ItemDraft>(() => structuredClone(initialDraft));
+  const loadedSessionKeyRef = useRef<string>(draftSessionKey);
   const [tagInput, setTagInput] = useState('');
   const [linkedSearch, setLinkedSearch] = useState('');
   const [domainIconHost, setDomainIconHost] = useState(
@@ -262,8 +265,8 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   );
 
   const isDirty = useMemo(
-    () => JSON.stringify(draft) !== JSON.stringify(initialDraft),
-    [draft, initialDraft],
+    () => JSON.stringify(draft) !== JSON.stringify(baselineDraft),
+    [draft, baselineDraft],
   );
   const isDirtyRef = useRef(isDirty);
   const confirmDiscardRef = useRef(confirmDiscard);
@@ -279,7 +282,13 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   selectableVaultsRef.current = selectableVaults;
 
   useEffect(() => {
-    setDraft(structuredClone(initialDraft));
+    if (draftSessionKey === loadedSessionKeyRef.current && isDirtyRef.current) {
+      return;
+    }
+    loadedSessionKeyRef.current = draftSessionKey;
+    const nextBaseline = structuredClone(initialDraft);
+    setBaselineDraft(nextBaseline);
+    setDraft(structuredClone(nextBaseline));
     setDomainIconHost(initialDraft.icon?.kind === 'domain' ? initialDraft.icon.host : '');
     setLinkedSearch('');
     setConfirmDiscard(false);
@@ -287,7 +296,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
     setVaultMenuState(null);
     setPointerDrag(null);
     pointerDragRef.current = null;
-  }, [initialDraft]);
+  }, [initialDraft, draftSessionKey]);
 
   useEffect(() => {
     if (!isDirty && confirmDiscard) {

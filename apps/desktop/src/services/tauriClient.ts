@@ -99,6 +99,7 @@ export type TauriEventMap = {
   'ui:new_item': unknown;
   'ui:focus_search': unknown;
   'ui:sync_vault': unknown;
+  'ui:window_shown': unknown;
 };
 
 type EventListener<K extends keyof TauriEventMap> = (payload: TauriEventMap[K]) => void;
@@ -849,6 +850,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
     disabledAutofillDomains: [],
     autoCopyTotpOnFill: true,
     sshAgentEnabled: false,
+    sshApprovalPolicy: '60s',
     snapshotIntervalDays: 1,
     snapshotKeepCount: 5,
     syncMode: 'auto',
@@ -1912,6 +1914,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
       socketPath: '~/Library/Application Support/dev.keysmith.desktop/ssh-agent.sock',
       sshConfigPath: '~/.ssh/config',
       sshConfigConfigured: this.demoSshConfigured,
+      sshConfigConflictAgent: null,
       loadedKeyCount,
     };
   }
@@ -2042,6 +2045,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
       extensionId: 'ianpdijhflnmmhbmjdhiombdghhpfkmg',
       hostPath: '/Applications/Keysmith.app/Contents/MacOS/keysmith-desktop',
       extensionDir: '~/Library/Application Support/dev.keysmith.desktop/browser-extension',
+      extensionVersion: '0.1.6',
       browsers: [
         {
           id: 'chrome',

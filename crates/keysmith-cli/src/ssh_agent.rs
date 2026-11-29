@@ -214,9 +214,17 @@ pub async fn handle_agent_message(
 
             match client.ssh_sign_ed25519(&key_b64, &data_b64, flags).await {
                 Ok(val) => {
+                    if let Some(blob_b64) = val.get("signatureBlob").and_then(|v| v.as_str()) {
+                        let Ok(sig_blob) = B64.decode(blob_b64.trim()) else {
+                            return (SSH_AGENT_FAILURE, Vec::new());
+                        };
+                        let mut resp = Vec::new();
+                        encode_ssh_string(&mut resp, &sig_blob);
+                        return (SSH_AGENT_SIGN_RESPONSE, resp);
+                    }
+
                     let sig_b64_opt = val
-                        .get("signatureBlob")
-                        .or_else(|| val.get("signature"))
+                        .get("signature")
                         .and_then(|v| v.as_str())
                         .or_else(|| val.as_str());
 

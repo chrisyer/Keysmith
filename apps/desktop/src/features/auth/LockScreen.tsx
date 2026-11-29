@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ArrowRight, Fingerprint, Globe, Loader2, Lock, LogOut, UserPlus } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -7,7 +8,7 @@ import {
   WindowResizeHandles,
 } from '../../components/WindowChrome';
 import { SUPPORTED_LOCALES, useI18n, type LanguageMode } from '../../i18n';
-import { isTauriRuntime } from '../../services/tauriClient';
+import { isTauriRuntime, tauriClient } from '../../services/tauriClient';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
@@ -41,6 +42,8 @@ export function LockScreen() {
   const [confirmRemove, setConfirmRemove] = useState(false);
 
   const hasAutoPromptedRef = useRef(false);
+  const touchScanningRef = useRef(false);
+  const lastBioAttemptEndedAtRef = useRef(0);
   const passwordInputRef = useRef<HTMLInputElement>(null);
 
   const triggerShake = () => {
@@ -70,6 +73,8 @@ export function LockScreen() {
 
   const handleTouchId = useCallback(
     async (isAuto = false) => {
+      if (touchScanningRef.current) return;
+      touchScanningRef.current = true;
       setTouchScanning(true);
       setError(null);
       try {
@@ -83,6 +88,8 @@ export function LockScreen() {
         }
         window.setTimeout(() => passwordInputRef.current?.focus(), 60);
       } finally {
+        touchScanningRef.current = false;
+        lastBioAttemptEndedAtRef.current = Date.now();
         setTouchScanning(false);
       }
     },
@@ -90,26 +97,84 @@ export function LockScreen() {
   );
 
   useEffect(() => {
-    if (!inTauri || !biometricEnabled || hasAutoPromptedRef.current) return;
+    hasAutoPromptedRef.current = false;
+    if (!inTauri || !biometricEnabled) return;
 
-    const triggerOnce = () => {
-      if (hasAutoPromptedRef.current) return;
-      hasAutoPromptedRef.current = true;
-      void handleTouchId(true);
+    let cancelled = false;
+    let promptTimer: number | null = null;
+    const win = getCurrentWindow();
+
+    const maybeTrigger = async (delayMs: number) => {
+      if (
+        cancelled ||
+        hasAutoPromptedRef.current ||
+        touchScanningRef.current ||
+        Date.now() - lastBioAttemptEndedAtRef.current < 1500
+      ) {
+        return;
+      }
+      const [visible, focused] = await Promise.all([
+        win.isVisible().catch(() => false),
+        win.isFocused().catch(() => false),
+      ]);
+      if (cancelled || !visible || !focused || hasAutoPromptedRef.current || touchScanningRef.current) {
+        return;
+      }
+      if (promptTimer !== null) {
+        window.clearTimeout(promptTimer);
+      }
+      promptTimer = window.setTimeout(async () => {
+        promptTimer = null;
+        if (cancelled || hasAutoPromptedRef.current || touchScanningRef.current) return;
+        const [visNow, focusNow] = await Promise.all([
+          win.isVisible().catch(() => false),
+          win.isFocused().catch(() => false),
+        ]);
+        if (cancelled || !visNow || !focusNow || hasAutoPromptedRef.current || touchScanningRef.current) {
+          return;
+        }
+        hasAutoPromptedRef.current = true;
+        void handleTouchId(true);
+      }, delayMs);
     };
 
-    if (document.visibilityState === 'visible' && document.hasFocus()) {
-      const timer = window.setTimeout(triggerOnce, 220);
-      return () => window.clearTimeout(timer);
-    }
+    void maybeTrigger(220);
+
+    let unlistenFocus: (() => void) | null = null;
+    void win
+      .onFocusChanged(({ payload: focused }) => {
+        if (focused) {
+          void maybeTrigger(120);
+        }
+      })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenFocus = unlisten;
+        }
+      })
+      .catch(() => {});
+
+    const unlistenShown = tauriClient.onEvent('ui:window_shown', () => {
+      void maybeTrigger(150);
+    });
 
     const onWindowFocus = () => {
-      window.removeEventListener('focus', onWindowFocus);
-      triggerOnce();
+      void maybeTrigger(120);
     };
     window.addEventListener('focus', onWindowFocus);
-    return () => window.removeEventListener('focus', onWindowFocus);
-  }, [inTauri, biometricEnabled, handleTouchId]);
+
+    return () => {
+      cancelled = true;
+      if (promptTimer !== null) {
+        window.clearTimeout(promptTimer);
+      }
+      unlistenFocus?.();
+      unlistenShown();
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [inTauri, biometricEnabled, accountId, handleTouchId]);
 
   const initials = (displayName || email || 'K').slice(0, 2).toUpperCase();
   const hasQuickUnlock = biometricEnabled;

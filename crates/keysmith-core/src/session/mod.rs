@@ -42,7 +42,10 @@ use crate::protocol::{
     RegisterKeysRequest, RegisterRequest, SendDto, SendFileDto, VaultwardenClient,
 };
 use crate::search::score_search_query;
-use crate::ssh::{ssh_fingerprint_from_public, ssh_generate_ed25519, ssh_sign_ed25519};
+use crate::ssh::{
+    ssh_fingerprint_from_public, ssh_generate_ed25519, ssh_sign_ed25519, ssh_sign_openssh,
+    SshSignatureOutput,
+};
 use crate::storage::{
     new_device_identifier, Storage, StoredAccount, StoredCipher, StoredGeneratorHistory,
     StoredLocalAttachment, StoredSnapshot, StoredVault,
@@ -4231,6 +4234,15 @@ impl AppCore {
         ssh_sign_ed25519(private_key_openssh, data)
     }
 
+    pub fn ssh_sign_openssh(
+        &self,
+        private_key_openssh: &str,
+        data: &[u8],
+        flags: u32,
+    ) -> Result<SshSignatureOutput, CoreError> {
+        ssh_sign_openssh(private_key_openssh, data, flags)
+    }
+
     pub fn ssh_list_identities(&self) -> Result<Vec<SshIdentity>, CoreError> {
         let guard = self.read_state()?;
         let unlocked = guard
@@ -5599,6 +5611,11 @@ impl AppCore {
             .get("ssh_agent_enabled")
             .map(|s| s == "true")
             .unwrap_or(false);
+        let ssh_approval_policy = raw
+            .get("ssh_approval_policy")
+            .cloned()
+            .filter(|v| matches!(v.as_str(), "always" | "60s" | "until_lock"))
+            .unwrap_or_else(|| "60s".to_string());
         let snapshot_interval_days = raw
             .get("snapshot_interval_days")
             .and_then(|s| s.parse::<u32>().ok())
@@ -5628,6 +5645,7 @@ impl AppCore {
             disabled_autofill_domains,
             auto_copy_totp_on_fill,
             ssh_agent_enabled,
+            ssh_approval_policy,
             snapshot_interval_days,
             snapshot_keep_count,
             sync_mode,
@@ -5704,6 +5722,11 @@ impl AppCore {
         if let Some(v) = patch.ssh_agent_enabled {
             self.storage
                 .set_app_setting("ssh_agent_enabled", if v { "true" } else { "false" })?;
+        }
+        if let Some(policy) = patch.ssh_approval_policy {
+            if matches!(policy.as_str(), "always" | "60s" | "until_lock") {
+                self.storage.set_app_setting("ssh_approval_policy", &policy)?;
+            }
         }
         if let Some(days) = patch.snapshot_interval_days {
             self.storage

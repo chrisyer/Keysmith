@@ -829,6 +829,8 @@ pub struct AppSettings {
     pub auto_copy_totp_on_fill: bool,
     #[serde(default = "default_false_val")]
     pub ssh_agent_enabled: bool,
+    #[serde(default = "default_ssh_approval_policy")]
+    pub ssh_approval_policy: String,
     #[serde(default = "default_snapshot_interval")]
     pub snapshot_interval_days: u32,
     #[serde(default = "default_snapshot_keep")]
@@ -837,6 +839,10 @@ pub struct AppSettings {
     pub sync_mode: String,
     #[serde(default = "default_false_val")]
     pub macos_login_keychain_fallback: bool,
+}
+
+fn default_ssh_approval_policy() -> String {
+    "60s".to_string()
 }
 
 impl Default for AppSettings {
@@ -851,6 +857,7 @@ impl Default for AppSettings {
             disabled_autofill_domains: Vec::new(),
             auto_copy_totp_on_fill: true,
             ssh_agent_enabled: false,
+            ssh_approval_policy: "60s".to_string(),
             snapshot_interval_days: 1,
             snapshot_keep_count: 5,
             sync_mode: "auto".to_string(),
@@ -871,6 +878,7 @@ pub struct AppSettingsPatch {
     pub disabled_autofill_domains: Option<Vec<String>>,
     pub auto_copy_totp_on_fill: Option<bool>,
     pub ssh_agent_enabled: Option<bool>,
+    pub ssh_approval_policy: Option<String>,
     pub snapshot_interval_days: Option<u32>,
     pub snapshot_keep_count: Option<usize>,
     pub sync_mode: Option<String>,
@@ -886,6 +894,8 @@ pub struct SshAgentStatus {
     pub socket_path: String,
     pub ssh_config_path: String,
     pub ssh_config_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_config_conflict_agent: Option<String>,
     pub loaded_key_count: usize,
 }
 
