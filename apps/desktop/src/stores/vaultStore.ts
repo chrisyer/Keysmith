@@ -1,16 +1,23 @@
 import { create } from 'zustand';
-import { tauriClient } from '../services/tauriClient';
+import {
+  isLocalMode,
+  type LocalMergeConflictOptions,
+  type LocalSyncNowOptions,
+  tauriClient,
+} from '../services/tauriClient';
 import type {
   ItemDetail,
   ItemDraft,
   ItemFilter,
   ItemSummary,
+  LocalSyncResult,
   SendItem,
   SyncStatus,
   Vault,
   WatchtowerFlags,
   WatchtowerReport,
 } from '../types/domain';
+import { useSessionStore } from './sessionStore';
 
 export function countActiveSends(list: SendItem[]): number {
   const now = Date.now();
@@ -29,6 +36,8 @@ interface VaultStore {
   activeItemId: string | null;
   activeItem: ItemDetail | null;
   syncStatus: SyncStatus;
+  lastLocalSyncResult: LocalSyncResult | null;
+  conflictCopies: string[];
   watchtowerReport: WatchtowerReport | null;
   hibpScanning: boolean;
   totalCount: number;
@@ -55,7 +64,13 @@ interface VaultStore {
   deletePermanent: (id: string, filter: ItemFilter) => Promise<void>;
   toggleFavorite: (id: string, favorite: boolean, filter: ItemFilter) => Promise<void>;
   updateWatchtowerFlags: (id: string, flags: Partial<WatchtowerFlags>, filter: ItemFilter) => Promise<void>;
-  syncNow: (filter: ItemFilter) => Promise<void>;
+  syncNow: (filter: ItemFilter, options?: LocalSyncNowOptions) => Promise<LocalSyncResult | void>;
+  refreshConflictCopies: () => Promise<string[]>;
+  mergeLocalConflictCopies: (
+    paths: string[],
+    filter: ItemFilter,
+    options?: LocalMergeConflictOptions,
+  ) => Promise<LocalSyncResult>;
   runHibpScan: (filter: ItemFilter) => Promise<void>;
   createVault: (name: string, color: string) => Promise<Vault>;
   renameVault: (id: string, name: string) => Promise<void>;
@@ -77,6 +92,8 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
     lastSyncAt: new Date().toISOString(),
     signalrConnected: true,
   },
+  lastLocalSyncResult: null,
+  conflictCopies: [],
   watchtowerReport: null,
   hibpScanning: false,
   totalCount: 0,
@@ -89,13 +106,15 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
   tagCounts: [],
 
   refreshAll: async (filter) => {
-    const [vaults, items, stats, report, syncStatus, sends] = await Promise.all([
+    const localMode = isLocalMode(useSessionStore.getState());
+    const [vaults, items, stats, report, syncStatus, sends, conflictCopies] = await Promise.all([
       tauriClient.vaultList(),
       tauriClient.itemList(filter),
       tauriClient.itemGetAllStats(),
       tauriClient.watchtowerScan(false),
       tauriClient.syncGetStatus(),
-      tauriClient.sendList().catch(() => []),
+      localMode ? Promise.resolve([] as SendItem[]) : tauriClient.sendList().catch(() => [] as SendItem[]),
+      localMode ? tauriClient.localVaultListConflictCopies().catch(() => [] as string[]) : Promise.resolve([] as string[]),
     ]);
 
     const currentActiveId = get().activeItemId;
@@ -110,12 +129,13 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
       activeItem: nextDetail,
       watchtowerReport: report,
       syncStatus,
+      conflictCopies,
       totalCount: stats.totalCount,
       favoriteCount: stats.favoriteCount,
       archivedCount: stats.archivedCount ?? 0,
       passkeyCount: stats.passkeyCount,
       trashCount: stats.trashCount,
-      sendCount: countActiveSends(sends),
+      sendCount: localMode ? 0 : countActiveSends(sends),
       categoryCounts: stats.categoryCounts,
       tagCounts: stats.tagCounts,
     });
@@ -247,9 +267,40 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
     await get().refreshItems(filter);
   },
 
-  syncNow: async (filter) => {
+  syncNow: async (filter, options) => {
+    if (isLocalMode(useSessionStore.getState())) {
+      const res = await tauriClient.localVaultSyncNow(options);
+      set({
+        lastLocalSyncResult: res,
+        conflictCopies: res.conflictCopies,
+      });
+      await useSessionStore.getState().refreshSessionState();
+      await get().refreshAll(filter);
+      return res;
+    }
     await tauriClient.syncNow();
     await get().refreshAll(filter);
+  },
+
+  refreshConflictCopies: async () => {
+    if (!isLocalMode(useSessionStore.getState())) {
+      set({ conflictCopies: [] });
+      return [];
+    }
+    const copies = await tauriClient.localVaultListConflictCopies().catch(() => [] as string[]);
+    set({ conflictCopies: copies });
+    return copies;
+  },
+
+  mergeLocalConflictCopies: async (paths, filter, options) => {
+    const res = await tauriClient.localVaultMergeConflictCopies(paths, options);
+    set({
+      lastLocalSyncResult: res,
+      conflictCopies: res.conflictCopies,
+    });
+    await useSessionStore.getState().refreshSessionState();
+    await get().refreshAll(filter);
+    return res;
   },
 
   runHibpScan: async (filter) => {
@@ -296,6 +347,8 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
       items: [],
       activeItemId: null,
       activeItem: null,
+      lastLocalSyncResult: null,
+      conflictCopies: [],
       watchtowerReport: null,
       totalCount: 0,
       favoriteCount: 0,

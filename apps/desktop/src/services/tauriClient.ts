@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AccountMode,
   AccountSummary,
   AppSettings,
   AppSettingsPatch,
@@ -24,6 +25,13 @@ import type {
   ItemSummary,
   KdfConfig,
   LocalSnapshotInfo,
+  LocalSyncResult,
+  LocalVaultChangeCredentialsInput,
+  LocalVaultCreateInput,
+  LocalVaultErrorCode,
+  LocalVaultHeaderInfo,
+  LocalVaultOpenInput,
+  LocalVaultProfile,
   OrganizationInfo,
   PlatformCapabilities,
   SendCreateFileInput,
@@ -56,6 +64,82 @@ import { runWatchtowerAudit, sha1PrefixHex } from './watchtower';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export type ExtendedImportFormat = ImportFormat | 'kdbx';
+export type ExtendedExportFormat = ExportFormat | 'kdbx';
+
+export interface LocalSyncNowOptions {
+  remotePassword?: string;
+  remoteKeyFilePath?: string;
+  remoteKeyFileBytesBase64?: string;
+}
+
+export interface LocalMergeConflictOptions {
+  conflictPassword?: string;
+  conflictKeyFilePath?: string;
+  conflictKeyFileBytesBase64?: string;
+}
+
+export interface LocalItemHistoryEntry {
+  itemId: string;
+  savedAt: string;
+  reason: 'edit' | 'sync_conflict' | string;
+  deviceLabel: string;
+  item: ItemDetail;
+}
+
+/**
+ * Strictly checks session mode; never infer local mode from empty email or serverUrl.
+ */
+export function isLocalMode(
+  sessionOrMode?: { mode?: AccountMode } | AccountMode | null,
+): boolean {
+  if (!sessionOrMode) return false;
+  if (typeof sessionOrMode === 'string') return sessionOrMode === 'local';
+  return sessionOrMode.mode === 'local';
+}
+
+const LOCAL_VAULT_ERROR_CODES: readonly LocalVaultErrorCode[] = [
+  'KdbxDetected',
+  'UnsupportedMajorVersion',
+  'KdfLimitsExceeded',
+  'KeyFileRequired',
+  'InvalidCredentialsOrCorrupted',
+  'VaultIdMismatch',
+];
+
+export function extractLocalVaultErrorCode(err: unknown): LocalVaultErrorCode | null {
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string'
+          ? (err as { message: string }).message
+          : '';
+  for (const candidate of LOCAL_VAULT_ERROR_CODES) {
+    if (code === candidate || message.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function isCommandMissingError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && 'message' in err
+          ? String((err as { message?: unknown }).message ?? '')
+          : String(err ?? '');
+  return /command .+ not found|unknown command|not registered|not allowed/i.test(msg);
 }
 
 export class KeysmithIpcError extends Error {
@@ -149,18 +233,35 @@ export interface KeysmithClient {
   vaultDelete(id: string): Promise<void>;
   vaultSetTravelSafe(id: string, travelSafe: boolean): Promise<Vault>;
   vaultImport(
-    format: ImportFormat,
+    format: ExtendedImportFormat,
     data: string,
     isBase64: boolean,
     targetVaultId?: string | null,
     importPassphrase?: string,
   ): Promise<ImportSummary>;
   vaultExport(
-    format: ExportFormat,
+    format: ExtendedExportFormat,
     masterPassword: string,
     exportPassphrase?: string,
   ): Promise<ExportResult>;
   vaultExportEmergencyKit(): Promise<ExportResult>;
+
+  localVaultInspectHeader(path: string): Promise<LocalVaultHeaderInfo>;
+  localVaultCreate(input: LocalVaultCreateInput): Promise<SessionState>;
+  localVaultOpen(input: LocalVaultOpenInput): Promise<SessionState>;
+  localVaultUnlockBiometric(vaultId?: string, customReason?: string): Promise<SessionState>;
+  localVaultChangeCredentials(input: LocalVaultChangeCredentialsInput): Promise<SessionState>;
+  localVaultSyncNow(options?: LocalSyncNowOptions): Promise<LocalSyncResult>;
+  localVaultListConflictCopies(): Promise<string[]>;
+  localVaultMergeConflictCopies(
+    paths: string[],
+    options?: LocalMergeConflictOptions,
+  ): Promise<LocalSyncResult>;
+  localVaultSetTarget(path: string): Promise<SessionState>;
+  localVaultListProfiles(): Promise<LocalVaultProfile[]>;
+  localVaultRemoveProfile(vaultId: string): Promise<void>;
+  localVaultExportEmergencyKit(): Promise<ExportResult>;
+  localVaultGetItemHistory(itemId: string): Promise<LocalItemHistoryEntry[]>;
   snapshotList(): Promise<LocalSnapshotInfo[]>;
   snapshotCreate(): Promise<LocalSnapshotInfo>;
   snapshotRestore(snapshotId: string): Promise<ImportSummary>;
@@ -416,7 +517,7 @@ class KeysmithTauriClient implements KeysmithClient {
   }
 
   vaultImport(
-    format: ImportFormat,
+    format: ExtendedImportFormat,
     data: string,
     isBase64: boolean,
     targetVaultId?: string | null,
@@ -432,7 +533,7 @@ class KeysmithTauriClient implements KeysmithClient {
   }
 
   vaultExport(
-    format: ExportFormat,
+    format: ExtendedExportFormat,
     masterPassword: string,
     exportPassphrase?: string,
   ): Promise<ExportResult> {
@@ -445,6 +546,109 @@ class KeysmithTauriClient implements KeysmithClient {
 
   vaultExportEmergencyKit(): Promise<ExportResult> {
     return invokeCore<ExportResult>('vault_export_emergency_kit');
+  }
+
+  async localVaultInspectHeader(path: string): Promise<LocalVaultHeaderInfo> {
+    return invokeCore<LocalVaultHeaderInfo>('local_vault_inspect_header', { path });
+  }
+
+  async localVaultCreate(input: LocalVaultCreateInput): Promise<SessionState> {
+    return invokeCore<SessionState>('local_vault_create', { input });
+  }
+
+  async localVaultOpen(input: LocalVaultOpenInput): Promise<SessionState> {
+    return invokeCore<SessionState>('local_vault_open', { input });
+  }
+
+  async localVaultUnlockBiometric(vaultId?: string, customReason?: string): Promise<SessionState> {
+    try {
+      return await invokeCore<SessionState>('local_vault_unlock_biometric', {
+        vaultId: vaultId ?? null,
+        customReason: customReason ?? null,
+      });
+    } catch (err) {
+      if (isCommandMissingError(err)) {
+        return this.sessionUnlockBiometric();
+      }
+      throw err;
+    }
+  }
+
+  async localVaultChangeCredentials(
+    input: LocalVaultChangeCredentialsInput,
+  ): Promise<SessionState> {
+    return invokeCore<SessionState>('local_vault_change_credentials', { input });
+  }
+
+  async localVaultSyncNow(options?: LocalSyncNowOptions): Promise<LocalSyncResult> {
+    return invokeCore<LocalSyncResult>('local_vault_sync_now', {
+      remotePassword: options?.remotePassword ?? null,
+      remoteKeyFilePath: options?.remoteKeyFilePath ?? null,
+      remoteKeyFileBytesBase64: options?.remoteKeyFileBytesBase64 ?? null,
+    });
+  }
+
+  async localVaultListConflictCopies(): Promise<string[]> {
+    try {
+      return await invokeCore<string[]>('local_vault_list_conflict_copies');
+    } catch (err) {
+      if (isCommandMissingError(err)) return [];
+      throw err;
+    }
+  }
+
+  async localVaultMergeConflictCopies(
+    paths: string[],
+    options?: LocalMergeConflictOptions,
+  ): Promise<LocalSyncResult> {
+    return invokeCore<LocalSyncResult>('local_vault_merge_conflict_copies', {
+      paths,
+      conflictPassword: options?.conflictPassword ?? null,
+      conflictKeyFilePath: options?.conflictKeyFilePath ?? null,
+      conflictKeyFileBytesBase64: options?.conflictKeyFileBytesBase64 ?? null,
+    });
+  }
+
+  async localVaultSetTarget(path: string): Promise<SessionState> {
+    return invokeCore<SessionState>('local_vault_set_target', { path });
+  }
+
+  async localVaultListProfiles(): Promise<LocalVaultProfile[]> {
+    try {
+      return await invokeCore<LocalVaultProfile[]>('local_vault_list_profiles');
+    } catch (err) {
+      if (isCommandMissingError(err)) return [];
+      throw err;
+    }
+  }
+
+  async localVaultRemoveProfile(vaultId: string): Promise<void> {
+    try {
+      await invokeCore<void>('local_vault_remove_profile', { vaultId });
+    } catch (err) {
+      if (isCommandMissingError(err)) return;
+      throw err;
+    }
+  }
+
+  async localVaultExportEmergencyKit(): Promise<ExportResult> {
+    try {
+      return await invokeCore<ExportResult>('local_vault_export_emergency_kit');
+    } catch (err) {
+      if (isCommandMissingError(err)) {
+        return this.vaultExportEmergencyKit();
+      }
+      throw err;
+    }
+  }
+
+  async localVaultGetItemHistory(itemId: string): Promise<LocalItemHistoryEntry[]> {
+    try {
+      return await invokeCore<LocalItemHistoryEntry[]>('local_vault_get_item_history', { itemId });
+    } catch (err) {
+      if (isCommandMissingError(err)) return [];
+      throw err;
+    }
   }
 
   snapshotList(): Promise<LocalSnapshotInfo[]> {
@@ -862,6 +1066,20 @@ class KeysmithPrototypeClient implements KeysmithClient {
   private attachmentPayloads = new Map<string, AttachmentDownloadResult>();
   private largeTypePayload: LargeTypePayload | null = null;
   private demoMasterPassword = 'keysmith';
+  private demoLocalProfiles: LocalVaultProfile[] = [];
+  private demoLocalVaultCreds = new Map<
+    string,
+    {
+      masterPassword: string;
+      requiresKeyFile: boolean;
+      kdfIterations: number;
+      kdfMemoryMib: number;
+      kdfParallelism: number;
+      revision: number;
+      conflictCopies: string[];
+    }
+  >();
+  private demoLocalItemHistory = new Map<string, LocalItemHistoryEntry[]>();
   private hibpChecked = false;
   private hibpCheckedAt: string | undefined;
   private demoSshConfigured = false;
@@ -885,6 +1103,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
   private session: SessionState = {
     status: 'Unlocked',
     accountId: 'demo-account-1',
+    mode: 'cloud',
     email: 'cherry@example.com',
     displayName: 'Cherry Wang',
     serverUrl: 'http://localhost:8080',
@@ -1170,7 +1389,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
   }
 
   async vaultImport(
-    format: ImportFormat,
+    format: ExtendedImportFormat,
     data: string,
     _isBase64: boolean,
     targetVaultId?: string | null,
@@ -1231,6 +1450,8 @@ class KeysmithPrototypeClient implements KeysmithClient {
         });
         importedItems += 1;
       }
+    } else if (format === 'kdbx') {
+      warnings.push('Binary .kdbx parsing requires the desktop core runtime.');
     } else {
       warnings.push('Binary .1pux extraction is not supported in browser preview mode. Please import in the desktop app.');
     }
@@ -1239,7 +1460,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
   }
 
   async vaultExport(
-    format: ExportFormat,
+    format: ExtendedExportFormat,
     masterPassword: string,
     _exportPassphrase?: string,
   ): Promise<ExportResult> {
@@ -1263,6 +1484,12 @@ class KeysmithPrototypeClient implements KeysmithClient {
       }
       return { fileName: `keysmith-export-${stamp}.csv`, content: rows.join('\n') };
     }
+    if (format === 'kdbx') {
+      return {
+        fileName: `keysmith-export-${stamp}.kdbx`,
+        content: encodeBase64Utf8(JSON.stringify({ format: 'kdbx-demo', items: active })),
+      };
+    }
     return {
       fileName:
         format === 'keysmith_encrypted_json'
@@ -1278,6 +1505,321 @@ class KeysmithPrototypeClient implements KeysmithClient {
       fileName: `keysmith-emergency-kit-${stamp}.pdf`,
       content: btoa('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF'),
     };
+  }
+
+  async localVaultInspectHeader(path: string): Promise<LocalVaultHeaderInfo> {
+    const clean = path.trim();
+    if (!clean) throw new KeysmithIpcError('Path is required', { code: 'VALIDATION' });
+    if (clean.toLowerCase().endsWith('.kdbx')) {
+      throw new KeysmithIpcError('[KdbxDetected] KeePass (.kdbx) file detected. Use Import instead.', {
+        code: 'KdbxDetected',
+      });
+    }
+    const existing = this.demoLocalProfiles.find((p) => p.targetPath === clean);
+    const cred = existing ? this.demoLocalVaultCreds.get(existing.vaultId) : undefined;
+    return {
+      vaultId: existing?.vaultId ?? '7f3c2d8a4e114b908c5f22a1b4c8d9e0',
+      formatMajor: 1,
+      formatMinor: 0,
+      compression: 'gzip',
+      requiresKeyFile: cred?.requiresKeyFile ?? false,
+      kdfParams: {
+        algorithm: 'argon2id',
+        iterations: cred?.kdfIterations ?? 3,
+        memoryMib: cred?.kdfMemoryMib ?? 64,
+        parallelism: cred?.kdfParallelism ?? 4,
+        withinLimits: true,
+      },
+    };
+  }
+
+  async localVaultCreate(input: LocalVaultCreateInput): Promise<SessionState> {
+    const cleanPath = input.targetPath.trim();
+    const cleanName = input.name.trim() || 'Local Vault';
+    if (!cleanPath || !input.masterPassword) {
+      throw new KeysmithIpcError('Path and master password are required', { code: 'VALIDATION' });
+    }
+    const vaultId = makeId('lv').replace(/[^a-f0-9]/gi, '').padEnd(32, '0').slice(0, 32);
+    const now = new Date().toISOString();
+    const requiresKeyFile = Boolean(input.keyFilePath?.trim() || input.generateKeyFilePath?.trim());
+    this.demoMasterPassword = input.masterPassword;
+    this.demoLocalVaultCreds.set(vaultId, {
+      masterPassword: input.masterPassword,
+      requiresKeyFile,
+      kdfIterations: input.kdfIterations ?? 3,
+      kdfMemoryMib: input.kdfMemoryMib ?? 64,
+      kdfParallelism: input.kdfParallelism ?? 4,
+      revision: 1,
+      conflictCopies: [],
+    });
+    const profile: LocalVaultProfile = {
+      vaultId,
+      displayName: cleanName,
+      targetPath: cleanPath,
+      lastOpenedAt: now,
+      pendingPush: false,
+      biometricEnabled: false,
+      autoLockMinutes: 15,
+      clipboardClearSeconds: 30,
+    };
+    this.demoLocalProfiles = [profile, ...this.demoLocalProfiles.filter((p) => p.vaultId !== vaultId)];
+    this.session = {
+      ...this.session,
+      status: 'Unlocked',
+      accountId: `local:${vaultId}`,
+      mode: 'local',
+      email: '',
+      serverUrl: '',
+      displayName: cleanName,
+      faviconEnabled: false,
+      kdfType: 'Argon2id',
+      lastSyncAt: now,
+      local: {
+        vaultId,
+        displayName: cleanName,
+        targetPath: cleanPath,
+        requiresKeyFile,
+        revision: 1,
+        syncState: 'synced',
+        lastPushedAt: now,
+        conflictCopyCount: 0,
+        readOnlyHigherMinor: false,
+      },
+    };
+    this.emit('session:state_changed', { status: 'Unlocked', reason: 'local_create' });
+    return structuredClone(this.session);
+  }
+
+  async localVaultOpen(input: LocalVaultOpenInput): Promise<SessionState> {
+    const cleanPath = input.targetPath.trim();
+    if (!cleanPath) {
+      throw new KeysmithIpcError('Target path is required', { code: 'VALIDATION' });
+    }
+    if (cleanPath.toLowerCase().endsWith('.kdbx')) {
+      throw new KeysmithIpcError('[KdbxDetected] KeePass (.kdbx) file detected. Use Import instead.', {
+        code: 'KdbxDetected',
+      });
+    }
+    const existing = this.demoLocalProfiles.find((p) => p.targetPath === cleanPath);
+    const cred = existing ? this.demoLocalVaultCreds.get(existing.vaultId) : undefined;
+    if (cred?.requiresKeyFile && !input.keyFilePath?.trim() && !input.keyFileBytesBase64?.trim()) {
+      throw new KeysmithIpcError('[KeyFileRequired] Key file is required to unlock this vault', {
+        code: 'KeyFileRequired',
+      });
+    }
+    const expectedPw = cred?.masterPassword ?? this.demoMasterPassword;
+    if (input.masterPassword !== expectedPw) {
+      throw new KeysmithIpcError('[InvalidCredentialsOrCorrupted] Invalid master password or key file', {
+        code: 'InvalidCredentialsOrCorrupted',
+      });
+    }
+    const now = new Date().toISOString();
+    const vaultId = existing?.vaultId ?? '7f3c2d8a4e114b908c5f22a1b4c8d9e0';
+    const displayName = existing?.displayName ?? (cleanPath.split(/[/\\]/).pop()?.replace(/\.keysmith$/i, '') || 'Local Vault');
+    if (!existing) {
+      this.demoLocalProfiles = [
+        {
+          vaultId,
+          displayName,
+          targetPath: cleanPath,
+          lastOpenedAt: now,
+          pendingPush: false,
+          biometricEnabled: false,
+        },
+        ...this.demoLocalProfiles,
+      ];
+    } else {
+      existing.lastOpenedAt = now;
+    }
+    this.session = {
+      ...this.session,
+      status: 'Unlocked',
+      accountId: `local:${vaultId}`,
+      mode: 'local',
+      email: '',
+      serverUrl: '',
+      displayName,
+      faviconEnabled: false,
+      lastSyncAt: now,
+      local: {
+        vaultId,
+        displayName,
+        targetPath: cleanPath,
+        requiresKeyFile: cred?.requiresKeyFile ?? false,
+        revision: cred?.revision ?? 1,
+        syncState: 'synced',
+        lastPushedAt: now,
+        conflictCopyCount: cred?.conflictCopies.length ?? 0,
+        readOnlyHigherMinor: false,
+      },
+    };
+    this.emit('session:state_changed', { status: 'Unlocked', reason: 'local_open' });
+    return structuredClone(this.session);
+  }
+
+  async localVaultUnlockBiometric(vaultId?: string): Promise<SessionState> {
+    if (vaultId && this.session.local && this.session.local.vaultId !== vaultId) {
+      const found = this.demoLocalProfiles.find((p) => p.vaultId === vaultId);
+      if (found) {
+        this.session = {
+          ...this.session,
+          accountId: `local:${found.vaultId}`,
+          mode: 'local',
+          displayName: found.displayName,
+          email: '',
+          serverUrl: '',
+          local: {
+            vaultId: found.vaultId,
+            displayName: found.displayName,
+            targetPath: found.targetPath,
+            requiresKeyFile: false,
+            revision: 1,
+            syncState: 'synced',
+            conflictCopyCount: 0,
+            readOnlyHigherMinor: false,
+          },
+        };
+      }
+    }
+    this.session = { ...this.session, status: 'Unlocked' };
+    this.emit('session:state_changed', { status: 'Unlocked', reason: 'biometric' });
+    return structuredClone(this.session);
+  }
+
+  async localVaultChangeCredentials(
+    input: LocalVaultChangeCredentialsInput,
+  ): Promise<SessionState> {
+    if (input.oldMasterPassword !== this.demoMasterPassword) {
+      throw new KeysmithIpcError('[InvalidCredentialsOrCorrupted] Current master password is incorrect', {
+        code: 'InvalidCredentialsOrCorrupted',
+      });
+    }
+    this.demoMasterPassword = input.newMasterPassword;
+    if (this.session.local) {
+      const cred = this.demoLocalVaultCreds.get(this.session.local.vaultId);
+      const nextReqKey = Boolean(input.newKeyFilePath?.trim());
+      if (cred) {
+        cred.masterPassword = input.newMasterPassword;
+        cred.requiresKeyFile = nextReqKey;
+        cred.revision += 1;
+        if (input.kdfIterations) cred.kdfIterations = input.kdfIterations;
+        if (input.kdfMemoryMib) cred.kdfMemoryMib = input.kdfMemoryMib;
+        if (input.kdfParallelism) cred.kdfParallelism = input.kdfParallelism;
+      }
+      this.session.local = {
+        ...this.session.local,
+        requiresKeyFile: nextReqKey,
+        revision: (this.session.local.revision ?? 1) + 1,
+      };
+    }
+    return structuredClone(this.session);
+  }
+
+  async localVaultSyncNow(options?: LocalSyncNowOptions): Promise<LocalSyncResult> {
+    const now = new Date().toISOString();
+    const local = this.session.local;
+    const cred = local ? this.demoLocalVaultCreds.get(local.vaultId) : undefined;
+    if (local?.syncState === 'needs_password') {
+      if (!options?.remotePassword || options.remotePassword !== cred?.masterPassword) {
+        throw new KeysmithIpcError('[InvalidCredentialsOrCorrupted] Remote master password is required', {
+          code: 'InvalidCredentialsOrCorrupted',
+        });
+      }
+    }
+    const copies = cred?.conflictCopies ?? [];
+    const syncState = copies.length > 0 ? 'conflict_copies_found' : 'synced';
+    if (local) {
+      local.revision += 1;
+      local.syncState = syncState;
+      local.lastPushedAt = now;
+      local.conflictCopyCount = copies.length;
+    }
+    this.session.lastSyncAt = now;
+    return {
+      merged: false,
+      conflictCount: 0,
+      conflictCopies: [...copies],
+      revision: local?.revision ?? 1,
+      syncState,
+    };
+  }
+
+  async localVaultListConflictCopies(): Promise<string[]> {
+    const local = this.session.local;
+    const cred = local ? this.demoLocalVaultCreds.get(local.vaultId) : undefined;
+    return [...(cred?.conflictCopies ?? [])];
+  }
+
+  async localVaultMergeConflictCopies(
+    paths: string[],
+    _options?: LocalMergeConflictOptions,
+  ): Promise<LocalSyncResult> {
+    const now = new Date().toISOString();
+    const local = this.session.local;
+    const cred = local ? this.demoLocalVaultCreds.get(local.vaultId) : undefined;
+    if (cred) {
+      cred.conflictCopies = cred.conflictCopies.filter((p) => !paths.includes(p));
+      cred.revision += 1;
+    }
+    if (local) {
+      local.revision += 1;
+      local.syncState = cred && cred.conflictCopies.length > 0 ? 'conflict_copies_found' : 'synced';
+      local.lastPushedAt = now;
+      local.conflictCopyCount = cred?.conflictCopies.length ?? 0;
+    }
+    this.emit('sync:data_changed', { vaultChanged: false, updatedItemIds: [], deletedItemIds: [] });
+    return {
+      merged: paths.length > 0,
+      conflictCount: 0,
+      conflictCopies: cred ? [...cred.conflictCopies] : [],
+      revision: local?.revision ?? 1,
+      syncState: local?.syncState ?? 'synced',
+    };
+  }
+
+  async localVaultSetTarget(path: string): Promise<SessionState> {
+    const clean = path.trim();
+    if (!clean) throw new KeysmithIpcError('Target path is required', { code: 'VALIDATION' });
+    if (this.session.local) {
+      this.session.local = {
+        ...this.session.local,
+        targetPath: clean,
+        syncState: 'synced',
+        lastPushedAt: new Date().toISOString(),
+      };
+      const prof = this.demoLocalProfiles.find((p) => p.vaultId === this.session.local?.vaultId);
+      if (prof) prof.targetPath = clean;
+    }
+    return structuredClone(this.session);
+  }
+
+  async localVaultListProfiles(): Promise<LocalVaultProfile[]> {
+    return structuredClone(this.demoLocalProfiles);
+  }
+
+  async localVaultRemoveProfile(vaultId: string): Promise<void> {
+    this.demoLocalProfiles = this.demoLocalProfiles.filter((p) => p.vaultId !== vaultId);
+    if (this.session.mode === 'local' && this.session.local?.vaultId === vaultId) {
+      this.session = {
+        ...this.session,
+        status: 'Unauthenticated',
+        mode: 'cloud',
+        local: undefined,
+      };
+      this.emit('session:state_changed', { status: 'Unauthenticated', reason: 'profile_removed' });
+    }
+  }
+
+  async localVaultExportEmergencyKit(): Promise<ExportResult> {
+    const stamp = new Date().toISOString().slice(0, 10);
+    return {
+      fileName: `keysmith-local-emergency-kit-${stamp}.pdf`,
+      content: btoa('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF'),
+    };
+  }
+
+  async localVaultGetItemHistory(itemId: string): Promise<LocalItemHistoryEntry[]> {
+    return structuredClone(this.demoLocalItemHistory.get(itemId) ?? []);
   }
 
   async snapshotList(): Promise<LocalSnapshotInfo[]> {
