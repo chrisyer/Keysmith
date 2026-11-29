@@ -228,12 +228,12 @@ private struct ClipboardTabAccessoryModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
             content.tabViewBottomAccessory(isEnabled: store.clipboardActive) {
-                ClipboardAccessoryBar(store: store)
+                ClipboardAccessoryBar(store: store, isEmbeddedInTabAccessory: true)
             }
         } else {
             content.tabViewBottomAccessory {
                 if store.clipboardActive {
-                    ClipboardAccessoryBar(store: store)
+                    ClipboardAccessoryBar(store: store, isEmbeddedInTabAccessory: true)
                 }
             }
         }

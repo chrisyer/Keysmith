@@ -48,23 +48,25 @@ public struct RootContentView: View {
 
             if let toast = store.toastMessage {
                 VStack {
+                    let toastLabel = Text(toast)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+
                     Group {
                         if store.session.vibrancyEnabled {
-                            Text(toast)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
+                            toastLabel
                                 .glassEffect(.regular, in: .capsule)
                         } else {
-                            Text(toast)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
+                            toastLabel
                                 .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                                 .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                         }
                     }
-                    .padding(.top, 10)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 60)
                     Spacer()
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))

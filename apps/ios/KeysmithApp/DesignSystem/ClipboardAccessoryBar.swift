@@ -4,13 +4,15 @@ import SwiftUI
 /// when a sensitive secret has been copied to the local-only pasteboard.
 public struct ClipboardAccessoryBar: View {
     public let store: KeysmithStore
+    public let isEmbeddedInTabAccessory: Bool
 
-    public init(store: KeysmithStore) {
+    public init(store: KeysmithStore, isEmbeddedInTabAccessory: Bool = false) {
         self.store = store
+        self.isEmbeddedInTabAccessory = isEmbeddedInTabAccessory
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
+        let row = HStack(spacing: 10) {
             Circle()
                 .fill(KeysmithColors.success)
                 .frame(width: 8, height: 8)
@@ -44,9 +46,17 @@ public struct ClipboardAccessoryBar: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .modifier(VibrancyCapsuleModifier(vibrancyEnabled: store.session.vibrancyEnabled))
+
+        if isEmbeddedInTabAccessory {
+            row
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity)
+        } else {
+            row
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .modifier(VibrancyCapsuleModifier(vibrancyEnabled: store.session.vibrancyEnabled))
+        }
     }
 
     private var statusText: String {
