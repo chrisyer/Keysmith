@@ -17,7 +17,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AlphabetIndexBar } from '../../components/AlphabetIndexBar';
 import { ItemIconBadge } from '../../components/ItemIconBadge';
 import { isCustomWindowChrome } from '../../components/WindowChrome';
 import { useI18n } from '../../i18n';
@@ -26,6 +27,7 @@ import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
 import type { SortBy, WatchtowerIssueType } from '../../types/domain';
+import { type AlphabetLetter, buildAlphabetIndex } from '../../utils/alphabetIndex';
 import { formatShortcutMac } from '../../utils/shortcuts';
 
 const SORT_OPTION_IDS: SortBy[] = ['title_asc', 'title_desc', 'updated_desc', 'created_desc'];
@@ -87,28 +89,39 @@ export function ItemList({ searchInputRef }: ItemListProps) {
     setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [items]);
 
+  const indexed = useMemo(
+    () => buildAlphabetIndex(items, sortBy, searchQuery.trim().length > 0),
+    [items, sortBy, searchQuery],
+  );
+
   const virtualizer = useVirtualizer({
-    count: items.length,
+    count: indexed.rows.length,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 66,
+    estimateSize: (index) => (indexed.rows[index]?.kind === 'header' ? 28 : 66),
     overscan: 8,
   });
 
+  useEffect(() => {
+    virtualizer.measure();
+  }, [indexed.rows, virtualizer]);
+
   const handleListKeyDown = (e: React.KeyboardEvent) => {
-    if (items.length === 0) return;
+    const orderedItems = indexed.orderedItems;
+    if (orderedItems.length === 0) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      const currentIdx = items.findIndex((i) => i.id === activeItemId);
+      const currentIdx = orderedItems.findIndex((i) => i.id === activeItemId);
       const nextIdx =
         e.key === 'ArrowDown'
-          ? Math.min(items.length - 1, currentIdx + 1)
+          ? Math.min(orderedItems.length - 1, currentIdx + 1)
           : Math.max(0, currentIdx <= 0 ? 0 : currentIdx - 1);
-      const target = items[nextIdx];
+      const target = orderedItems[nextIdx];
       if (target) {
         runOrConfirmDiscard(() => {
           stopEditing();
           void selectItem(target.id);
-          virtualizer.scrollToIndex(nextIdx, { align: 'auto' });
+          const rowIdx = indexed.itemIdToRowIndex[target.id] ?? nextIdx;
+          virtualizer.scrollToIndex(rowIdx, { align: 'auto' });
         });
       }
     }
@@ -124,7 +137,7 @@ export function ItemList({ searchInputRef }: ItemListProps) {
     if (e.shiftKey && lastClickedIdx !== null) {
       const start = Math.min(lastClickedIdx, idx);
       const end = Math.max(lastClickedIdx, idx);
-      const rangeIds = items.slice(start, end + 1).map((it) => it.id);
+      const rangeIds = indexed.orderedItems.slice(start, end + 1).map((it) => it.id);
       setSelectedIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
       setMultiSelectMode(true);
       return;
@@ -441,45 +454,68 @@ export function ItemList({ searchInputRef }: ItemListProps) {
       </div>
 
       {/* Virtualized List */}
-      <div
-        ref={scrollContainerRef}
-        className={`flex-1 overflow-y-auto ks-scroll px-2 py-2 ${showBatchBar ? 'pb-24' : ''}`}
-        tabIndex={0}
-      >
-        {items.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
-            <Search size={26} className="text-[var(--text-muted)] mb-2 opacity-60" />
-            <p className="text-xs font-medium text-[var(--text-secondary)]">{dict.list.emptyTitle}</p>
-            <p className="text-[11px] text-[var(--text-muted)] mt-1">{dict.list.emptyHint}</p>
-          </div>
-        ) : (
-          <div
-            style={{
-              height: `${virtualizer.getTotalSize()}px`,
-              width: '100%',
-              position: 'relative',
-            }}
-          >
-            {virtualizer.getVirtualItems().map((vRow) => {
-              const item = items[vRow.index];
-              const isSelected = item.id === activeItemId;
-              const isChecked = selectedIds.includes(item.id);
-              return (
-                <div
-                  key={item.id}
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    width: '100%',
-                    height: `${vRow.size}px`,
-                    transform: `translateY(${vRow.start}px)`,
-                  }}
-                  className="py-0.5"
-                >
-                  <button
-                    type="button"
-                    onClick={(e) => handleItemClick(vRow.index, item.id, e)}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollContainerRef}
+          className={`flex-1 overflow-y-auto ks-scroll px-2 py-2 ${indexed.showIndexBar ? 'pr-7' : ''} ${showBatchBar ? 'pb-24' : ''}`}
+          tabIndex={0}
+        >
+          {indexed.orderedItems.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
+              <Search size={26} className="text-[var(--text-muted)] mb-2 opacity-60" />
+              <p className="text-xs font-medium text-[var(--text-secondary)]">{dict.list.emptyTitle}</p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-1">{dict.list.emptyHint}</p>
+            </div>
+          ) : (
+            <div
+              style={{
+                height: `${virtualizer.getTotalSize()}px`,
+                width: '100%',
+                position: 'relative',
+              }}
+            >
+              {virtualizer.getVirtualItems().map((vRow) => {
+                const row = indexed.rows[vRow.index];
+                if (!row) return null;
+
+                if (row.kind === 'header') {
+                  return (
+                    <div
+                      key={`header-${row.letter}`}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className="px-2.5 flex items-center text-[11px] font-semibold tracking-wider text-[var(--text-muted)] uppercase select-none"
+                    >
+                      {row.letter}
+                    </div>
+                  );
+                }
+
+                const item = row.item;
+                const isSelected = item.id === activeItemId;
+                const isChecked = selectedIds.includes(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      height: `${vRow.size}px`,
+                      transform: `translateY(${vRow.start}px)`,
+                    }}
+                    className="py-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => handleItemClick(row.itemIndex, item.id, e)}
                     className={`w-full h-full px-2.5 rounded-xl flex items-center gap-2.5 text-left transition-colors cursor-pointer ${
                       isChecked
                         ? 'bg-[var(--bg-selected)] ring-1 ring-[var(--accent-primary)]/50'
@@ -546,8 +582,30 @@ export function ItemList({ searchInputRef }: ItemListProps) {
                 </div>
               );
             })}
-          </div>
-        )}
+            </div>
+          )}
+        </div>
+
+        {indexed.showIndexBar && (() => {
+          const virtualItems = virtualizer.getVirtualItems();
+          const scrollTop = virtualizer.scrollOffset ?? 0;
+          const firstVisible = virtualItems.find((v) => v.end > scrollTop) ?? virtualItems[0];
+          const activeLetter: AlphabetLetter | null = firstVisible
+            ? (indexed.rows[firstVisible.index]?.letter ?? indexed.letters[0] ?? null)
+            : (indexed.letters[0] ?? null);
+          return (
+            <AlphabetIndexBar
+              letters={indexed.letters}
+              activeLetter={activeLetter}
+              onSelectLetter={(letter) => {
+                const targetRow = indexed.letterToRowIndex[letter];
+                if (targetRow !== undefined) {
+                  virtualizer.scrollToIndex(targetRow, { align: 'start' });
+                }
+              }}
+            />
+          );
+        })()}
       </div>
 
       {/* Floating Batch Toolbar */}
@@ -560,7 +618,7 @@ export function ItemList({ searchInputRef }: ItemListProps) {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setSelectedIds(items.map((i) => i.id))}
+                onClick={() => setSelectedIds(indexed.orderedItems.map((i) => i.id))}
                 className="text-[var(--accent-primary)] hover:underline cursor-pointer"
               >
                 {dict.list.selectAll}
