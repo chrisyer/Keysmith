@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { readStoredLanguage, writeStoredLanguage } from '../i18n';
-import { isTauriRuntime, tauriClient } from '../services/tauriClient';
+import { isTauriRuntime, type ExtendedImportFormat, tauriClient } from '../services/tauriClient';
 import type {
   ItemCategory,
   ItemFilter,
@@ -50,6 +50,11 @@ export interface VaultModalState {
   initialName?: string;
 }
 
+export interface PendingLocalAuthTarget {
+  kind: 'open_local' | 'create_local' | 'kdbx_import';
+  path?: string;
+}
+
 interface UiStore {
   activeVaultId: string | null;
   activeView: SidebarView;
@@ -79,6 +84,11 @@ interface UiStore {
   generatorOpen: boolean;
   vaultModal: VaultModalState | null;
   sendPrefill: SendPrefillDraft | null;
+  conflictCopiesModalOpen: boolean;
+  needsPasswordModalOpen: boolean;
+  emergencyKitPromptOpen: boolean;
+  pendingImportFormat: ExtendedImportFormat | null;
+  pendingLocalAuthTarget: PendingLocalAuthTarget | null;
 
   toast: ToastMessage | null;
   clipboardCountdown: { label: string; remainingSeconds: number; totalSeconds: number } | null;
@@ -125,6 +135,11 @@ interface UiStore {
   setVaultModal: (modal: VaultModalState | null) => void;
   openSendWithPrefill: (prefill: SendPrefillDraft) => void;
   clearSendPrefill: () => void;
+  setConflictCopiesModalOpen: (open: boolean) => void;
+  setNeedsPasswordModalOpen: (open: boolean) => void;
+  setEmergencyKitPromptOpen: (open: boolean) => void;
+  setPendingImportFormat: (fmt: ExtendedImportFormat | null) => void;
+  setPendingLocalAuthTarget: (target: PendingLocalAuthTarget | null) => void;
 
   showToast: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: () => void;
@@ -198,6 +213,11 @@ export const useUiStore = create<UiStore>((set, get) => ({
   generatorOpen: false,
   vaultModal: null,
   sendPrefill: null,
+  conflictCopiesModalOpen: false,
+  needsPasswordModalOpen: false,
+  emergencyKitPromptOpen: false,
+  pendingImportFormat: null,
+  pendingLocalAuthTarget: null,
 
   toast: null,
   clipboardCountdown: null,
@@ -519,6 +539,11 @@ export const useUiStore = create<UiStore>((set, get) => ({
       sendPrefill,
     }),
   clearSendPrefill: () => set({ sendPrefill: null }),
+  setConflictCopiesModalOpen: (conflictCopiesModalOpen) => set({ conflictCopiesModalOpen }),
+  setNeedsPasswordModalOpen: (needsPasswordModalOpen) => set({ needsPasswordModalOpen }),
+  setEmergencyKitPromptOpen: (emergencyKitPromptOpen) => set({ emergencyKitPromptOpen }),
+  setPendingImportFormat: (pendingImportFormat) => set({ pendingImportFormat }),
+  setPendingLocalAuthTarget: (pendingLocalAuthTarget) => set({ pendingLocalAuthTarget }),
 
   showToast: (toast) => set({ toast: { ...toast, id: String(Date.now()) } }),
   dismissToast: () => set({ toast: null }),
@@ -542,6 +567,9 @@ export const useUiStore = create<UiStore>((set, get) => ({
       settingsOpen: false,
       vaultModal: null,
       sendPrefill: null,
+      conflictCopiesModalOpen: false,
+      needsPasswordModalOpen: false,
+      emergencyKitPromptOpen: false,
       repromptVerifiedIds: {},
     }),
 }));

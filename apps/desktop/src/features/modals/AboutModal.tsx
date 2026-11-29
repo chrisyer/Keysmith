@@ -2,7 +2,8 @@ import { CheckCircle2, ExternalLink, Globe, KeyRound, Layers, RefreshCw, Shield,
 import { useCallback, useEffect, useState } from 'react';
 import { ModalDialog } from '../../components/ModalDialog';
 import { useI18n } from '../../i18n';
-import { tauriClient } from '../../services/tauriClient';
+import { isLocalMode, tauriClient } from '../../services/tauriClient';
+import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import type { AppUpdateInfo } from '../../types/domain';
 import { openExternalUrl } from '../../utils/opener';
@@ -18,6 +19,8 @@ interface AboutContentProps {
 
 export function AboutContent({ autoCheckUpdate = false }: AboutContentProps) {
   const { dict, fmt } = useI18n();
+  const mode = useSessionStore((s) => s.mode);
+  const localMode = isLocalMode(mode);
   const showToast = useUiStore((s) => s.showToast);
 
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -107,7 +110,7 @@ export function AboutContent({ autoCheckUpdate = false }: AboutContentProps) {
           <span className="text-[var(--text-secondary)]">{dict.about.protocolLabel}</span>
           <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)] font-medium">
             <Shield size={12} className="text-[var(--text-muted)]" />
-            Bitwarden / Vaultwarden
+            {localMode ? 'keysmith.local.v1 (KSL1)' : 'Bitwarden / Vaultwarden'}
           </span>
         </div>
 

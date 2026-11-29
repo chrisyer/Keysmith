@@ -17,6 +17,11 @@ import { ItemEditorPane } from './features/detail/ItemEditorPane';
 import { ItemList } from './features/list/ItemList';
 import { GeneratorModal } from './features/modals/GeneratorModal';
 import { AboutModal } from './features/modals/AboutModal';
+import {
+  ConflictCopiesModal,
+  EmergencyKitPromptModal,
+  NeedsPasswordModal,
+} from './features/modals/LocalSyncModals';
 import { NewItemModal } from './features/modals/NewItemModal';
 import { QuickAccessModal } from './features/modals/QuickAccessModal';
 import { VaultModal } from './features/modals/VaultModal';
@@ -24,7 +29,7 @@ import { Sidebar } from './features/sidebar/Sidebar';
 import { useActivityTracker } from './hooks/useActivityTracker';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { getDictionary, resolveLocale, useI18n } from './i18n';
-import { isTauriRuntime, tauriClient } from './services/tauriClient';
+import { isLocalMode, isTauriRuntime, tauriClient } from './services/tauriClient';
 import { createEmptyDraft } from './services/templates';
 import { useSessionStore } from './stores/sessionStore';
 import { useUiStore } from './stores/uiStore';
@@ -57,6 +62,8 @@ function MainWorkspaceApp() {
   const { dict, locale } = useI18n();
 
   const authStatus = useSessionStore((s) => s.status);
+  const mode = useSessionStore((s) => s.mode);
+  const localMode = isLocalMode(mode);
   const addingAccount = useSessionStore((s) => s.addingAccount);
   const initialized = useSessionStore((s) => s.initialized);
   const initError = useSessionStore((s) => s.initError);
@@ -212,7 +219,12 @@ function MainWorkspaceApp() {
     });
 
     const unsubSyncVault = tauriClient.onEvent('ui:sync_vault', () => {
-      if (useSessionStore.getState().status !== 'Unlocked') return;
+      const s = useSessionStore.getState();
+      if (s.status !== 'Unlocked') return;
+      if (isLocalMode(s) && s.local?.syncState === 'needs_password') {
+        useUiStore.getState().setNeedsPasswordModalOpen(true);
+        return;
+      }
       const currentDict = getDictionary(resolveLocale(useUiStore.getState().languageMode));
       void useVaultStore.getState().syncNow(useUiStore.getState().getFilter());
       showToast({
@@ -430,7 +442,7 @@ function MainWorkspaceApp() {
         onResize={(dx) => setSidebarWidth(sidebarWidth + dx)}
       />
 
-      {activeView === 'send' ? (
+      {activeView === 'send' && !localMode ? (
         <Suspense fallback={<div className="flex-1 bg-[var(--bg-detail)]" />}>
           <SendWorkspace />
         </Suspense>
@@ -504,6 +516,9 @@ function MainWorkspaceApp() {
         <SettingsModal />
       </Suspense>
       <VaultModal />
+      <ConflictCopiesModal />
+      <NeedsPasswordModal />
+      <EmergencyKitPromptModal />
       <AboutModal />
       <ToastRegion />
     </div>
