@@ -1023,18 +1023,24 @@ export function AuthScreen() {
             )}
 
             {/* Primary 2-Tab Mode Selector: Local Vault | Vaultwarden Cloud */}
-            <div className="mt-4 grid grid-cols-2 gap-0.5 p-0.5 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]">
+            <div
+              role="tablist"
+              aria-label={dict.localVault.modeLocal}
+              className="mt-4 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]"
+            >
               <button
                 type="button"
+                role="tab"
+                aria-selected={topMode === 'local'}
                 onClick={() => {
                   setTopMode('local');
                   setError(null);
                   setKdbxDetected(false);
                 }}
-                className={`py-2 px-2 rounded-md text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                className={`py-2 px-2.5 rounded-lg text-[12.5px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                   topMode === 'local'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
+                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
                 }`}
               >
                 <HardDrive size={13} className="shrink-0" />
@@ -1042,39 +1048,32 @@ export function AuthScreen() {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={topMode === 'cloud'}
                 onClick={() => {
                   setTopMode('cloud');
                   setError(null);
                   setKdbxDetected(false);
                 }}
-                className={`py-2 px-2 rounded-md text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                className={`py-2 px-2.5 rounded-lg text-[12.5px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                   topMode === 'cloud'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
+                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
                 }`}
               >
                 <Cloud size={13} className="shrink-0" />
                 <span className="truncate">{dict.localVault.modeCloud}</span>
               </button>
             </div>
+          </div>
 
-            {topMode === 'local' && (
-              <div className="mt-2.5 grid grid-cols-2 p-0.5 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLocalTab('open');
-                    setError(null);
-                  }}
-                  className={`py-1.5 px-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    localTab === 'open'
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <FolderOpen size={12} className="shrink-0" />
-                  <span className="truncate">{dict.localVault.subOpenLocal}</span>
-                </button>
+          {/* Open Existing .keysmith File Form */}
+          {topMode === 'local' && localTab === 'open' && (
+            <form onSubmit={(e) => void handleOpenLocalSubmit(e)} className="p-6 flex flex-col gap-3.5">
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  {dict.localVault.subOpenLocal}
+                </h2>
                 <button
                   type="button"
                   onClick={() => {
@@ -1082,61 +1081,12 @@ export function AuthScreen() {
                     setError(null);
                     setKdbxDetected(false);
                   }}
-                  className={`py-1.5 px-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    localTab === 'create'
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer shrink-0"
                 >
-                  <Plus size={12} className="shrink-0" />
-                  <span className="truncate">{dict.localVault.subCreateLocal}</span>
+                  <Plus size={13} />
+                  <span>{dict.localVault.subCreateLocal}</span>
                 </button>
               </div>
-            )}
-
-            {topMode === 'cloud' &&
-              (registrationDisabled ? (
-                <div className="mt-2.5 px-3 py-2 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] flex items-center justify-between text-[13px]">
-                  <span className="font-medium text-[var(--text-primary)]">{dict.auth.loginTab}</span>
-                  <span className="text-xs text-[var(--text-muted)]">{dict.auth.regDisabledNotice}</span>
-                </div>
-              ) : (
-                <div className="mt-2.5 grid grid-cols-2 p-0.5 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTab('login');
-                      setError(null);
-                    }}
-                    className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                      tab === 'login'
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {dict.auth.loginTab}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTab('register');
-                      setError(null);
-                    }}
-                    className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                      tab === 'register'
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {dict.auth.registerTab}
-                  </button>
-                </div>
-              ))}
-          </div>
-
-          {/* Open Existing .keysmith File Form */}
-          {topMode === 'local' && localTab === 'open' && (
-            <form onSubmit={(e) => void handleOpenLocalSubmit(e)} className="p-6 flex flex-col gap-3.5">
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label
@@ -1373,6 +1323,22 @@ export function AuthScreen() {
           {/* Create Local Vault Form */}
           {topMode === 'local' && localTab === 'create' && (
             <form onSubmit={(e) => void handleCreateLocalSubmit(e)} className="p-6 flex flex-col gap-3.5">
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  {dict.localVault.subCreateLocal}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalTab('open');
+                    setError(null);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer shrink-0"
+                >
+                  <FolderOpen size={13} />
+                  <span>{dict.localVault.subOpenLocal}</span>
+                </button>
+              </div>
               <div>
                 <label
                   htmlFor="local-create-name"
@@ -1870,6 +1836,25 @@ export function AuthScreen() {
           {/* Cloud Vaultwarden Form */}
           {topMode === 'cloud' && (
             <form onSubmit={(e) => void handleCloudSubmit(e)} className="p-6 flex flex-col gap-3.5">
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  {tab === 'login' ? dict.auth.loginTab : dict.auth.registerTab}
+                </h2>
+                {registrationDisabled ? (
+                  <span className="text-xs text-[var(--text-muted)]">{dict.auth.regDisabledNotice}</span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab(tab === 'login' ? 'register' : 'login');
+                      setError(null);
+                    }}
+                    className="text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer shrink-0"
+                  >
+                    {tab === 'login' ? dict.auth.registerTab : dict.auth.loginTab}
+                  </button>
+                )}
+              </div>
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label htmlFor="auth-server" className="text-[13px] font-medium text-[var(--text-secondary)]">
