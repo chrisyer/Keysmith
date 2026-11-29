@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use tokio::sync::Mutex as AsyncMutex;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
 use crate::crypto::KdfConfig;
 use crate::domain::{
     AccountMode, AccountProfileResponse, AccountSummary, AppSettings, AppSettingsPatch,
@@ -33,7 +35,9 @@ use crate::watchtower::check_hibp_breached_sha1_hashes;
 
 use backend::{CoreState, LocalSessionPrefs};
 use cloud_backend::{build_session_state, default_unauthenticated_session_state, load_app_settings, CloudBackend};
-use local_backend::{build_local_session_state, LocalBackend};
+use local_backend::{
+    build_local_session_state, build_locked_local_state_for_profile, LocalBackend,
+};
 
 pub fn localized_biometric_reason(lang: &str, kind: &str) -> &'static str {
     let norm = lang.trim();
@@ -148,6 +152,86 @@ pub fn format_ssh_unlock_reason(lang: &str, client_process: Option<&str>) -> Str
     }
 }
 
+const MAX_IMPORT_KEY_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_IMPORT_KDBX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn resolve_import_inputs(
+    format: &str,
+    data: &str,
+    is_base64: bool,
+    import_key_file_path: Option<&str>,
+    import_key_file_bytes_base64: Option<&str>,
+    source_file_path: Option<&str>,
+) -> Result<(String, bool, Option<Vec<u8>>), CoreError> {
+    let kf_bytes = if let Some(b64) = import_key_file_bytes_base64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = b64
+            .split_once("base64,")
+            .map(|(_, rest)| rest)
+            .unwrap_or(b64);
+        let decoded = B64
+            .decode(clean)
+            .map_err(|e| CoreError::Validation(format!("导入密钥文件 Base64 解码失败: {e}")))?;
+        if decoded.len() as u64 > MAX_IMPORT_KEY_FILE_BYTES {
+            return Err(CoreError::Validation(
+                "导入密钥文件超过 10 MiB 大小限制".to_string(),
+            ));
+        }
+        Some(decoded)
+    } else if let Some(path_str) = import_key_file_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = std::path::Path::new(path_str);
+        let meta = std::fs::metadata(path).map_err(|e| {
+            CoreError::Validation(format!("无法读取导入密钥文件 ({}): {e}", path.display()))
+        })?;
+        if meta.len() > MAX_IMPORT_KEY_FILE_BYTES {
+            return Err(CoreError::Validation(
+                "导入密钥文件超过 10 MiB 大小限制".to_string(),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| {
+            CoreError::Validation(format!("读取导入密钥文件失败 ({}): {e}", path.display()))
+        })?;
+        Some(bytes)
+    } else {
+        None
+    };
+
+    if let Some(src_str) = source_file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if !format.trim().eq_ignore_ascii_case("kdbx") {
+            return Err(CoreError::Validation(
+                "仅 KeePass (.kdbx) 导入支持按本地源路径直接读取".to_string(),
+            ));
+        }
+        if data.trim().is_empty() {
+            let src_path = std::path::Path::new(src_str);
+            let meta = std::fs::metadata(src_path).map_err(|e| {
+                CoreError::Validation(format!("无法访问 .kdbx 文件 ({}): {e}", src_path.display()))
+            })?;
+            if meta.len() > MAX_IMPORT_KDBX_SOURCE_BYTES {
+                return Err(CoreError::Validation(
+                    ".kdbx 文件超过 64 MiB 导入限制".to_string(),
+                ));
+            }
+            let bytes = std::fs::read(src_path).map_err(|e| {
+                CoreError::Validation(format!("读取 .kdbx 文件失败 ({}): {e}", src_path.display()))
+            })?;
+            if !crate::importers::is_kdbx_bytes(&bytes) {
+                return Err(CoreError::Validation(
+                    "目标文件不是有效的 KeePass (.kdbx) 数据库（魔数不匹配）".to_string(),
+                ));
+            }
+            return Ok((B64.encode(&bytes), true, kf_bytes));
+        }
+    }
+
+    Ok((data.to_string(), is_base64, kf_bytes))
+}
+
 /// Primary zero-knowledge engine facade exposed to desktop/mobile/CLI shells.
 pub struct AppCore {
     storage: Storage,
@@ -214,25 +298,68 @@ impl AppCore {
                 crate::domain::codec::new_uuid()
             ))
         });
+        let local_coordinator: Arc<dyn LocalFileCoordinator> = Arc::new(StdFileCoordinator);
 
-        let state = Arc::new(RwLock::new(CoreState {
-            mode: AccountMode::Cloud,
-            account,
-            local_info: None,
-            local_prefs: LocalSessionPrefs::default(),
-            local_app_data_dir,
-            local_coordinator: Arc::new(StdFileCoordinator),
-            unlocked: None,
-            sync_status: SyncStatus {
-                state: SyncStateKind::Idle,
-                pending_count,
-                last_sync_at,
-                message: None,
-                signalr_connected: false,
-            },
-            last_activity: Instant::now(),
-            last_server_revision,
-        }));
+        let last_active_mode = all_settings.get("last_active_mode").map(String::as_str);
+        let last_active_local_id = all_settings
+            .get("last_active_local_vault_id")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let restore_local_profile = if last_active_mode == Some("local") {
+            last_active_local_id
+                .as_deref()
+                .and_then(|vid| storage.get_local_vault_profile(vid).ok().flatten())
+        } else if account.is_none() {
+            storage
+                .list_local_vault_profiles()
+                .ok()
+                .and_then(|mut list| list.drain(..).next())
+        } else {
+            None
+        };
+
+        let core_state = if let Some(prof) = restore_local_profile {
+            let (linfo, lprefs, lsync) = build_locked_local_state_for_profile(
+                &storage,
+                &local_app_data_dir,
+                local_coordinator.as_ref(),
+                &prof,
+            )?;
+            CoreState {
+                mode: AccountMode::Local,
+                account: None,
+                local_info: Some(linfo),
+                local_prefs: lprefs,
+                local_app_data_dir,
+                local_coordinator,
+                unlocked: None,
+                sync_status: lsync,
+                last_activity: Instant::now(),
+                last_server_revision: None,
+            }
+        } else {
+            CoreState {
+                mode: AccountMode::Cloud,
+                account,
+                local_info: None,
+                local_prefs: LocalSessionPrefs::default(),
+                local_app_data_dir,
+                local_coordinator,
+                unlocked: None,
+                sync_status: SyncStatus {
+                    state: SyncStateKind::Idle,
+                    pending_count,
+                    last_sync_at,
+                    message: None,
+                    signalr_connected: false,
+                },
+                last_activity: Instant::now(),
+                last_server_revision,
+            }
+        };
+
+        let state = Arc::new(RwLock::new(core_state));
         let sync_lock = Arc::new(AsyncMutex::new(()));
         let local_sync_lock = Arc::new(AsyncMutex::new(()));
         let cloud = CloudBackend {
@@ -986,22 +1113,56 @@ impl AppCore {
         target_vault_id: Option<&str>,
         import_passphrase: Option<&str>,
     ) -> Result<ImportSummary, CoreError> {
+        self.vault_import_with_options(
+            format,
+            data,
+            is_base64,
+            target_vault_id,
+            import_passphrase,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn vault_import_with_options(
+        &self,
+        format: &str,
+        data: &str,
+        is_base64: bool,
+        target_vault_id: Option<&str>,
+        import_passphrase: Option<&str>,
+        import_key_file_path: Option<&str>,
+        import_key_file_bytes_base64: Option<&str>,
+        source_file_path: Option<&str>,
+    ) -> Result<ImportSummary, CoreError> {
+        let (eff_data, eff_is_base64, kf_bytes) = resolve_import_inputs(
+            format,
+            data,
+            is_base64,
+            import_key_file_path,
+            import_key_file_bytes_base64,
+            source_file_path,
+        )?;
         if self.is_local_mode() {
-            return self.local.vault_import_with_passphrase(
+            return self.local.vault_import_with_options(
                 format,
-                data,
-                is_base64,
+                &eff_data,
+                eff_is_base64,
                 target_vault_id,
                 import_passphrase,
+                kf_bytes.as_deref(),
             );
         }
         self.cloud
-            .vault_import_with_passphrase(
+            .vault_import_with_options(
                 format,
-                data,
-                is_base64,
+                &eff_data,
+                eff_is_base64,
                 target_vault_id,
                 import_passphrase,
+                kf_bytes.as_deref(),
             )
             .await
     }
@@ -1430,6 +1591,10 @@ impl AppCore {
 
     pub fn local_vault_list_profiles(&self) -> Result<Vec<LocalVaultProfile>, CoreError> {
         self.local.list_profiles()
+    }
+
+    pub fn local_vault_switch(&self, vault_id: &str) -> Result<SessionState, CoreError> {
+        self.local.switch_profile(vault_id)
     }
 
     pub fn local_vault_remove_profile(&self, vault_id: &str) -> Result<(), CoreError> {
@@ -2109,5 +2274,244 @@ mod tests {
         assert_eq!(cloud_session.account_id, "cloud-acc-1");
 
         drop(server_task);
+    }
+
+    #[tokio::test]
+    async fn local_vault_switch_and_startup_restore_and_kdbx_source_import() {
+        let dir = std::env::temp_dir().join(format!("ks-switch-test-{}", crate::domain::codec::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+        let path_a = dir.join("vault_a.keysmith");
+        let path_b = dir.join("vault_b.keysmith");
+        let key_b = dir.join("vault_b.key.xml");
+
+        let bio = Arc::new(MemBiometricStore::new());
+        let storage = Storage::open(&db_path).unwrap();
+        let core = AppCore::with_storage(
+            storage,
+            Arc::clone(&bio) as Arc<dyn BiometricKeyStore>,
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+
+        // Create two local vaults: A (password-only) and B (password + generated key file + biometric)
+        let ses_a = core
+            .local_vault_create(LocalVaultCreateInput {
+                target_path: path_a.to_string_lossy().to_string(),
+                name: "Vault Alpha".to_string(),
+                master_password: "AlphaPassword123!".to_string(),
+                key_file_path: None,
+                generate_key_file_path: None,
+                kdf_iterations: Some(1),
+                kdf_memory_mib: Some(16),
+                kdf_parallelism: Some(1),
+            })
+            .await
+            .unwrap();
+        let id_a = ses_a.local.as_ref().unwrap().vault_id.clone();
+
+        let ses_b = core
+            .local_vault_create(LocalVaultCreateInput {
+                target_path: path_b.to_string_lossy().to_string(),
+                name: "Vault Beta".to_string(),
+                master_password: "BetaPassword123!".to_string(),
+                key_file_path: None,
+                generate_key_file_path: Some(key_b.to_string_lossy().to_string()),
+                kdf_iterations: Some(1),
+                kdf_memory_mib: Some(16),
+                kdf_parallelism: Some(1),
+            })
+            .await
+            .unwrap();
+        let id_b = ses_b.local.as_ref().unwrap().vault_id.clone();
+        core.session_update_preferences(crate::domain::SessionPreferencesPatch {
+            biometric_enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Save a Cloud account to test Local <-> Cloud switching
+        let kdf = KdfConfig {
+            kdf: 0,
+            kdf_iterations: 5_000,
+            kdf_memory: None,
+            kdf_parallelism: None,
+        };
+        let mk = crate::crypto::derive_master_key("CloudPass123!", "c@example.com", &kdf).unwrap();
+        let smk = crate::crypto::stretch_master_key(&mk).unwrap();
+        let usk = crate::crypto::UserSymmetricKey::generate();
+        let protected = crate::crypto::protect_user_symmetric_key(&usk, &smk).unwrap();
+        core.storage
+            .upsert_account(&crate::storage::StoredAccount::default_prefs(
+                "cloud-1".to_string(),
+                "https://vault.example.com".to_string(),
+                "c@example.com".to_string(),
+                "Cloud One".to_string(),
+                0,
+                5_000,
+                None,
+                None,
+                protected,
+                "dev-1".to_string(),
+            ))
+            .unwrap();
+
+        // 1. Switch from B to A -> enters Locked local state for A cleanly
+        let switched_a = core.local_vault_switch(&id_a).unwrap();
+        assert_eq!(switched_a.mode, AccountMode::Local);
+        assert_eq!(switched_a.status, crate::domain::AuthStatus::Locked);
+        assert_eq!(switched_a.local.as_ref().unwrap().vault_id, id_a);
+        assert!(!switched_a.local.as_ref().unwrap().requires_key_file);
+        assert!(!switched_a.biometric_enabled);
+        assert!(core.vault_list().is_err(), "unlocked memory must be zeroized on switch");
+
+        // 2. Switch to Cloud account -> enters Locked Cloud mode
+        let switched_cloud = core.account_switch("cloud-1").unwrap();
+        assert_eq!(switched_cloud.mode, AccountMode::Cloud);
+        assert_eq!(switched_cloud.status, crate::domain::AuthStatus::Locked);
+        assert!(switched_cloud.local.is_none());
+        assert_eq!(switched_cloud.account_id, "cloud-1");
+
+        // 3. Switch back to B -> restores B metadata, requires_key_file=true, biometric=true
+        let switched_b = core.local_vault_switch(&id_b).unwrap();
+        assert_eq!(switched_b.mode, AccountMode::Local);
+        assert_eq!(switched_b.status, crate::domain::AuthStatus::Locked);
+        assert_eq!(switched_b.local.as_ref().unwrap().vault_id, id_b);
+        assert!(switched_b.local.as_ref().unwrap().requires_key_file);
+        assert!(switched_b.biometric_enabled);
+
+        // 4. Re-opening AppCore on same DB restores last active local vault (B) in Locked state
+        drop(core);
+        let storage2 = Storage::open(&db_path).unwrap();
+        let core2 = AppCore::with_storage(
+            storage2,
+            Arc::clone(&bio) as Arc<dyn BiometricKeyStore>,
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+        let restored = core2.session_get_state();
+        assert_eq!(restored.mode, AccountMode::Local);
+        assert_eq!(restored.status, crate::domain::AuthStatus::Locked);
+        assert_eq!(restored.local.as_ref().unwrap().vault_id, id_b);
+        assert!(restored.local.as_ref().unwrap().requires_key_file);
+
+        // Unlock B via biometric and test vault_import_with_options (KDBX source_file_path + key file)
+        core2
+            .local_vault_unlock_biometric(Some(&id_b), None)
+            .await
+            .unwrap();
+
+        let kdbx_path = dir.join("source.kdbx");
+        let kdbx_kf_path = dir.join("source.key.xml");
+        let kdbx_kf_bytes = b"<KeyFile><Meta><Version>2.0</Version></Meta><Key><Data Hash=\"01234567\">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</Data></Key></KeyFile>";
+        std::fs::write(&kdbx_kf_path, kdbx_kf_bytes).unwrap();
+        let sample_vault = Vault {
+            id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+            name: "Personal".to_string(),
+            icon: "user".to_string(),
+            color: "#0572EC".to_string(),
+            is_default: true,
+            is_organization: false,
+            travel_safe: true,
+            item_count: 1,
+        };
+        let sample_item = ItemDetail {
+            id: "kdbx-1".to_string(),
+            vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+            title: "Imported KDBX Entry".to_string(),
+            favorite: false,
+            deleted_at: None,
+            payload: ItemPayload {
+                schema: ITEM_SCHEMA_V1.to_string(),
+                category: ItemCategory::Login,
+                subtitle: None,
+                icon: None,
+                tags: Vec::new(),
+                urls: Vec::new(),
+                sections: vec![ItemSection {
+                    id: "s1".to_string(),
+                    title: "Creds".to_string(),
+                    fields: vec![ItemField {
+                        id: "u1".to_string(),
+                        label: "Username".to_string(),
+                        field_type: FieldType::Text,
+                        value: "alice@example.com".to_string(),
+                        sensitive: false,
+                        copyable: true,
+                        purpose: Some(FieldPurpose::Username),
+                    }],
+                }],
+                passkeys: Vec::new(),
+                notes: "from kdbx".to_string(),
+                password_history: Vec::new(),
+                watchtower: WatchtowerFlags::default(),
+                archived: false,
+                reprompt: false,
+                sso_provider: None,
+                linked_item_ids: Vec::new(),
+                attachments: Vec::new(),
+                created_at: "2026-11-29T00:00:00Z".to_string(),
+                updated_at: "2026-11-29T00:00:00Z".to_string(),
+                extra: Default::default(),
+            },
+        };
+        let exported = crate::importers::export_items_to_kdbx(
+            &[sample_item],
+            &[sample_vault],
+            "KdbxSourcePass1!",
+            Some(kdbx_kf_bytes),
+        )
+        .unwrap();
+        std::fs::write(&kdbx_path, &exported.kdbx_bytes).unwrap();
+
+        // Reject non-KDBX formats when using source_file_path
+        let bad_fmt = core2
+            .vault_import_with_options(
+                "bitwarden_json",
+                "",
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(&kdbx_path.to_string_lossy()),
+            )
+            .await;
+        assert!(bad_fmt.is_err());
+
+        // Reject non-KDBX magic bytes on source_file_path
+        let fake_kdbx = dir.join("fake.kdbx");
+        std::fs::write(&fake_kdbx, b"not-a-kdbx-file").unwrap();
+        let bad_magic = core2
+            .vault_import_with_options(
+                "kdbx",
+                "",
+                true,
+                None,
+                Some("KdbxSourcePass1!"),
+                Some(&kdbx_kf_path.to_string_lossy()),
+                None,
+                Some(&fake_kdbx.to_string_lossy()),
+            )
+            .await;
+        assert!(bad_magic.is_err());
+
+        // Valid KDBX import via source_file_path + key file path
+        let summary = core2
+            .vault_import_with_options(
+                "kdbx",
+                "",
+                true,
+                None,
+                Some("KdbxSourcePass1!"),
+                Some(&kdbx_kf_path.to_string_lossy()),
+                None,
+                Some(&kdbx_path.to_string_lossy()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.imported_items, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -68,6 +68,17 @@ pub fn parse_import_payload_with_auth(
     passphrase: Option<&str>,
     usk: Option<&UserSymmetricKey>,
 ) -> Result<ParsedImportData, CoreError> {
+    parse_import_payload_with_options(format, data, is_base64, passphrase, None, usk)
+}
+
+pub fn parse_import_payload_with_options(
+    format: &str,
+    data: &str,
+    is_base64: bool,
+    passphrase: Option<&str>,
+    key_file_bytes: Option<&[u8]>,
+    usk: Option<&UserSymmetricKey>,
+) -> Result<ParsedImportData, CoreError> {
     let fmt = format.trim().to_ascii_lowercase();
     let bytes = decode_input_bytes(data, is_base64)?;
 
@@ -78,7 +89,7 @@ pub fn parse_import_payload_with_auth(
             parse_keysmith_encrypted_json(&text, passphrase, usk)
         }
         "1pux" => parse_1pux(&bytes),
-        "kdbx" => parse_kdbx_bytes(&bytes, passphrase, None),
+        "kdbx" => parse_kdbx_bytes(&bytes, passphrase, key_file_bytes),
         "bitwarden_json" => {
             let text = String::from_utf8(bytes)
                 .map_err(|_| CoreError::Validation("JSON 文件必须是 UTF-8 编码".to_string()))?;

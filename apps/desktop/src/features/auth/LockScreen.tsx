@@ -48,6 +48,8 @@ export function LockScreen() {
   const unlockWithPassword = useSessionStore((s) => s.unlockWithPassword);
   const unlockWithBiometric = useSessionStore((s) => s.unlockWithBiometric);
   const switchAccount = useSessionStore((s) => s.switchAccount);
+  const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
+  const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const logout = useSessionStore((s) => s.logout);
 
@@ -77,6 +79,10 @@ export function LockScreen() {
     setKeyFile({ path: '' });
     setError(null);
   }, [accountId, requiresKeyFile]);
+
+  useEffect(() => {
+    void refreshSavedAccounts();
+  }, [refreshSavedAccounts]);
 
   const triggerShake = () => {
     setShaking(false);
@@ -228,21 +234,21 @@ export function LockScreen() {
   const currentOptionValue = localMode && local ? `local:${local.vaultId}` : `cloud:${accountId}`;
   const hasMultipleEntries = savedAccounts.length + localProfiles.length > 1;
 
-  const handleSwitcherChange = (val: string) => {
+  const handleSwitcherChange = async (val: string) => {
     if (val === currentOptionValue) return;
     setPassword('');
     setError(null);
-    if (val.startsWith('cloud:')) {
-      void switchAccount(val.slice('cloud:'.length));
-      return;
-    }
-    if (val.startsWith('local:')) {
-      const vaultId = val.slice('local:'.length);
-      const prof = localProfiles.find((p) => p.vaultId === vaultId);
-      if (prof) {
-        setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
-        startAddingAccount();
+    try {
+      if (val.startsWith('cloud:')) {
+        await switchAccount(val.slice('cloud:'.length));
+        return;
       }
+      if (val.startsWith('local:')) {
+        const vaultId = val.slice('local:'.length);
+        await switchLocalVault(vaultId);
+      }
+    } catch (err) {
+      setError(localMode ? formatLocalVaultError(err, dict) : err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -318,6 +324,18 @@ export function LockScreen() {
                 {local.targetPath}
               </p>
             )}
+            {local?.syncState === 'target_unavailable' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingLocalAuthTarget({ kind: 'open_local', path: local.targetPath });
+                  startAddingAccount();
+                }}
+                className="mt-1 text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+              >
+                {dict.localVault.syncStateTargetUnavailable} · {dict.localVault.openVaultBtn}
+              </button>
+            )}
           </>
         ) : (
           <>
@@ -335,7 +353,7 @@ export function LockScreen() {
             <select
               aria-label={dict.lock.switchAccount}
               value={currentOptionValue}
-              onChange={(e) => handleSwitcherChange(e.target.value)}
+              onChange={(e) => void handleSwitcherChange(e.target.value)}
               className="ks-select w-full"
             >
               {localProfiles.map((prof) => (

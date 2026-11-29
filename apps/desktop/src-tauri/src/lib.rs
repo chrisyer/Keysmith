@@ -1302,6 +1302,7 @@ pub fn run() {
             commands::local_vault_set_target,
             commands::local_vault_apply_journal,
             commands::local_vault_list_profiles,
+            commands::local_vault_switch,
             commands::local_vault_remove_profile,
             commands::local_vault_export_emergency_kit,
             commands::local_vault_get_item_history,

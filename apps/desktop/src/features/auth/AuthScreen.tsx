@@ -1,6 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   AlertTriangle,
+  ArrowDownToLine,
   ArrowLeft,
   CheckCircle2,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   Eye,
   EyeOff,
   FileKey2,
+  Fingerprint,
   FolderOpen,
   Globe,
   HardDrive,
@@ -18,6 +20,7 @@ import {
   Server,
   ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyFileInput, type KeyFileSelection } from '../../components/KeyFileInput';
@@ -30,6 +33,7 @@ import {
 import { SUPPORTED_LOCALES, useI18n, type LanguageMode } from '../../i18n';
 import { evaluatePasswordStrength } from '../../services/generator';
 import {
+  type ExtendedImportFormat,
   extractLocalVaultErrorCode,
   isTauriRuntime,
   KeysmithIpcError,
@@ -39,12 +43,32 @@ import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
 import type { LocalVaultHeaderInfo, LocalVaultProfile } from '../../types/domain';
-import { detectKdbxFileHeader, tryNativePickFilePath } from '../../utils/files';
+import {
+  detectKdbxFileHeader,
+  readFileAsBase64,
+  readFileAsText,
+  tryNativePickFilePath,
+} from '../../utils/files';
 import { formatRelativeTime } from '../../utils/format';
 import { formatLocalVaultError } from '../../utils/localErrors';
 
-type AuthModeTab = 'open_local' | 'create_local' | 'cloud';
+type TopAuthMode = 'local' | 'cloud';
+type LocalAuthTab = 'open' | 'create';
 type KeyFileCreateMode = 'none' | 'existing' | 'generate';
+
+function inferImportFormatFromName(fileName: string): ExtendedImportFormat | null {
+  const lower = fileName.trim().toLowerCase();
+  if (lower.endsWith('.kdbx')) return 'kdbx';
+  if (lower.endsWith('.1pux')) return '1pux';
+  if (lower.endsWith('.csv')) return 'bitwarden_csv';
+  if (lower.endsWith('.json')) return 'bitwarden_json';
+  return null;
+}
+
+function vaultNameFromPathOrFile(rawPathOrName: string): string {
+  const base = rawPathOrName.split(/[/\\]/).pop() ?? '';
+  return base.replace(/\.kdbx$/i, '').replace(/\.keysmith$/i, '').trim();
+}
 
 function isNonLoopbackHttpUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -94,6 +118,8 @@ export function AuthScreen() {
   const createLocalVault = useSessionStore((s) => s.createLocalVault);
   const openLocalVault = useSessionStore((s) => s.openLocalVault);
   const removeLocalProfile = useSessionStore((s) => s.removeLocalProfile);
+  const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
+  const refreshSessionState = useSessionStore((s) => s.refreshSessionState);
 
   const getFilter = useUiStore((s) => s.getFilter);
   const pendingLocalAuthTarget = useUiStore((s) => s.pendingLocalAuthTarget);
@@ -106,11 +132,18 @@ export function AuthScreen() {
 
   const useDevPreviewDefaults = import.meta.env.DEV && !inTauri;
 
-  const [modeTab, setModeTab] = useState<AuthModeTab>(() => {
-    if (pendingLocalAuthTarget?.kind === 'create_local') return 'create_local';
-    if (pendingLocalAuthTarget?.kind === 'open_local') return 'open_local';
-    if (localProfiles.length > 0 && savedAccounts.length === 0) return 'open_local';
-    return 'open_local';
+  const [topMode, setTopMode] = useState<TopAuthMode>('local');
+  const [localTab, setLocalTab] = useState<LocalAuthTab>(() => {
+    if (
+      pendingLocalAuthTarget?.kind === 'create_local' ||
+      pendingLocalAuthTarget?.kind === 'kdbx_import'
+    ) {
+      return 'create';
+    }
+    if (pendingLocalAuthTarget?.kind === 'open_local') {
+      return 'open';
+    }
+    return localProfiles.length > 0 ? 'open' : 'create';
   });
 
   // Cloud state
@@ -150,9 +183,8 @@ export function AuthScreen() {
   const [inspectedHeader, setInspectedHeader] = useState<LocalVaultHeaderInfo | null>(null);
   const [inspectingHeader, setInspectingHeader] = useState(false);
   const [kdbxDetected, setKdbxDetected] = useState(false);
-  const [pendingKdbxImportAfterCreate, setPendingKdbxImportAfterCreate] = useState(
-    pendingLocalAuthTarget?.kind === 'kdbx_import',
-  );
+  const [detectedKdbxPath, setDetectedKdbxPath] = useState('');
+  const [detectedKdbxFile, setDetectedKdbxFile] = useState<File | null>(null);
   const openProbeInputRef = useRef<HTMLInputElement>(null);
   const openPasswordInputRef = useRef<HTMLInputElement>(null);
 
@@ -170,11 +202,31 @@ export function AuthScreen() {
   const [kdfMemoryMib, setKdfMemoryMib] = useState(64);
   const [kdfParallelism, setKdfParallelism] = useState(4);
 
+  // Integrated optional import state inside Create Local Vault
+  const [createImportOpen, setCreateImportOpen] = useState(
+    pendingLocalAuthTarget?.kind === 'kdbx_import',
+  );
+  const [createImportFormat, setCreateImportFormat] = useState<ExtendedImportFormat>('kdbx');
+  const [createImportFile, setCreateImportFile] = useState<File | null>(
+    pendingLocalAuthTarget?.kind === 'kdbx_import' ? pendingLocalAuthTarget.file ?? null : null,
+  );
+  const [createImportKdbxPath, setCreateImportKdbxPath] = useState(
+    pendingLocalAuthTarget?.kind === 'kdbx_import' ? pendingLocalAuthTarget.path ?? '' : '',
+  );
+  const [createImportPassphrase, setCreateImportPassphrase] = useState('');
+  const [createImportShowPw, setCreateImportShowPw] = useState(false);
+  const [createImportKdbxKeyFile, setCreateImportKdbxKeyFile] = useState<KeyFileSelection>({ path: '' });
+  const createImportFileInputRef = useRef<HTMLInputElement>(null);
+
   // Recent profile delete confirm
   const [confirmRemoveProfileId, setConfirmRemoveProfileId] = useState<string | null>(null);
+  const [biometricQuickBusyId, setBiometricQuickBusyId] = useState<string | null>(null);
 
   const nonLoopbackHttp = isNonLoopbackHttpUrl(serverUrl);
   const canCancelBack = addingAccount || savedAccounts.length > 0 || localProfiles.length > 0;
+  const hasPendingCreateImport = Boolean(
+    createImportFile || (createImportFormat === 'kdbx' && createImportKdbxPath.trim()),
+  );
 
   const inspectOpenTarget = useCallback(
     async (target: string) => {
@@ -182,10 +234,13 @@ export function AuthScreen() {
       if (!clean) {
         setInspectedHeader(null);
         setKdbxDetected(false);
+        setDetectedKdbxPath('');
         return;
       }
       setInspectingHeader(true);
       setKdbxDetected(false);
+      setDetectedKdbxPath('');
+      setDetectedKdbxFile(null);
       setError(null);
       try {
         const info = await tauriClient.localVaultInspectHeader(clean);
@@ -198,6 +253,7 @@ export function AuthScreen() {
         const code = extractLocalVaultErrorCode(err);
         if (code === 'KdbxDetected') {
           setKdbxDetected(true);
+          setDetectedKdbxPath(clean);
         } else {
           setError(formatLocalVaultError(err, dict));
         }
@@ -210,17 +266,25 @@ export function AuthScreen() {
 
   useEffect(() => {
     if (pendingLocalAuthTarget) {
+      setTopMode('local');
       if (pendingLocalAuthTarget.kind === 'create_local') {
-        setModeTab('create_local');
+        setLocalTab('create');
       } else if (pendingLocalAuthTarget.kind === 'open_local') {
-        setModeTab('open_local');
+        setLocalTab('open');
         if (pendingLocalAuthTarget.path) {
           setOpenPath(pendingLocalAuthTarget.path);
           void inspectOpenTarget(pendingLocalAuthTarget.path);
         }
       } else if (pendingLocalAuthTarget.kind === 'kdbx_import') {
-        setPendingKdbxImportAfterCreate(true);
-        setModeTab('create_local');
+        setLocalTab('create');
+        setCreateImportOpen(true);
+        setCreateImportFormat('kdbx');
+        if (pendingLocalAuthTarget.path) {
+          setCreateImportKdbxPath(pendingLocalAuthTarget.path);
+        }
+        if (pendingLocalAuthTarget.file) {
+          setCreateImportFile(pendingLocalAuthTarget.file);
+        }
       }
       setPendingLocalAuthTarget(null);
     }
@@ -383,6 +447,8 @@ export function AuthScreen() {
       const code = extractLocalVaultErrorCode(err);
       if (code === 'KdbxDetected') {
         setKdbxDetected(true);
+        setDetectedKdbxPath(cleanPath);
+        setDetectedKdbxFile(null);
       } else {
         if (code === 'KeyFileRequired') {
           setOpenUseOptionalKeyFile(true);
@@ -423,16 +489,71 @@ export function AuthScreen() {
         kdfMemoryMib,
         kdfParallelism,
       });
-      await refreshAll(getFilter());
-      if (pendingKdbxImportAfterCreate) {
-        setPendingImportFormat('kdbx');
-        setSettingsOpen(true);
-        showToast({
-          label: dict.localVault.kdbxDetectedTitle,
-          text: dict.localVault.kdbxPendingImportToast,
-          kind: 'info',
-        });
+
+      let importHandledWithSettingsFallback = false;
+      if (hasPendingCreateImport) {
+        try {
+          const isBinary = createImportFormat === '1pux' || createImportFormat === 'kdbx';
+          let payloadData = '';
+          let sourceFilePath: string | undefined;
+
+          if (createImportFile) {
+            payloadData = isBinary
+              ? await readFileAsBase64(createImportFile)
+              : await readFileAsText(createImportFile);
+          } else if (createImportFormat === 'kdbx' && createImportKdbxPath.trim()) {
+            sourceFilePath = createImportKdbxPath.trim();
+          }
+
+          const passphrase =
+            createImportFormat === 'kdbx' || createImportFormat === 'keysmith_encrypted_json'
+              ? createImportPassphrase
+              : undefined;
+
+          const importOptions =
+            createImportFormat === 'kdbx'
+              ? {
+                  sourceFilePath,
+                  importKeyFilePath: createImportKdbxKeyFile.path.trim() || undefined,
+                  importKeyFileBytesBase64: createImportKdbxKeyFile.bytesBase64 || undefined,
+                }
+              : undefined;
+
+          const summary = await tauriClient.vaultImport(
+            createImportFormat,
+            payloadData,
+            isBinary,
+            null,
+            passphrase,
+            importOptions,
+          );
+          await refreshAll(getFilter());
+          showToast({
+            label: cleanName,
+            text: fmt(dict.localVault.importSuccessToast, {
+              vaults: summary.importedVaults,
+              items: summary.importedItems,
+            }),
+            kind: 'info',
+          });
+        } catch (importErr) {
+          importHandledWithSettingsFallback = true;
+          await refreshAll(getFilter());
+          setPendingImportFormat(createImportFormat);
+          setSettingsOpen(true);
+          showToast({
+            label: dict.settings.tabs.import_export,
+            text: fmt(dict.localVault.importAfterCreateFailedToast, {
+              error: importErr instanceof Error ? importErr.message : String(importErr),
+            }),
+            kind: 'warning',
+          });
+        }
       } else {
+        await refreshAll(getFilter());
+      }
+
+      if (!importHandledWithSettingsFallback) {
         setEmergencyKitPromptOpen(true);
       }
     } catch (err) {
@@ -468,6 +589,8 @@ export function AuthScreen() {
     const isKdbx = await detectKdbxFileHeader(file);
     if (isKdbx) {
       setKdbxDetected(true);
+      setDetectedKdbxFile(file);
+      setDetectedKdbxPath('');
       setInspectedHeader(null);
       setError(null);
       return;
@@ -476,6 +599,58 @@ export function AuthScreen() {
       setOpenPath(file.name);
       setError(dict.localVault.errLocalFileDialogHint);
     }
+  };
+
+  const handlePickCreateImportFile = async () => {
+    setError(null);
+    if (createImportFormat === 'kdbx') {
+      try {
+        const picked = await tryNativePickFilePath({
+          mode: 'open',
+          title: dict.localVault.kdbxDetectedTitle,
+          extensions: ['kdbx'],
+        });
+        if (picked) {
+          setCreateImportKdbxPath(picked);
+          setCreateImportFile(null);
+          if (!createName.trim()) {
+            const derived = vaultNameFromPathOrFile(picked);
+            if (derived) setCreateName(derived);
+          }
+          return;
+        }
+      } catch (err) {
+        setError(formatLocalVaultError(err, dict));
+        return;
+      }
+    }
+    createImportFileInputRef.current?.click();
+  };
+
+  const handleCreateImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setCreateImportFile(file);
+    setCreateImportKdbxPath('');
+    const inferred = inferImportFormatFromName(file.name);
+    if (inferred) {
+      setCreateImportFormat(inferred);
+    } else if (await detectKdbxFileHeader(file)) {
+      setCreateImportFormat('kdbx');
+    }
+    if (!createName.trim()) {
+      const derived = vaultNameFromPathOrFile(file.name);
+      if (derived) setCreateName(derived);
+    }
+  };
+
+  const clearCreateImportSource = () => {
+    setCreateImportFile(null);
+    setCreateImportKdbxPath('');
+    setCreateImportPassphrase('');
+    setCreateImportKdbxKeyFile({ path: '' });
   };
 
   const handlePickSaveVault = async () => {
@@ -521,7 +696,8 @@ export function AuthScreen() {
   };
 
   const handleSelectRecentProfile = async (prof: LocalVaultProfile) => {
-    setModeTab('open_local');
+    setTopMode('local');
+    setLocalTab('open');
     setOpenPath(prof.targetPath);
     setOpenPassword('');
     setError(null);
@@ -530,17 +706,54 @@ export function AuthScreen() {
     window.setTimeout(() => openPasswordInputRef.current?.focus(), 40);
   };
 
-  const guideToKdbxImport = () => {
+  const handleBiometricQuickUnlock = async (vaultId: string) => {
+    setBiometricQuickBusyId(vaultId);
+    setError(null);
+    try {
+      await tauriClient.localVaultUnlockBiometric(vaultId);
+      await Promise.all([refreshSavedAccounts(), refreshSessionState()]);
+      await refreshAll(getFilter());
+    } catch (err) {
+      setError(formatLocalVaultError(err, dict));
+    } finally {
+      setBiometricQuickBusyId(null);
+    }
+  };
+
+  const guideToKdbxCreateAndImport = () => {
+    const sourcePath =
+      detectedKdbxPath ||
+      (openPath.trim().toLowerCase().endsWith('.kdbx') ? openPath.trim() : '');
+    const sourceFile = detectedKdbxFile;
+    setKdbxDetected(false);
+    setDetectedKdbxPath('');
+    setDetectedKdbxFile(null);
+    setError(null);
+    setTopMode('local');
+    setLocalTab('create');
+    setCreateImportOpen(true);
+    setCreateImportFormat('kdbx');
+    setCreateImportPassphrase('');
+    setCreateImportKdbxKeyFile({ path: '' });
+    if (sourceFile) {
+      setCreateImportFile(sourceFile);
+      setCreateImportKdbxPath('');
+    } else if (sourcePath) {
+      setCreateImportKdbxPath(sourcePath);
+      setCreateImportFile(null);
+    }
+    if (!createName.trim()) {
+      const derived = vaultNameFromPathOrFile(sourceFile?.name || sourcePath);
+      if (derived) setCreateName(derived);
+    }
+  };
+
+  const guideToKdbxImportCurrent = () => {
     setKdbxDetected(false);
     setError(null);
-    if (addingAccount && canCancelBack) {
-      setPendingImportFormat('kdbx');
-      cancelAddingAccount();
-      setSettingsOpen(true);
-      return;
-    }
-    setPendingKdbxImportAfterCreate(true);
-    setModeTab('create_local');
+    setPendingImportFormat('kdbx');
+    cancelAddingAccount();
+    setSettingsOpen(true);
   };
 
   const cloudStrength = evaluatePasswordStrength(masterPassword);
@@ -653,6 +866,22 @@ export function AuthScreen() {
                               {formatRelativeTime(prof.lastOpenedAt)}
                             </span>
                           </button>
+                          {prof.biometricEnabled && (
+                            <button
+                              type="button"
+                              disabled={biometricQuickBusyId === prof.vaultId}
+                              onClick={() => void handleBiometricQuickUnlock(prof.vaultId)}
+                              title={dict.localVault.biometricQuickUnlockTitle}
+                              aria-label={dict.localVault.biometricQuickUnlockTitle}
+                              className="p-1 rounded hover:bg-[var(--bg-selected)] text-[var(--accent-primary)] cursor-pointer shrink-0 disabled:opacity-50"
+                            >
+                              {biometricQuickBusyId === prof.vaultId ? (
+                                <Loader2 size={12} className="animate-spin" />
+                              ) : (
+                                <Fingerprint size={13} />
+                              )}
+                            </button>
+                          )}
                           {confirmRemoveProfileId === prof.vaultId ? (
                             <div className="flex items-center gap-1 shrink-0">
                               <button
@@ -699,7 +928,14 @@ export function AuthScreen() {
                       <button
                         key={acc.id}
                         type="button"
-                        onClick={() => void switchAccount(acc.id)}
+                        onClick={async () => {
+                          setError(null);
+                          try {
+                            await switchAccount(acc.id);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--bg-sidebar)] hover:bg-[var(--bg-selected)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--accent-primary)] cursor-pointer truncate max-w-[210px]"
                       >
                         <Cloud size={11} className="shrink-0" />
@@ -711,49 +947,33 @@ export function AuthScreen() {
               </div>
             )}
 
-            {/* Primary Mode Selector: Open .keysmith | Create Local Vault | Connect to Vaultwarden */}
-            <div className="mt-4 grid grid-cols-3 gap-0.5 p-0.5 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]">
+            {/* Primary 2-Tab Mode Selector: Local Vault | Vaultwarden Cloud */}
+            <div className="mt-4 grid grid-cols-2 gap-0.5 p-0.5 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]">
               <button
                 type="button"
                 onClick={() => {
-                  setModeTab('open_local');
+                  setTopMode('local');
                   setError(null);
                   setKdbxDetected(false);
                 }}
-                className={`py-2 px-1.5 rounded-md text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                  modeTab === 'open_local'
+                className={`py-2 px-2 rounded-md text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  topMode === 'local'
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <FolderOpen size={13} className="shrink-0" />
-                <span className="truncate">{dict.localVault.modeOpenFile}</span>
+                <HardDrive size={13} className="shrink-0" />
+                <span className="truncate">{dict.localVault.modeLocal}</span>
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  setModeTab('create_local');
+                  setTopMode('cloud');
                   setError(null);
                   setKdbxDetected(false);
                 }}
-                className={`py-2 px-1.5 rounded-md text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                  modeTab === 'create_local'
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Plus size={13} className="shrink-0" />
-                <span className="truncate">{dict.localVault.modeCreateLocal}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setModeTab('cloud');
-                  setError(null);
-                  setKdbxDetected(false);
-                }}
-                className={`py-2 px-1.5 rounded-md text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                  modeTab === 'cloud'
+                className={`py-2 px-2 rounded-md text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  topMode === 'cloud'
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
@@ -763,7 +983,43 @@ export function AuthScreen() {
               </button>
             </div>
 
-            {modeTab === 'cloud' &&
+            {topMode === 'local' && (
+              <div className="mt-2.5 grid grid-cols-2 p-0.5 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalTab('open');
+                    setError(null);
+                  }}
+                  className={`py-1.5 px-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    localTab === 'open'
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <FolderOpen size={12} className="shrink-0" />
+                  <span className="truncate">{dict.localVault.subOpenLocal}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalTab('create');
+                    setError(null);
+                    setKdbxDetected(false);
+                  }}
+                  className={`py-1.5 px-2 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    localTab === 'create'
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Plus size={12} className="shrink-0" />
+                  <span className="truncate">{dict.localVault.subCreateLocal}</span>
+                </button>
+              </div>
+            )}
+
+            {topMode === 'cloud' &&
               (registrationDisabled ? (
                 <div className="mt-2.5 px-3 py-2 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] flex items-center justify-between text-[13px]">
                   <span className="font-medium text-[var(--text-primary)]">{dict.auth.loginTab}</span>
@@ -803,8 +1059,8 @@ export function AuthScreen() {
               ))}
           </div>
 
-          {/* Open .keysmith File Form */}
-          {modeTab === 'open_local' && (
+          {/* Open Existing .keysmith File Form */}
+          {topMode === 'local' && localTab === 'open' && (
             <form onSubmit={(e) => void handleOpenLocalSubmit(e)} className="p-6 flex flex-col gap-3.5">
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -870,15 +1126,24 @@ export function AuthScreen() {
                       <div className="mt-0.5 leading-relaxed">{dict.localVault.kdbxDetectedDesc}</div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={guideToKdbxImport}
-                    className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium cursor-pointer"
-                  >
-                    {addingAccount && canCancelBack
-                      ? dict.localVault.kdbxGuideGoToImportBtn
-                      : dict.localVault.kdbxGuideCreateBtn}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={guideToKdbxCreateAndImport}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium cursor-pointer"
+                    >
+                      {dict.localVault.kdbxGuideCreateBtn}
+                    </button>
+                    {addingAccount && canCancelBack && (
+                      <button
+                        type="button"
+                        onClick={guideToKdbxImportCurrent}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-amber-800 dark:text-amber-300 font-medium cursor-pointer"
+                      >
+                        {dict.localVault.kdbxGuideImportCurrentBtn}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1031,7 +1296,7 @@ export function AuthScreen() {
           )}
 
           {/* Create Local Vault Form */}
-          {modeTab === 'create_local' && (
+          {topMode === 'local' && localTab === 'create' && (
             <form onSubmit={(e) => void handleCreateLocalSubmit(e)} className="p-6 flex flex-col gap-3.5">
               <div>
                 <label
@@ -1223,6 +1488,149 @@ export function AuthScreen() {
                 )}
               </div>
 
+              {/* Optional Import from Existing Vault */}
+              <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCreateImportOpen((v) => !v)}
+                  className="w-full px-3 py-2 flex items-center justify-between text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <ArrowDownToLine size={13} className="text-[var(--accent-primary)]" />
+                    <span>{dict.localVault.createImportTitle}</span>
+                    {hasPendingCreateImport && (
+                      <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10px] font-medium">
+                        {dict.localVault.createImportSelectedBadge}
+                      </span>
+                    )}
+                  </span>
+                  {createImportOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </button>
+                {createImportOpen && (
+                  <div className="p-3 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="local-create-import-format"
+                        className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                      >
+                        {dict.localVault.createImportFormatLabel}
+                      </label>
+                      <select
+                        id="local-create-import-format"
+                        value={createImportFormat}
+                        onChange={(e) => {
+                          const nextFmt = e.target.value as ExtendedImportFormat;
+                          setCreateImportFormat(nextFmt);
+                          if (nextFmt !== 'kdbx') {
+                            setCreateImportKdbxPath('');
+                            setCreateImportKdbxKeyFile({ path: '' });
+                          }
+                        }}
+                        className="ks-select w-full"
+                      >
+                        <option value="kdbx">KeePass (.kdbx)</option>
+                        <option value="1pux">1Password (.1pux)</option>
+                        <option value="bitwarden_json">Bitwarden / Vaultwarden JSON</option>
+                        <option value="bitwarden_csv">Bitwarden CSV</option>
+                        <option value="keysmith_encrypted_json">{dict.settings.encryptedJson}</option>
+                        <option value="chrome_csv">Chrome / Safari CSV</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <span className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">
+                        {dict.localVault.createImportFileLabel}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handlePickCreateImportFile()}
+                          className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 rounded-lg bg-[var(--bg-input)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-left cursor-pointer"
+                        >
+                          <FolderOpen size={13} className="text-[var(--accent-primary)] shrink-0" />
+                          <span
+                            title={createImportFile?.name || createImportKdbxPath}
+                            className={`truncate ${
+                              createImportFile || createImportKdbxPath
+                                ? 'font-mono-tabular text-[var(--text-primary)]'
+                                : 'text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {createImportFile?.name ||
+                              createImportKdbxPath ||
+                              dict.localVault.createImportChooseFile}
+                          </span>
+                        </button>
+                        {hasPendingCreateImport && (
+                          <button
+                            type="button"
+                            onClick={clearCreateImportSource}
+                            aria-label={dict.localVault.keyFileClearBtn}
+                            title={dict.localVault.keyFileClearBtn}
+                            className="p-2 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                          >
+                            <X size={13} />
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        ref={createImportFileInputRef}
+                        type="file"
+                        accept=".kdbx,.1pux,.json,.csv"
+                        onChange={(e) => void handleCreateImportFileChange(e)}
+                        className="hidden"
+                      />
+                    </div>
+
+                    {(createImportFormat === 'kdbx' ||
+                      createImportFormat === 'keysmith_encrypted_json') && (
+                      <div>
+                        <label
+                          htmlFor="local-create-import-pw"
+                          className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                        >
+                          {createImportFormat === 'kdbx'
+                            ? dict.localVault.createImportKdbxPwLabel
+                            : dict.localVault.createImportBackupPwLabel}
+                        </label>
+                        <div className="relative flex items-center">
+                          <input
+                            id="local-create-import-pw"
+                            type={createImportShowPw ? 'text' : 'password'}
+                            value={createImportPassphrase}
+                            onChange={(e) => setCreateImportPassphrase(e.target.value)}
+                            autoComplete="off"
+                            autoCorrect="off"
+                            autoCapitalize="off"
+                            spellCheck={false}
+                            placeholder="••••••••"
+                            className="w-full pl-3 pr-9 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-xs font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setCreateImportShowPw((v) => !v)}
+                            aria-label={createImportShowPw ? dict.common.hide : dict.common.show}
+                            className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            {createImportShowPw ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {createImportFormat === 'kdbx' && (
+                      <KeyFileInput
+                        compact
+                        label={dict.localVault.createImportKdbxKeyFileLabel}
+                        value={createImportKdbxKeyFile}
+                        onChange={setCreateImportKdbxKeyFile}
+                        onHint={(m) => setError(m)}
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Advanced KDF Options */}
               <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden text-xs">
                 <button
@@ -1304,14 +1712,16 @@ export function AuthScreen() {
                   className="flex-1 py-2.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-[13.5px] font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {loading && <Loader2 size={15} className="animate-spin" />}
-                  {dict.localVault.createVaultBtn}
+                  {hasPendingCreateImport
+                    ? dict.localVault.createAndImportBtn
+                    : dict.localVault.createVaultBtn}
                 </button>
               </div>
             </form>
           )}
 
           {/* Cloud Vaultwarden Form */}
-          {modeTab === 'cloud' && (
+          {topMode === 'cloud' && (
             <form onSubmit={(e) => void handleCloudSubmit(e)} className="p-6 flex flex-col gap-3.5">
               <div>
                 <div className="flex items-center justify-between mb-1">

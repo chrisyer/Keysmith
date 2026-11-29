@@ -133,4 +133,72 @@ describe('Local Vault client, error codes, and store mode isolation', () => {
     await useSessionStore.getState().removeLocalProfile(vaultId);
     expect(useSessionStore.getState().localProfiles.some((p) => p.vaultId === vaultId)).toBe(false);
   });
+
+  it('clears stale local state and UI vault context when switching between local and cloud accounts', async () => {
+    const created = await useSessionStore.getState().createLocalVault({
+      targetPath: '/tmp/switch-test.keysmith',
+      name: 'Switch Test Vault',
+      masterPassword: 'CorrectHorseBatteryStaple!',
+      kdfIterations: 4,
+      kdfMemoryMib: 64,
+      kdfParallelism: 4,
+    });
+    const localVaultId = created.local!.vaultId;
+
+    useUiStore.getState().setActiveVault('some-vault-id');
+    useUiStore.getState().setViewWatchtower();
+    useUiStore.getState().setWatchtowerIssueFilter('weak');
+
+    const accounts = await tauriClient.accountList();
+    const cloudAccountId = accounts[0]?.id ?? 'demo-account';
+
+    await useSessionStore.getState().switchAccount(cloudAccountId);
+    expect(useSessionStore.getState().mode).toBe('cloud');
+    expect(useSessionStore.getState().local).toBeUndefined();
+    expect(useSessionStore.getState().status).toBe('Locked');
+    expect(useUiStore.getState().activeVaultId).toBeNull();
+    expect(useUiStore.getState().activeView).toBe('all');
+    expect(useUiStore.getState().activeWatchtowerFilter).toBeNull();
+
+    await useSessionStore.getState().switchLocalVault(localVaultId);
+    expect(useSessionStore.getState().mode).toBe('local');
+    expect(useSessionStore.getState().local?.vaultId).toBe(localVaultId);
+    expect(useSessionStore.getState().status).toBe('Locked');
+
+    await useSessionStore.getState().removeLocalProfile(localVaultId);
+  });
+
+  it('exits watchtower/send/trash on sub-vault change and auto-recovers stale activeVaultId in refreshAll', async () => {
+    useUiStore.getState().setViewWatchtower();
+    useUiStore.getState().setWatchtowerIssueFilter('weak');
+    useUiStore.getState().setActiveVault('personal');
+    expect(useUiStore.getState().activeView).toBe('all');
+    expect(useUiStore.getState().activeWatchtowerFilter).toBeNull();
+
+    useUiStore.getState().setViewSend();
+    useUiStore.getState().setActiveVault('personal');
+    expect(useUiStore.getState().activeView).toBe('all');
+
+    useUiStore.getState().setViewTrash();
+    useUiStore.getState().setActiveVault(null);
+    expect(useUiStore.getState().activeView).toBe('all');
+
+    await useSessionStore.getState().createLocalVault({
+      targetPath: '/tmp/recover-test.keysmith',
+      name: 'Recover Test Vault',
+      masterPassword: 'CorrectHorseBatteryStaple!',
+      kdfIterations: 4,
+      kdfMemoryMib: 64,
+      kdfParallelism: 4,
+    });
+    const vaultId = useSessionStore.getState().local!.vaultId;
+
+    useUiStore.getState().setActiveVault('nonexistent-vault-id');
+    expect(useUiStore.getState().activeVaultId).toBe('nonexistent-vault-id');
+
+    await useVaultStore.getState().refreshAll(useUiStore.getState().getFilter());
+    expect(useUiStore.getState().activeVaultId).toBeNull();
+
+    await useSessionStore.getState().removeLocalProfile(vaultId);
+  });
 });

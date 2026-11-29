@@ -53,6 +53,7 @@ export interface VaultModalState {
 export interface PendingLocalAuthTarget {
   kind: 'open_local' | 'create_local' | 'kdbx_import';
   path?: string;
+  file?: File;
 }
 
 interface UiStore {
@@ -96,6 +97,7 @@ interface UiStore {
 
   getFilter: () => ItemFilter;
   setActiveVault: (vaultId: string | null) => void;
+  resetVaultContext: () => void;
   setViewAll: () => void;
   setViewFavorites: () => void;
   setViewArchived: () => void;
@@ -240,16 +242,33 @@ export const useUiStore = create<UiStore>((set, get) => ({
   },
 
   setActiveVault: (vaultId) =>
-    get().runOrConfirmDiscard(() =>
+    get().runOrConfirmDiscard(() => {
+      const curView = get().activeView;
+      const shouldResetToAll = curView === 'trash' || curView === 'send' || curView === 'watchtower';
       set({
         activeVaultId: vaultId,
-        activeView: get().activeView === 'trash' ? 'all' : get().activeView,
+        activeView: shouldResetToAll ? 'all' : curView,
+        activeWatchtowerFilter: shouldResetToAll ? null : get().activeWatchtowerFilter,
         isEditing: false,
         creatingDraftCategory: null,
         editorDirty: false,
         pendingEditorNav: null,
-      }),
-    ),
+      });
+    }),
+
+  resetVaultContext: () =>
+    set({
+      activeVaultId: null,
+      activeView: 'all',
+      activeCategory: null,
+      activeTag: null,
+      activeWatchtowerFilter: null,
+      searchQuery: '',
+      isEditing: false,
+      creatingDraftCategory: null,
+      editorDirty: false,
+      pendingEditorNav: null,
+    }),
 
   setViewAll: () =>
     get().runOrConfirmDiscard(() =>

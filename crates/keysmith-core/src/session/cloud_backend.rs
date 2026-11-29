@@ -32,7 +32,7 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::importers::{
     build_export_content, decrypt_and_parse_keysmith_bundle, generate_emergency_kit_pdf,
-    parse_import_payload_with_auth, EmergencyKitInput,
+    parse_import_payload_with_options, EmergencyKitInput,
 };
 use crate::protocol::{
     validate_favicon_host, CipherDto, CollectionDto, FolderDto, OrganizationDto,
@@ -933,6 +933,7 @@ impl CloudBackend {
         let _ = self
             .storage
             .set_app_setting("last_server_url", &account.server_url);
+        let _ = self.storage.set_app_setting("last_active_mode", "cloud");
 
         let initial_rev = self
             .client
@@ -1128,6 +1129,7 @@ impl CloudBackend {
 
     pub fn account_switch(&self, account_id: &str) -> Result<SessionState, CoreError> {
         let target = self.storage.set_active_account(account_id)?;
+        let _ = self.storage.set_app_setting("last_active_mode", "cloud");
         self.sync_insecure_origin_policy(&target.id, &target.server_url);
         let pending = self.storage.count_pending_dirty(&target.id)?;
         let next_rev = self
@@ -4048,13 +4050,14 @@ impl CloudBackend {
 
     // --- Importers & Exporters ---
 
-    pub async fn vault_import_with_passphrase(
+    pub async fn vault_import_with_options(
         &self,
         format: &str,
         data: &str,
         is_base64: bool,
         target_vault_id: Option<&str>,
         import_passphrase: Option<&str>,
+        import_key_file_bytes: Option<&[u8]>,
     ) -> Result<ImportSummary, CoreError> {
         let usk = {
             let guard = self.read_state()?;
@@ -4066,8 +4069,14 @@ impl CloudBackend {
             unlocked.backend.cloud()?.usk.clone()
         };
 
-        let parsed =
-            parse_import_payload_with_auth(format, data, is_base64, import_passphrase, Some(&usk))?;
+        let parsed = parse_import_payload_with_options(
+            format,
+            data,
+            is_base64,
+            import_passphrase,
+            import_key_file_bytes,
+            Some(&usk),
+        )?;
         let mut vault_name_to_id: HashMap<String, String> = {
             let guard = self.read_state()?;
             guard

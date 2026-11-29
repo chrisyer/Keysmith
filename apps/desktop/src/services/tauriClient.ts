@@ -81,6 +81,12 @@ export interface LocalMergeConflictOptions {
   conflictKeyFileBytesBase64?: string;
 }
 
+export interface VaultImportOptions {
+  importKeyFilePath?: string;
+  importKeyFileBytesBase64?: string;
+  sourceFilePath?: string;
+}
+
 export interface LocalItemHistoryEntry {
   itemId: string;
   savedAt: string;
@@ -239,6 +245,7 @@ export interface KeysmithClient {
     isBase64: boolean,
     targetVaultId?: string | null,
     importPassphrase?: string,
+    options?: VaultImportOptions,
   ): Promise<ImportSummary>;
   vaultExport(
     format: ExtendedExportFormat,
@@ -260,6 +267,7 @@ export interface KeysmithClient {
   ): Promise<LocalSyncResult>;
   localVaultSetTarget(path: string): Promise<SessionState>;
   localVaultListProfiles(): Promise<LocalVaultProfile[]>;
+  localVaultSwitch(vaultId: string): Promise<SessionState>;
   localVaultRemoveProfile(vaultId: string): Promise<void>;
   localVaultExportEmergencyKit(): Promise<ExportResult>;
   localVaultGetItemHistory(itemId: string): Promise<LocalItemHistoryEntry[]>;
@@ -524,6 +532,7 @@ class KeysmithTauriClient implements KeysmithClient {
     isBase64: boolean,
     targetVaultId?: string | null,
     importPassphrase?: string,
+    options?: VaultImportOptions,
   ): Promise<ImportSummary> {
     return invokeCore<ImportSummary>('vault_import', {
       format,
@@ -531,6 +540,9 @@ class KeysmithTauriClient implements KeysmithClient {
       isBase64,
       targetVaultId: targetVaultId ?? null,
       importPassphrase: importPassphrase?.trim() || null,
+      importKeyFilePath: options?.importKeyFilePath?.trim() || null,
+      importKeyFileBytesBase64: options?.importKeyFileBytesBase64?.trim() || null,
+      sourceFilePath: options?.sourceFilePath?.trim() || null,
     });
   }
 
@@ -622,6 +634,10 @@ class KeysmithTauriClient implements KeysmithClient {
       if (isCommandMissingError(err)) return [];
       throw err;
     }
+  }
+
+  async localVaultSwitch(vaultId: string): Promise<SessionState> {
+    return invokeCore<SessionState>('local_vault_switch', { vaultId });
   }
 
   async localVaultRemoveProfile(vaultId: string): Promise<void> {
@@ -1333,10 +1349,19 @@ class KeysmithPrototypeClient implements KeysmithClient {
     ];
   }
 
-  async accountSwitch(_accountId: string): Promise<SessionState> {
-    this.session = { ...this.session, status: 'Locked' };
+  async accountSwitch(accountId: string): Promise<SessionState> {
+    this.session = {
+      ...this.session,
+      accountId: accountId || DEMO_ACCOUNT_USER_ID,
+      mode: 'cloud',
+      local: undefined,
+      email: this.session.email || 'demo@keysmith.app',
+      displayName: this.session.displayName || 'Demo Account',
+      serverUrl: this.session.serverUrl || 'https://vault.example.com',
+      status: 'Locked',
+    };
     this.emit('session:state_changed', { status: 'Locked', reason: 'account_switch' });
-    return { ...this.session };
+    return structuredClone(this.session);
   }
 
   // --- Vaults & Import/Export ---
@@ -1405,6 +1430,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
     _isBase64: boolean,
     targetVaultId?: string | null,
     _importPassphrase?: string,
+    _options?: VaultImportOptions,
   ): Promise<ImportSummary> {
     const fallbackVault = targetVaultId || this.vaults.find((v) => v.isDefault)?.id || this.vaults[0]?.id || 'vault-personal';
     let importedItems = 0;
@@ -1806,6 +1832,38 @@ class KeysmithPrototypeClient implements KeysmithClient {
 
   async localVaultListProfiles(): Promise<LocalVaultProfile[]> {
     return structuredClone(this.demoLocalProfiles);
+  }
+
+  async localVaultSwitch(vaultId: string): Promise<SessionState> {
+    const clean = vaultId.trim().toLowerCase();
+    const prof = this.demoLocalProfiles.find((p) => p.vaultId.toLowerCase() === clean);
+    if (!prof) {
+      throw new KeysmithIpcError(`Local vault profile not found: ${vaultId}`, { code: 'NOT_FOUND' });
+    }
+    const cred = this.demoLocalVaultCreds.get(prof.vaultId);
+    this.session = {
+      ...this.session,
+      status: 'Locked',
+      accountId: prof.vaultId,
+      mode: 'local',
+      email: '',
+      serverUrl: '',
+      displayName: prof.displayName,
+      biometricEnabled: prof.biometricEnabled,
+      faviconEnabled: false,
+      local: {
+        vaultId: prof.vaultId,
+        displayName: prof.displayName,
+        targetPath: prof.targetPath,
+        requiresKeyFile: cred?.requiresKeyFile ?? false,
+        revision: cred?.revision ?? 0,
+        syncState: prof.pendingPush ? 'pending' : 'synced',
+        conflictCopyCount: cred?.conflictCopies.length ?? 0,
+        readOnlyHigherMinor: false,
+      },
+    };
+    this.emit('session:state_changed', { status: 'Locked', reason: 'local_switch' });
+    return structuredClone(this.session);
   }
 
   async localVaultRemoveProfile(vaultId: string): Promise<void> {

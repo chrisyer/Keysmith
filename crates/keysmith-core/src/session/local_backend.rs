@@ -20,7 +20,7 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::importers::emergency_kit::{generate_local_emergency_kit_pdf, LocalEmergencyKitInput};
-use crate::importers::{build_export_content, parse_import_payload_with_auth};
+use crate::importers::{build_export_content, parse_import_payload_with_options};
 use crate::local_vault::crypto::{
     derive_local_transformed_key, local_vault_error, LocalTransformedKey,
 };
@@ -28,7 +28,7 @@ use crate::local_vault::format::{
     decode_ksl1_bytes, inspect_header_reader, LocalVaultAuth,
 };
 use crate::local_vault::io::{
-    list_local_snapshots, save_local_snapshot, working_vault_dir,
+    list_local_snapshots, save_local_snapshot, working_path, working_vault_dir, LocalFileCoordinator,
 };
 use crate::local_vault::merge::merge_and_bound_item_history;
 use crate::local_vault::schema::{
@@ -297,13 +297,139 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn kdf_label_from_values(iterations: u32, memory_mib: u32, parallelism: u32) -> String {
+    format!("Argon2id (I={iterations}, M={memory_mib} MiB, P={parallelism})")
+}
+
 fn kdf_label_from_header(header: &crate::local_vault::format::OuterHeader) -> String {
-    format!(
-        "Argon2id (I={}, M={} MiB, P={})",
+    kdf_label_from_values(
         header.kdf_params.iterations,
         header.kdf_params.memory_mib,
-        header.kdf_params.parallelism
+        header.kdf_params.parallelism,
     )
+}
+
+fn load_local_session_prefs(
+    raw: &std::collections::HashMap<String, String>,
+    vault_id_hex: &str,
+    profile: Option<&LocalVaultProfile>,
+    default_auto_lock_minutes: u32,
+    default_clipboard_clear_seconds: u64,
+    default_trash_auto_purge_days: u32,
+    kdf_label: String,
+) -> LocalSessionPrefs {
+    let bool_pref = |key: &str, default: bool| -> bool {
+        raw.get(key).map(|v| v == "true").unwrap_or(default)
+    };
+
+    let travel_mode = bool_pref(&format!("local_travel_mode:{vault_id_hex}"), false);
+    // §2.5: Favicon fetching defaults to OFF in local mode unless explicitly opted in.
+    let favicon_enabled = bool_pref(&format!("local_favicon_enabled:{vault_id_hex}"), false);
+
+    let auto_lock_minutes = profile
+        .and_then(|p| p.auto_lock_minutes)
+        .unwrap_or(default_auto_lock_minutes);
+    let clipboard_clear_seconds = profile
+        .and_then(|p| p.clipboard_clear_seconds)
+        .unwrap_or(default_clipboard_clear_seconds);
+    let biometric_enabled = profile.map(|p| p.biometric_enabled).unwrap_or(false);
+
+    let quick_access_shortcut = raw
+        .get("local_pref_quick_access_shortcut")
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_QUICK_ACCESS_SHORTCUT.to_string());
+    let biometric_max_days = raw
+        .get("local_pref_biometric_max_days")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(7);
+
+    LocalSessionPrefs {
+        biometric_enabled,
+        auto_lock_minutes,
+        clipboard_clear_seconds,
+        close_to_tray: bool_pref("local_pref_close_to_tray", true),
+        lock_on_sleep: bool_pref("local_pref_lock_on_sleep", true),
+        screen_capture_protected: bool_pref("local_pref_screen_capture_protected", false),
+        vibrancy_enabled: bool_pref("local_pref_vibrancy_enabled", true),
+        favicon_enabled,
+        quick_access_shortcut,
+        biometric_max_days,
+        launch_at_login: bool_pref("local_pref_launch_at_login", false),
+        travel_mode,
+        trash_auto_purge_days: default_trash_auto_purge_days,
+        ssh_biometric_confirm: bool_pref("local_pref_ssh_biometric_confirm", false),
+        kdf_label,
+    }
+}
+
+pub(crate) fn build_locked_local_state_for_profile(
+    storage: &Storage,
+    app_data_dir: &Path,
+    coordinator: &dyn LocalFileCoordinator,
+    profile: &LocalVaultProfile,
+) -> Result<(crate::domain::LocalSessionInfo, LocalSessionPrefs, SyncStatus), CoreError> {
+    let target_inspect = inspect_local_vault_header(Path::new(&profile.target_path), coordinator);
+    let target_unavailable = target_inspect.is_err();
+    let header_opt = match target_inspect {
+        Ok(h) => Some(h),
+        Err(_) => working_path(app_data_dir, &profile.vault_id)
+            .ok()
+            .and_then(|wp| inspect_local_vault_header(&wp, coordinator).ok()),
+    };
+
+    let requires_key_file = header_opt
+        .as_ref()
+        .map(|h| h.requires_key_file)
+        .unwrap_or(false);
+    let kdf_label = header_opt
+        .as_ref()
+        .map(|h| {
+            kdf_label_from_values(
+                h.kdf_params.iterations,
+                h.kdf_params.memory_mib,
+                h.kdf_params.parallelism,
+            )
+        })
+        .unwrap_or_else(|| "Argon2id".to_string());
+
+    let sync_state = compute_sync_state(false, target_unavailable, profile.pending_push, &[]);
+    let info = crate::domain::LocalSessionInfo {
+        vault_id: profile.vault_id.clone(),
+        display_name: profile.display_name.clone(),
+        target_path: profile.target_path.clone(),
+        requires_key_file,
+        revision: 0,
+        sync_state,
+        last_pushed_at: None,
+        conflict_copy_count: 0,
+        read_only_higher_minor: false,
+    };
+
+    let raw = storage.get_all_app_settings().unwrap_or_default();
+    let prefs = load_local_session_prefs(
+        &raw,
+        &profile.vault_id,
+        Some(profile),
+        15,
+        30,
+        30,
+        kdf_label,
+    );
+
+    let sync_status = SyncStatus {
+        state: if target_unavailable {
+            SyncStateKind::Offline
+        } else {
+            SyncStateKind::Idle
+        },
+        pending_count: if profile.pending_push { 1 } else { 0 },
+        last_sync_at: String::new(),
+        message: None,
+        signalr_connected: false,
+    };
+
+    Ok((info, prefs, sync_status))
 }
 
 #[derive(Clone)]
@@ -337,64 +463,21 @@ impl LocalBackend {
             .storage
             .get_local_vault_profile(&bundle.vault_id_hex)?;
 
-        let bool_pref = |key: &str, default: bool| -> bool {
-            raw.get(key)
-                .map(|v| v == "true")
-                .unwrap_or(default)
-        };
-
-        let travel_mode = bool_pref(&format!("local_travel_mode:{}", bundle.vault_id_hex), false);
-        // §2.5: Favicon fetching defaults to OFF in local mode unless explicitly opted in.
-        let favicon_enabled = bool_pref(
-            &format!("local_favicon_enabled:{}", bundle.vault_id_hex),
-            false,
-        );
-
-        let auto_lock_minutes = profile
-            .as_ref()
-            .and_then(|p| p.auto_lock_minutes)
-            .unwrap_or(bundle.document.settings.auto_lock_minutes);
-        let clipboard_clear_seconds = profile
-            .as_ref()
-            .and_then(|p| p.clipboard_clear_seconds)
-            .unwrap_or(bundle.document.settings.clipboard_clear_seconds);
-        let biometric_enabled = profile
-            .as_ref()
-            .map(|p| p.biometric_enabled)
-            .unwrap_or(false);
-
-        let quick_access_shortcut = raw
-            .get("local_pref_quick_access_shortcut")
-            .cloned()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_QUICK_ACCESS_SHORTCUT.to_string());
-        let biometric_max_days = raw
-            .get("local_pref_biometric_max_days")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(7);
-
-        Ok(LocalSessionPrefs {
-            biometric_enabled,
-            auto_lock_minutes,
-            clipboard_clear_seconds,
-            close_to_tray: bool_pref("local_pref_close_to_tray", true),
-            lock_on_sleep: bool_pref("local_pref_lock_on_sleep", true),
-            screen_capture_protected: bool_pref("local_pref_screen_capture_protected", false),
-            vibrancy_enabled: bool_pref("local_pref_vibrancy_enabled", true),
-            favicon_enabled,
-            quick_access_shortcut,
-            biometric_max_days,
-            launch_at_login: bool_pref("local_pref_launch_at_login", false),
-            travel_mode,
-            trash_auto_purge_days: bundle.document.settings.trash_auto_purge_days,
-            ssh_biometric_confirm: bool_pref("local_pref_ssh_biometric_confirm", false),
-            kdf_label: kdf_label_from_header(&bundle.outer_header),
-        })
+        Ok(load_local_session_prefs(
+            &raw,
+            &bundle.vault_id_hex,
+            profile.as_ref(),
+            bundle.document.settings.auto_lock_minutes,
+            bundle.document.settings.clipboard_clear_seconds,
+            bundle.document.settings.trash_auto_purge_days,
+            kdf_label_from_header(&bundle.outer_header),
+        ))
     }
 
     fn activate_bundle(&self, bundle: LocalVaultBundle) -> Result<SessionState, CoreError> {
         let prefs = self.load_local_prefs(&bundle)?;
         let info = bundle.to_session_info();
+        let vault_id_hex = bundle.vault_id_hex.clone();
         let working = rebuild_working_set(&bundle.document, prefs.travel_mode, None, None);
 
         let sync_state_kind = match bundle.sync_state {
@@ -428,6 +511,11 @@ impl LocalBackend {
             needs_password: bundle.needs_password,
             device_label: default_device_label(),
         };
+
+        let _ = self.storage.set_app_setting("last_active_mode", "local");
+        let _ = self
+            .storage
+            .set_app_setting("last_active_local_vault_id", &vault_id_hex);
 
         let mut guard = self.write_state()?;
         guard.mode = AccountMode::Local;
@@ -1302,6 +1390,51 @@ impl LocalBackend {
         self.storage.list_local_vault_profiles()
     }
 
+    pub fn switch_profile(&self, vault_id: &str) -> Result<SessionState, CoreError> {
+        let normalized = vault_id.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(CoreError::Validation("vaultId 不能为空".to_string()));
+        }
+        let profile = self
+            .storage
+            .get_local_vault_profile(&normalized)?
+            .ok_or_else(|| CoreError::NotFound(format!("未找到本地库配置: {normalized}")))?;
+
+        let (app_data_dir, coordinator) = {
+            let guard = self.read_state()?;
+            (
+                guard.local_app_data_dir.clone(),
+                Arc::clone(&guard.local_coordinator),
+            )
+        };
+        let (info, prefs, sync_status) = build_locked_local_state_for_profile(
+            &self.storage,
+            &app_data_dir,
+            coordinator.as_ref(),
+            &profile,
+        )?;
+
+        let _ = self.storage.set_app_setting("last_active_mode", "local");
+        let _ = self
+            .storage
+            .set_app_setting("last_active_local_vault_id", &normalized);
+
+        let mut guard = self.write_state()?;
+        guard.unlocked = None;
+        guard.mode = AccountMode::Local;
+        guard.account = None;
+        guard.local_info = Some(info);
+        guard.local_prefs = prefs;
+        guard.sync_status = sync_status;
+        guard.last_activity = Instant::now();
+        guard.last_server_revision = None;
+
+        Ok(build_local_session_state(
+            &guard,
+            self.biometric.is_available(),
+        ))
+    }
+
     pub fn remove_profile(&self, vault_id: &str) -> Result<(), CoreError> {
         let normalized = vault_id.trim().to_ascii_lowercase();
         if normalized.is_empty() {
@@ -1312,6 +1445,19 @@ impl LocalBackend {
             .biometric
             .delete_unlock_key(&biometric_key_name(&normalized));
         self.storage.delete_local_vault_profile(&normalized)?;
+        if let Ok(settings) = self.storage.get_all_app_settings() {
+            if settings
+                .get("last_active_local_vault_id")
+                .map(|v| v == &normalized)
+                .unwrap_or(false)
+            {
+                let _ = self
+                    .storage
+                    .delete_app_setting("last_active_local_vault_id");
+            }
+        }
+
+        let fallback_account = self.storage.load_primary_account().ok().flatten();
 
         let app_data_dir = {
             let mut guard = self.write_state()?;
@@ -1326,18 +1472,35 @@ impl LocalBackend {
                 guard.unlocked = None;
                 guard.local_info = None;
                 guard.local_prefs = LocalSessionPrefs::default();
-                guard.mode = if guard.account.is_some() {
-                    AccountMode::Cloud
+                guard.mode = AccountMode::Cloud;
+                guard.account = fallback_account.clone();
+                if let Some(ref acc) = fallback_account {
+                    let pending = self.storage.count_pending_dirty(&acc.id).unwrap_or(0);
+                    guard.last_server_revision = self
+                        .storage
+                        .get_all_app_settings()
+                        .ok()
+                        .and_then(|m| m.get(&format!("server_revision:{}", acc.id)).cloned())
+                        .filter(|s| !s.trim().is_empty());
+                    guard.sync_status = SyncStatus {
+                        state: SyncStateKind::Idle,
+                        pending_count: pending,
+                        last_sync_at: acc.last_sync_at.clone().unwrap_or_default(),
+                        message: None,
+                        signalr_connected: false,
+                    };
+                    let _ = self.storage.set_app_setting("last_active_mode", "cloud");
                 } else {
-                    AccountMode::Cloud
-                };
-                guard.sync_status = SyncStatus {
-                    state: SyncStateKind::Idle,
-                    pending_count: 0,
-                    last_sync_at: String::new(),
-                    message: None,
-                    signalr_connected: false,
-                };
+                    guard.last_server_revision = None;
+                    guard.sync_status = SyncStatus {
+                        state: SyncStateKind::Idle,
+                        pending_count: 0,
+                        last_sync_at: String::new(),
+                        message: None,
+                        signalr_connected: false,
+                    };
+                    let _ = self.storage.delete_app_setting("last_active_mode");
+                }
             }
             dir
         };
@@ -2288,13 +2451,14 @@ impl LocalBackend {
 
     // --- Importers & Exporters ---
 
-    pub fn vault_import_with_passphrase(
+    pub fn vault_import_with_options(
         &self,
         format: &str,
         data: &str,
         is_base64: bool,
         target_vault_id: Option<&str>,
         import_passphrase: Option<&str>,
+        import_key_file_bytes: Option<&[u8]>,
     ) -> Result<ImportSummary, CoreError> {
         {
             let guard = self.read_state()?;
@@ -2303,8 +2467,14 @@ impl LocalBackend {
             }
         }
 
-        let parsed =
-            parse_import_payload_with_auth(format, data, is_base64, import_passphrase, None)?;
+        let parsed = parse_import_payload_with_options(
+            format,
+            data,
+            is_base64,
+            import_passphrase,
+            import_key_file_bytes,
+            None,
+        )?;
 
         let mut vault_name_to_id: std::collections::HashMap<String, String> = {
             let guard = self.read_state()?;

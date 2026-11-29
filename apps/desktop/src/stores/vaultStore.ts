@@ -18,6 +18,7 @@ import type {
   WatchtowerReport,
 } from '../types/domain';
 import { useSessionStore } from './sessionStore';
+import { useUiStore } from './uiStore';
 
 export function countActiveSends(list: SendItem[]): number {
   const now = Date.now();
@@ -107,7 +108,7 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
 
   refreshAll: async (filter) => {
     const localMode = isLocalMode(useSessionStore.getState());
-    const [vaults, items, stats, report, syncStatus, sends, conflictCopies] = await Promise.all([
+    const [vaults, initialItems, stats, report, syncStatus, sends, conflictCopies] = await Promise.all([
       tauriClient.vaultList(),
       tauriClient.itemList(filter),
       tauriClient.itemGetAllStats(),
@@ -116,6 +117,12 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
       localMode ? Promise.resolve([] as SendItem[]) : tauriClient.sendList().catch(() => [] as SendItem[]),
       localMode ? tauriClient.localVaultListConflictCopies().catch(() => [] as string[]) : Promise.resolve([] as string[]),
     ]);
+
+    let items = initialItems;
+    if (filter.vaultId && !vaults.some((v) => v.id === filter.vaultId)) {
+      useUiStore.getState().setActiveVault(null);
+      items = await tauriClient.itemList({ ...filter, vaultId: null });
+    }
 
     const currentActiveId = get().activeItemId;
     const stillExists = currentActiveId && items.some((i) => i.id === currentActiveId);
@@ -142,12 +149,17 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
   },
 
   refreshItems: async (filter) => {
-    const [items, stats, report, vaults] = await Promise.all([
+    const [initialItems, stats, report, vaults] = await Promise.all([
       tauriClient.itemList(filter),
       tauriClient.itemGetAllStats(),
       tauriClient.watchtowerScan(false),
       tauriClient.vaultList(),
     ]);
+    let items = initialItems;
+    if (filter.vaultId && !vaults.some((v) => v.id === filter.vaultId)) {
+      useUiStore.getState().setActiveVault(null);
+      items = await tauriClient.itemList({ ...filter, vaultId: null });
+    }
     const currentActiveId = get().activeItemId;
     const stillExists = currentActiveId && items.some((i) => i.id === currentActiveId);
     const nextId = stillExists ? currentActiveId : (items[0]?.id ?? null);

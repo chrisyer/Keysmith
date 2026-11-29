@@ -160,6 +160,17 @@ function MainWorkspaceApp() {
     );
 
     const unsubState = tauriClient.onEvent('session:state_changed', ({ status, reason }) => {
+      if (
+        reason === 'account_switch' ||
+        reason === 'local_switch' ||
+        reason === 'local_remove_profile' ||
+        reason === 'logout'
+      ) {
+        resetSensitiveUiOnLock();
+        clearOnLock();
+        void useSessionStore.getState().refreshSessionState();
+        return;
+      }
       setAuthStatus(status);
       if (status !== 'Unlocked') {
         resetSensitiveUiOnLock();
@@ -334,7 +345,7 @@ function MainWorkspaceApp() {
   const editorDraft = useMemo(() => {
     if (!isEditing) return null;
     if (creatingDraftCategory) {
-      const targetVault = activeVaultId ?? vaults.find((v) => v.isDefault)?.id ?? vaults[0]?.id ?? 'vault-personal';
+      const targetVault = activeVaultId ?? vaults.find((v) => v.isDefault)?.id ?? vaults[0]?.id ?? 'personal';
       return createEmptyDraft(creatingDraftCategory, targetVault, locale);
     }
     if (activeItem) {

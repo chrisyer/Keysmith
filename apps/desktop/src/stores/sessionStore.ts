@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { isLocalMode, tauriClient } from '../services/tauriClient';
 import type {
+  AccountMode,
   AccountSummary,
   AppSettings,
   AppSettingsPatch,
@@ -55,10 +56,30 @@ interface SessionStore extends SessionState {
   refreshSessionState: () => Promise<void>;
   lock: (reason?: string) => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
+  switchLocalVault: (vaultId: string) => Promise<void>;
   updateProfile: (displayName: string) => Promise<{ rpId: string; userId: string; name: string; displayName: string }>;
   updatePreferences: (patch: SessionPreferencesPatch) => Promise<void>;
   updateAppSettings: (patch: AppSettingsPatch) => Promise<AppSettings>;
   setAppSettings: (settings: AppSettings) => void;
+}
+
+function normalizeSessionPatch(next: SessionState): SessionState & { mode: AccountMode } {
+  const mode: AccountMode = next.mode ?? 'cloud';
+  return {
+    ...next,
+    mode,
+    local: mode === 'local' ? next.local : undefined,
+  };
+}
+
+function sessionIdentityKey(s: {
+  mode?: AccountMode;
+  accountId?: string;
+  local?: { vaultId?: string };
+}): string {
+  const mode: AccountMode = s.mode ?? 'cloud';
+  const id = mode === 'local' ? (s.local?.vaultId ?? s.accountId ?? '') : (s.accountId ?? '');
+  return `${mode}:${id}`;
 }
 
 function sanitizeUiForSessionMode(state: SessionState): void {
@@ -126,8 +147,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
       sanitizeUiForSessionMode(state);
       set({
-        ...state,
-        mode: state.mode ?? 'cloud',
+        ...normalizeSessionPatch(state),
         savedAccounts: accounts,
         localProfiles,
         appSettings: settings,
@@ -162,16 +182,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   setAuthStatus: (status) => set({ status }),
 
   login: async (params) => {
+    const prevKey = sessionIdentityKey(get());
     const next = await tauriClient.authLogin(params);
     const [accounts, localProfiles, settings] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
       tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
       tauriClient.appSettingsGet().catch(() => get().appSettings),
     ]);
+    if (prevKey !== sessionIdentityKey(next)) {
+      useUiStore.getState().resetVaultContext();
+    }
     sanitizeUiForSessionMode(next);
     set({
-      ...next,
-      mode: next.mode ?? 'cloud',
+      ...normalizeSessionPatch(next),
       savedAccounts: accounts,
       localProfiles,
       appSettings: settings,
@@ -181,15 +204,18 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   register: async (params) => {
+    const prevKey = sessionIdentityKey(get());
     const next = await tauriClient.authRegister(params);
     const [accounts, localProfiles] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
       tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
     ]);
+    if (prevKey !== sessionIdentityKey(next)) {
+      useUiStore.getState().resetVaultContext();
+    }
     sanitizeUiForSessionMode(next);
     set({
-      ...next,
-      mode: next.mode ?? 'cloud',
+      ...normalizeSessionPatch(next),
       savedAccounts: accounts,
       localProfiles,
       addingAccount: false,
@@ -198,15 +224,18 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   createLocalVault: async (input) => {
+    const prevKey = sessionIdentityKey(get());
     const next = await tauriClient.localVaultCreate(input);
     const [accounts, localProfiles] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
       tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
     ]);
+    if (prevKey !== sessionIdentityKey(next)) {
+      useUiStore.getState().resetVaultContext();
+    }
     sanitizeUiForSessionMode(next);
     set({
-      ...next,
-      mode: next.mode ?? 'local',
+      ...normalizeSessionPatch(next),
       savedAccounts: accounts,
       localProfiles,
       addingAccount: false,
@@ -216,15 +245,18 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   openLocalVault: async (input) => {
+    const prevKey = sessionIdentityKey(get());
     const next = await tauriClient.localVaultOpen(input);
     const [accounts, localProfiles] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
       tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
     ]);
+    if (prevKey !== sessionIdentityKey(next)) {
+      useUiStore.getState().resetVaultContext();
+    }
     sanitizeUiForSessionMode(next);
     set({
-      ...next,
-      mode: next.mode ?? 'local',
+      ...normalizeSessionPatch(next),
       savedAccounts: accounts,
       localProfiles,
       addingAccount: false,
@@ -234,6 +266,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   removeLocalProfile: async (vaultId) => {
+    const prevKey = sessionIdentityKey(get());
     await tauriClient.localVaultRemoveProfile(vaultId);
     const isRemovingActive = isLocalMode(get()) && get().local?.vaultId === vaultId;
     const [nextState, accounts, localProfiles] = await Promise.all([
@@ -242,9 +275,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
     ]);
     if (nextState) {
+      if (prevKey !== sessionIdentityKey(nextState)) {
+        useUiStore.getState().resetVaultContext();
+      }
       set({
-        ...nextState,
-        mode: nextState.mode ?? 'cloud',
+        ...normalizeSessionPatch(nextState),
         savedAccounts: accounts,
         localProfiles,
         addingAccount: false,
@@ -257,18 +292,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   setLocalTarget: async (path) => {
     const next = await tauriClient.localVaultSetTarget(path);
     const localProfiles = await tauriClient.localVaultListProfiles().catch(() => get().localProfiles);
-    set({ ...next, mode: next.mode ?? 'local', localProfiles });
+    set({ ...normalizeSessionPatch(next), localProfiles });
     return next;
   },
 
   changeLocalCredentials: async (input) => {
     const next = await tauriClient.localVaultChangeCredentials(input);
     const localProfiles = await tauriClient.localVaultListProfiles().catch(() => get().localProfiles);
-    set({ ...next, mode: next.mode ?? 'local', localProfiles });
+    set({ ...normalizeSessionPatch(next), localProfiles });
     return next;
   },
 
   logout: async (clearLocalCache = false) => {
+    const prevKey = sessionIdentityKey(get());
     if (isLocalMode(get()) && get().local?.vaultId) {
       await get().removeLocalProfile(get().local!.vaultId);
       return;
@@ -279,9 +315,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
       tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
     ]);
+    if (prevKey !== sessionIdentityKey(nextState)) {
+      useUiStore.getState().resetVaultContext();
+    }
     set({
-      ...nextState,
-      mode: nextState.mode ?? 'cloud',
+      ...normalizeSessionPatch(nextState),
       savedAccounts: accounts,
       localProfiles,
       addingAccount: false,
@@ -302,12 +340,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         keyFileBytesBase64: keyFile?.keyFileBytesBase64,
       });
       sanitizeUiForSessionMode(next);
-      set({ ...next, mode: next.mode ?? 'local', addingAccount: false });
+      set({ ...normalizeSessionPatch(next), addingAccount: false });
       return;
     }
     const next = await tauriClient.sessionUnlockPassword(masterPassword);
     sanitizeUiForSessionMode(next);
-    set({ ...next, mode: next.mode ?? 'cloud', addingAccount: false });
+    set({ ...normalizeSessionPatch(next), addingAccount: false });
   },
 
   unlockWithBiometric: async () => {
@@ -316,13 +354,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       ? await tauriClient.localVaultUnlockBiometric(state.local?.vaultId)
       : await tauriClient.sessionUnlockBiometric();
     sanitizeUiForSessionMode(next);
-    set({ ...next, mode: next.mode ?? state.mode ?? 'cloud', addingAccount: false });
+    set({
+      ...normalizeSessionPatch(next),
+      addingAccount: false,
+    });
   },
 
   refreshSessionState: async () => {
+    const prevKey = sessionIdentityKey(get());
     const next = await tauriClient.sessionGetState();
+    if (prevKey !== sessionIdentityKey(next)) {
+      useUiStore.getState().resetVaultContext();
+    }
     sanitizeUiForSessionMode(next);
-    set({ ...next, mode: next.mode ?? 'cloud' });
+    set({ ...normalizeSessionPatch(next) });
   },
 
   lock: async (reason = 'manual') => {
@@ -336,10 +381,26 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
       tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
     ]);
+    useUiStore.getState().resetVaultContext();
     sanitizeUiForSessionMode(next);
     set({
-      ...next,
-      mode: next.mode ?? 'cloud',
+      ...normalizeSessionPatch(next),
+      savedAccounts: accounts,
+      localProfiles,
+      addingAccount: false,
+    });
+  },
+
+  switchLocalVault: async (vaultId) => {
+    const next = await tauriClient.localVaultSwitch(vaultId);
+    const [accounts, localProfiles] = await Promise.all([
+      tauriClient.accountList().catch(() => [] as AccountSummary[]),
+      tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
+    ]);
+    useUiStore.getState().resetVaultContext();
+    sanitizeUiForSessionMode(next);
+    set({
+      ...normalizeSessionPatch(next),
       savedAccounts: accounts,
       localProfiles,
       addingAccount: false,
@@ -354,7 +415,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   updatePreferences: async (patch) => {
     const next = await tauriClient.sessionUpdatePreferences(patch);
-    set({ ...next, mode: next.mode ?? get().mode ?? 'cloud' });
+    set({ ...normalizeSessionPatch(next) });
   },
 
   updateAppSettings: async (patch) => {

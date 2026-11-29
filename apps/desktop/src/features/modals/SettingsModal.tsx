@@ -130,6 +130,7 @@ export function SettingsModal() {
   const refreshSessionState = useSessionStore((s) => s.refreshSessionState);
   const updateProfile = useSessionStore((s) => s.updateProfile);
   const switchAccount = useSessionStore((s) => s.switchAccount);
+  const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const logout = useSessionStore((s) => s.logout);
   const setLocalTarget = useSessionStore((s) => s.setLocalTarget);
@@ -176,6 +177,7 @@ export function SettingsModal() {
   const [importFormat, setImportFormat] = useState<ExtendedImportFormat>('bitwarden_json');
   const [importTargetVaultId, setImportTargetVaultId] = useState('');
   const [importPassphrase, setImportPassphrase] = useState('');
+  const [importKdbxKeyFile, setImportKdbxKeyFile] = useState<KeyFileSelection>({ path: '' });
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<ImportSummary | null>(null);
 
@@ -461,9 +463,17 @@ export function SettingsModal() {
         importFormat === 'keysmith_encrypted_json' || importFormat === 'kdbx'
           ? importPassphrase
           : undefined,
+        importFormat === 'kdbx' &&
+          (importKdbxKeyFile.path.trim() || importKdbxKeyFile.bytesBase64)
+          ? {
+              importKeyFilePath: importKdbxKeyFile.path.trim() || undefined,
+              importKeyFileBytesBase64: importKdbxKeyFile.bytesBase64 || undefined,
+            }
+          : undefined,
       );
       setImportResult(summary);
       setImportPassphrase('');
+      setImportKdbxKeyFile({ path: '' });
       await refreshAll(getFilter());
       showToast({
         label: dict.settings.tabs.import_export,
@@ -2136,6 +2146,18 @@ export function SettingsModal() {
                     />
                   )}
 
+                  {importFormat === 'kdbx' && (
+                    <KeyFileInput
+                      compact
+                      label={dict.localVault.keyFileSectionLabel}
+                      value={importKdbxKeyFile}
+                      onChange={setImportKdbxKeyFile}
+                      onHint={(msg) =>
+                        showToast({ label: dict.settings.tabs.import_export, text: msg, kind: 'warning' })
+                      }
+                    />
+                  )}
+
                   <div className="flex justify-end">
                     <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium cursor-pointer shrink-0">
                       <ArrowDownToLine size={14} />
@@ -3039,13 +3061,22 @@ export function SettingsModal() {
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => {
+                                onClick={async () => {
                                   setSettingsOpen(false);
-                                  setPendingLocalAuthTarget({
-                                    kind: 'open_local',
-                                    path: prof.targetPath,
-                                  });
-                                  startAddingAccount();
+                                  try {
+                                    await switchLocalVault(prof.vaultId);
+                                  } catch (err) {
+                                    showToast({
+                                      label: prof.displayName,
+                                      text: err instanceof Error ? err.message : String(err),
+                                      kind: 'warning',
+                                    });
+                                    setPendingLocalAuthTarget({
+                                      kind: 'open_local',
+                                      path: prof.targetPath,
+                                    });
+                                    startAddingAccount();
+                                  }
                                 }}
                                 className="px-3 py-1.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
                               >
@@ -3080,9 +3111,17 @@ export function SettingsModal() {
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => {
+                                onClick={async () => {
                                   setSettingsOpen(false);
-                                  void switchAccount(acct.id);
+                                  try {
+                                    await switchAccount(acct.id);
+                                  } catch (err) {
+                                    showToast({
+                                      label: acct.email,
+                                      text: err instanceof Error ? err.message : String(err),
+                                      kind: 'warning',
+                                    });
+                                  }
                                 }}
                                 className="px-3 py-1.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
                               >

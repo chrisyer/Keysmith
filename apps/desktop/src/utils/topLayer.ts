@@ -145,13 +145,40 @@ function positionAnchoredPopover(popover: HTMLElement, trigger: Element): void {
   popover.style.margin = '0';
 }
 
+function supportsNativeAnchorPositioning(): boolean {
+  return Boolean(
+    window.CSS?.supports?.('position-area', 'block-end') &&
+      window.CSS?.supports?.('anchor-name', '--ks-probe') &&
+      window.CSS?.supports?.('position-anchor', '--ks-probe'),
+  );
+}
+
+function needsFallbackPositioning(popover: HTMLElement, trigger: Element): boolean {
+  const popRect = popover.getBoundingClientRect();
+  const trigRect = trigger.getBoundingClientRect();
+  if (popRect.width === 0 && popRect.height === 0) return false;
+  if (popRect.right < 0 || popRect.bottom < 0 || popRect.left > window.innerWidth || popRect.top > window.innerHeight) {
+    return true;
+  }
+  const isEnd = popover.classList.contains('ks-anchored-popover-end');
+  const expectedLeft = isEnd ? trigRect.right - popRect.width : trigRect.left;
+  const nearOrigin = popRect.left <= 2 && popRect.top <= 2 && trigRect.top > 40;
+  const horizontalDelta = Math.abs(popRect.left - expectedLeft);
+  if (nearOrigin || horizontalDelta > Math.max(popRect.width, 320)) {
+    return true;
+  }
+  const spaceBelow = window.innerHeight - trigRect.bottom;
+  if (trigRect.top < 180 && spaceBelow > popRect.height + 24 && popRect.top > trigRect.bottom + 80) {
+    return true;
+  }
+  return false;
+}
+
 export function installAnchoredPopoverFallback(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return () => {};
   }
-  if (window.CSS?.supports?.('position-area', 'block-end')) {
-    return () => {};
-  }
+  const nativeAnchorSupported = supportsNativeAnchorPositioning();
 
   const onToggle = (e: Event) => {
     const target = e.target;
@@ -166,9 +193,15 @@ export function installAnchoredPopoverFallback(): () => void {
     const trigger = findPopoverTrigger(target, toggleEv.source);
     if (!trigger) return;
 
-    const apply = () => positionAnchoredPopover(target, trigger);
+    const apply = () => {
+      if (!nativeAnchorSupported || needsFallbackPositioning(target, trigger)) {
+        positionAnchoredPopover(target, trigger);
+      }
+    };
     apply();
     if (target.getBoundingClientRect().width === 0) {
+      requestAnimationFrame(apply);
+    } else if (nativeAnchorSupported) {
       requestAnimationFrame(apply);
     }
   };

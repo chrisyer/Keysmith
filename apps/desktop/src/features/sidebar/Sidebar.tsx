@@ -100,6 +100,7 @@ export function Sidebar() {
   const syncMode = useSessionStore((s) => s.appSettings.syncMode ?? 'auto');
   const lock = useSessionStore((s) => s.lock);
   const switchAccount = useSessionStore((s) => s.switchAccount);
+  const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
 
@@ -237,11 +238,17 @@ export function Sidebar() {
                   <button
                     key={`local:${prof.vaultId}`}
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       accountPopoverRef.current?.hidePopover?.();
                       if (!isActiveLocal) {
-                        setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
-                        startAddingAccount();
+                        try {
+                          await switchLocalVault(prof.vaultId);
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : String(err);
+                          showToast({ label: prof.displayName, text: msg, kind: 'warning' });
+                          setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
+                          startAddingAccount();
+                        }
                       }
                     }}
                     className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
@@ -273,10 +280,18 @@ export function Sidebar() {
                   <button
                     key={acct.id}
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       accountPopoverRef.current?.hidePopover?.();
                       if (!isActiveCloud) {
-                        void switchAccount(acct.id);
+                        try {
+                          await switchAccount(acct.id);
+                        } catch (err) {
+                          showToast({
+                            label: acct.email,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        }
                       }
                     }}
                     className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"

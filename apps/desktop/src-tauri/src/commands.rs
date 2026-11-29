@@ -724,15 +724,21 @@ pub async fn vault_import(
     is_base64: bool,
     target_vault_id: Option<String>,
     import_passphrase: Option<String>,
+    import_key_file_path: Option<String>,
+    import_key_file_bytes_base64: Option<String>,
+    source_file_path: Option<String>,
 ) -> Result<ImportSummary, CoreError> {
     let summary = state
         .core
-        .vault_import_with_passphrase(
+        .vault_import_with_options(
             &format,
             &data,
             is_base64,
             target_vault_id.as_deref(),
             import_passphrase.as_deref(),
+            import_key_file_path.as_deref(),
+            import_key_file_bytes_base64.as_deref(),
+            source_file_path.as_deref(),
         )
         .await?;
     emit_data_changed(&app, true, Vec::new(), Vec::new());
@@ -2619,6 +2625,24 @@ pub async fn local_vault_list_profiles(
 }
 
 #[tauri::command]
+pub async fn local_vault_switch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: String,
+) -> Result<SessionState, CoreError> {
+    crate::ipc_socket::clear_ssh_approval_cache();
+    destroy_floating_windows_and_wipe(&app);
+    let core = Arc::clone(&state.core);
+    let session = run_blocking(move || core.local_vault_switch(&vault_id)).await??;
+    emit_session_state(&app, &session, "local_switch");
+    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    apply_window_preferences(&app, &session);
+    let _ = update_global_shortcut(&app, &session.quick_access_shortcut);
+    poke_signalr(&state);
+    Ok(session)
+}
+
+#[tauri::command]
 pub async fn local_vault_remove_profile(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2702,11 +2726,27 @@ fn pick_native_file(
         let prompt = title.unwrap_or("Select File").replace('"', "\\\"");
         let type_clause = match extensions {
             Some(exts) if !exts.is_empty() => {
-                let items: Vec<String> = exts
+                let normalized: Vec<String> = exts
                     .iter()
-                    .map(|e| format!("\"{}\"", e.trim_start_matches('.').replace('"', "")))
+                    .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|e| !e.is_empty())
                     .collect();
-                format!(" of type {{{}}}", items.join(", "))
+                let should_omit = normalized.is_empty()
+                    || normalized.iter().any(|e| {
+                        matches!(
+                            e.as_str(),
+                            "*" | "*.*" | "keysmith" | "kdbx" | "key" | "keyx" | "1pux"
+                        )
+                    });
+                if should_omit {
+                    String::new()
+                } else {
+                    let items: Vec<String> = normalized
+                        .into_iter()
+                        .map(|e| format!("\"{}\"", e.replace('"', "")))
+                        .collect();
+                    format!(" of type {{{}}}", items.join(", "))
+                }
             }
             _ => String::new(),
         };
