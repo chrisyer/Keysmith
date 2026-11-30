@@ -1087,6 +1087,8 @@ export const ja = {
     errTargetPathRequired: '.keysmith ファイルのパスを指定してください。',
     errLocalFileDialogHint: 'ファイルパスを直接入力してください（この環境ではネイティブダイアログを利用できません）。',
     syncStateSynced: 'ファイルに保存済み',
+    syncFileNowBtn: 'ローカルファイルを同期',
+    savedRelativePrefix: '保存済み · {time}',
     syncStatePending: '同期待ち',
     syncStateConflictCopies: '競合コピー {count} 件',
     syncStateTargetUnavailable: 'ファイル利用不可',

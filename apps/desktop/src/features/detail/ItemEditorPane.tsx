@@ -20,6 +20,7 @@ import {
   Mail,
   MoreHorizontal,
   Palette,
+  Pencil,
   Phone,
   Plus,
   QrCode,
@@ -249,6 +250,8 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   const [sshGenerating, setSshGenerating] = useState(false);
   const [qrBusyFieldId, setQrBusyFieldId] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [editingLabelFieldId, setEditingLabelFieldId] = useState<string | null>(null);
+  const [editingLabelOriginal, setEditingLabelOriginal] = useState('');
   const [revealedFieldIds, setRevealedFieldIds] = useState<Record<string, boolean>>({});
   const [addMenuState, setAddMenuState] = useState<{
     sectionId: string;
@@ -343,6 +346,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
     const nextBaseline = structuredClone(initialDraft);
     setBaselineDraft(nextBaseline);
     setDraft(structuredClone(nextBaseline));
+    setEditingLabelFieldId(null);
     setDomainIconHost(initialDraft.icon?.kind === 'domain' ? initialDraft.icon.host : '');
     setLinkedSearch('');
     setConfirmDiscard(false);
@@ -1298,14 +1302,59 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
 
                     <div className="min-w-0 flex-1 flex flex-col gap-0.5">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <input
-                          type="text"
-                          tabIndex={-1}
-                          value={field.label}
-                          onChange={(e) => updateField(section.id, field.id, { label: e.target.value })}
-                          placeholder={dict.editor.fieldLabelPlaceholder}
-                          className="min-w-0 flex-1 bg-transparent border-0 p-0 text-[11.5px] font-medium text-[var(--text-secondary)] focus:text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/70 focus:outline-none"
-                        />
+                        {editingLabelFieldId === field.id || field.label.trim().length === 0 ? (
+                          <input
+                            type="text"
+                            tabIndex={-1}
+                            autoFocus={editingLabelFieldId === field.id}
+                            value={field.label}
+                            onChange={(e) => updateField(section.id, field.id, { label: e.target.value })}
+                            onBlur={() => setEditingLabelFieldId(null)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setEditingLabelFieldId(null);
+                                const rowEl = fieldCardRefs.current.get(`${section.id}:${field.id}`);
+                                rowEl?.querySelector<HTMLElement>('[data-field-value-input="true"]')?.focus();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                updateField(section.id, field.id, { label: editingLabelOriginal });
+                                setEditingLabelFieldId(null);
+                              }
+                            }}
+                            placeholder={dict.editor.fieldLabelPlaceholder}
+                            className="min-w-0 flex-1 bg-transparent border-0 p-0 text-[11.5px] font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/70 focus:outline-none"
+                          />
+                        ) : (
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                setEditingLabelOriginal(field.label);
+                                setEditingLabelFieldId(field.id);
+                              }}
+                              className="text-[11.5px] font-medium text-[var(--text-secondary)] truncate select-none"
+                            >
+                              {field.label}
+                            </span>
+                            <button
+                              type="button"
+                              tabIndex={-1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingLabelOriginal(field.label);
+                                setEditingLabelFieldId(field.id);
+                              }}
+                              aria-label={dict.editor.fieldLabelPlaceholder}
+                              title={dict.editor.fieldLabelPlaceholder}
+                              className="ks-row-reveal p-0.5 rounded hover:bg-[var(--bg-selected)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer shrink-0"
+                            >
+                              <Pencil size={10} />
+                            </button>
+                          </div>
+                        )}
                         {field.sensitive &&
                           field.fieldType !== 'password' &&
                           field.fieldType !== 'totp' && (

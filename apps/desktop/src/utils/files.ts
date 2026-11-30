@@ -65,6 +65,50 @@ export function downloadExportResult(
   URL.revokeObjectURL(url);
 }
 
+export async function saveExportResult(
+  res: ExportResult,
+  options?: {
+    mimeType?: string;
+    isBase64?: boolean;
+    title?: string;
+    extensions?: string[];
+  },
+): Promise<{ saved: boolean; path?: string }> {
+  const mimeType = options?.mimeType ?? 'application/octet-stream';
+  const isBase64 = Boolean(options?.isBase64);
+  const inferredExt = res.fileName.includes('.')
+    ? [res.fileName.split('.').pop()!.toLowerCase()]
+    : undefined;
+  const extensions = options?.extensions ?? inferredExt;
+
+  if (isTauriRuntime()) {
+    try {
+      const picked = await tryNativePickFilePath({
+        mode: 'save',
+        title: options?.title,
+        defaultName: res.fileName,
+        extensions,
+      });
+      if (!picked) {
+        return { saved: false };
+      }
+      const writtenPath = await invoke<string>('save_export_file', {
+        path: picked,
+        content: res.content,
+        isBase64,
+      });
+      return { saved: true, path: writtenPath || picked };
+    } catch (err) {
+      if (!isCommandMissingError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  downloadExportResult(res, mimeType, isBase64);
+  return { saved: true, path: res.fileName };
+}
+
 /**
  * Attempts a native Tauri file dialog command if registered by the backend;
  * returns null if unavailable so the UI cleanly falls back to path input or browser file input.

@@ -107,7 +107,9 @@ pub fn set_main_window_compact(app: &AppHandle, compact: bool) {
 }
 
 pub fn emit_session_state(app: &AppHandle, state: &SessionState, reason: &str) {
-    set_main_window_compact(app, state.status == AuthStatus::Locked);
+    if state.status != AuthStatus::Locked {
+        set_main_window_compact(app, false);
+    }
     let status = serde_json::to_value(state.status)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -635,7 +637,6 @@ pub async fn session_lock(
     let core = Arc::clone(&state.core);
     let r_clone = r.clone();
     run_blocking(move || core.session_lock(&r_clone)).await??;
-    set_main_window_compact(&app, true);
     poke_signalr(&state);
     let _ = app.emit(
         EVENT_SESSION_STATE_CHANGED,
@@ -2762,6 +2763,36 @@ pub async fn local_vault_save_file(
     .await?
 }
 
+pub(crate) fn write_export_file_bytes(
+    path: &str,
+    content: &str,
+    is_base64: bool,
+) -> Result<String, CoreError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation("导出保存路径不能为空".to_string()));
+    }
+    let bytes = if is_base64 {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        let compact: String = content.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        B64.decode(compact)
+            .map_err(|e| CoreError::Validation(format!("无效的 Base64 导出内容: {e}")))?
+    } else {
+        content.as_bytes().to_vec()
+    };
+    keysmith_core::local_vault::io::atomic_write_bytes(std::path::Path::new(trimmed), &bytes)?;
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+pub async fn save_export_file(
+    path: String,
+    content: String,
+    is_base64: bool,
+) -> Result<String, CoreError> {
+    run_blocking(move || write_export_file_bytes(&path, &content, is_base64)).await?
+}
+
 fn pick_native_file(
     title: Option<&str>,
     extensions: Option<&[String]>,
@@ -2926,6 +2957,20 @@ fn save_native_file(
     }
     #[cfg(target_os = "linux")]
     {
+        let append_ext = |path: &mut String| {
+            if let Some(ext) = extensions.and_then(|e| e.first()) {
+                let clean_ext = ext.trim_start_matches('.');
+                if !clean_ext.is_empty()
+                    && !path.is_empty()
+                    && !path
+                        .to_ascii_lowercase()
+                        .ends_with(&format!(".{}", clean_ext.to_ascii_lowercase()))
+                {
+                    path.push('.');
+                    path.push_str(clean_ext);
+                }
+            }
+        };
         let title_str = title.unwrap_or("Save File");
         let filename_arg = default_name.unwrap_or("vault.keysmith");
         if let Ok(out) = std::process::Command::new("zenity")
@@ -2939,14 +2984,25 @@ fn save_native_file(
             .output()
         {
             if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                append_ext(&mut path);
                 return Ok(if path.is_empty() { None } else { Some(path) });
             }
             return Ok(None);
         }
-        let _ = extensions;
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getsavefilename", filename_arg, "--title", title_str])
+            .output()
+        {
+            if out.status.success() {
+                let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                append_ext(&mut path);
+                return Ok(if path.is_empty() { None } else { Some(path) });
+            }
+            return Ok(None);
+        }
         Err(CoreError::Validation(
-            "未检测到系统保存文件选择器 (zenity)，请直接输入路径".to_string(),
+            "未检测到系统保存文件选择器 (zenity / kdialog)，请安装后重试".to_string(),
         ))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -3060,5 +3116,36 @@ mod ssh_config_tests {
         assert_eq!(once, "alice@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK123\n");
         let twice = upsert_allowed_signer_entry(&once, "ALICE@example.com", pubkey);
         assert_eq!(twice, once);
+    }
+
+    #[test]
+    fn write_export_file_bytes_handles_text_base64_and_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "keysmith-export-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let txt_path = dir.join("nested").join("export.json");
+        let written_txt = write_export_file_bytes(
+            txt_path.to_str().unwrap(),
+            "{\"ok\":true}",
+            false,
+        )
+        .unwrap();
+        assert_eq!(written_txt, txt_path.to_str().unwrap());
+        assert_eq!(std::fs::read(&txt_path).unwrap(), b"{\"ok\":true}");
+
+        let bin_path = dir.join("vault.kdbx");
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        let encoded = B64.encode(b"\x03\xd9\xa2\x9aKDBX_TEST");
+        write_export_file_bytes(bin_path.to_str().unwrap(), &encoded, true).unwrap();
+        assert_eq!(std::fs::read(&bin_path).unwrap(), b"\x03\xd9\xa2\x9aKDBX_TEST");
+
+        assert!(write_export_file_bytes("   ", "abc", false).is_err());
+        assert!(write_export_file_bytes(bin_path.to_str().unwrap(), "%%%bad%%%", true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

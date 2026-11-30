@@ -1087,6 +1087,8 @@ export const zhTW = {
     errTargetPathRequired: '請指定 .keysmith 檔案路徑。',
     errLocalFileDialogHint: '請直接輸入完整檔案路徑（目前環境不支援原生檔案選擇器）。',
     syncStateSynced: '已寫入檔案',
+    syncFileNowBtn: '同步本機檔案',
+    savedRelativePrefix: '已儲存 · {time}',
     syncStatePending: '待同步',
     syncStateConflictCopies: '發現 {count} 個衝突複本',
     syncStateTargetUnavailable: '目標檔案無法存取',

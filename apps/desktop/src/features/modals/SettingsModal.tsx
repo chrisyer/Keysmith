@@ -62,7 +62,7 @@ import type {
   SyncMode,
 } from '../../types/domain';
 import {
-  downloadExportResult,
+  saveExportResult,
   readFileAsBase64,
   readFileAsText,
   tryNativePickFilePath,
@@ -664,20 +664,28 @@ export function SettingsModal() {
         },
       );
       const isBinaryExport = exportFormat === 'kdbx';
-      downloadExportResult(
-        result,
-        exportFormat === 'csv'
-          ? 'text/csv;charset=utf-8'
-          : exportFormat === 'kdbx'
-            ? 'application/octet-stream'
-            : 'application/json;charset=utf-8',
-        isBinaryExport,
-      );
+      const saved = await saveExportResult(result, {
+        mimeType:
+          exportFormat === 'csv'
+            ? 'text/csv;charset=utf-8'
+            : exportFormat === 'kdbx'
+              ? 'application/octet-stream'
+              : 'application/json;charset=utf-8',
+        isBase64: isBinaryExport,
+        title: dict.settings.exportBtn,
+        extensions:
+          exportFormat === 'kdbx' ? ['kdbx'] : exportFormat === 'csv' ? ['csv'] : ['json'],
+      });
+      if (!saved.saved) return;
       setExportMasterPw('');
       setVerifyKeyFile({ path: '' });
       setExportPassphrase('');
       setExportKdbxKeyFile({ path: '' });
-      showToast({ label: dict.settings.tabs.import_export, text: result.fileName, kind: 'info' });
+      showToast({
+        label: dict.settings.tabs.import_export,
+        text: saved.path ?? result.fileName,
+        kind: 'info',
+      });
     } catch (err) {
       const msg = formatLocalVaultError(err, dict);
       setExportError(msg);
@@ -712,6 +720,29 @@ export function SettingsModal() {
     <ModalDialog
       open={open}
       onClose={() => setSettingsOpen(false)}
+      onEscapeIntercept={() => {
+        if (confirmRestoreSnapId !== null) {
+          setConfirmRestoreSnapId(null);
+          return true;
+        }
+        if (confirmRemoveLocalId !== null) {
+          setConfirmRemoveLocalId(null);
+          return true;
+        }
+        if (confirmLogout) {
+          setConfirmLogout(false);
+          return true;
+        }
+        if (faviconPrivacyConfirmOpen) {
+          setFaviconPrivacyConfirmOpen(false);
+          return true;
+        }
+        if (changeCredsOpen) {
+          setChangeCredsOpen(false);
+          return true;
+        }
+        return false;
+      }}
       ariaLabelledBy="settings-title"
       closedBy="any"
       className="rounded-xl w-[min(740px,94vw)] shadow-2xl"
@@ -1248,10 +1279,16 @@ export function SettingsModal() {
                         const res = localMode
                           ? await tauriClient.localVaultExportEmergencyKit()
                           : await tauriClient.vaultExportEmergencyKit();
-                        downloadExportResult(res, 'application/pdf', true);
+                        const saved = await saveExportResult(res, {
+                          mimeType: 'application/pdf',
+                          isBase64: true,
+                          title: dict.settings.emergencyKitTitle,
+                          extensions: ['pdf'],
+                        });
+                        if (!saved.saved) return;
                         showToast({
                           label: dict.settings.emergencyKitTitle,
-                          text: res.fileName,
+                          text: saved.path ?? res.fileName,
                           kind: 'info',
                         });
                       } catch (err) {
@@ -2904,28 +2941,54 @@ export function SettingsModal() {
                       {snapshots.map((snap) => (
                         <div
                           key={snap.id}
-                          className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                          className="px-3 py-2 flex flex-col gap-2 text-xs"
                         >
-                          <div className="min-w-0">
-                            <div className="font-medium text-[var(--text-primary)] truncate">
-                              {formatDateTime(snap.createdAt)}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-medium text-[var(--text-primary)] truncate">
+                                {formatDateTime(snap.createdAt)}
+                              </div>
+                              <div className="text-[11px] text-[var(--text-muted)] font-mono-tabular">
+                                {snap.vaultCount} vaults · {snap.itemCount} items ·{' '}
+                                {Math.max(1, Math.round(snap.sizeBytes / 1024))} KB
+                              </div>
                             </div>
-                            <div className="text-[11px] text-[var(--text-muted)] font-mono-tabular">
-                              {snap.vaultCount} vaults · {snap.itemCount} items ·{' '}
-                              {Math.max(1, Math.round(snap.sizeBytes / 1024))} KB
-                            </div>
+                            {confirmRestoreSnapId !== snap.id && (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={() => setConfirmRestoreSnapId(snap.id)}
+                                  className="px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 whitespace-nowrap"
+                                >
+                                  {dict.settings.snapshotRestoreBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={snapshotBusy}
+                                  onClick={async () => {
+                                    await tauriClient.snapshotDelete(snap.id);
+                                    setSnapshots((prev) => prev.filter((x) => x.id !== snap.id));
+                                  }}
+                                  aria-label={dict.common.delete}
+                                  className="p-1.5 rounded-md hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer shrink-0"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {confirmRestoreSnapId === snap.id ? (
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-[11px] text-[var(--status-warning)]">
-                                  {dict.settings.confirmRestoreText}
-                                </span>
+                          {confirmRestoreSnapId === snap.id && (
+                            <div className="p-2 rounded-md bg-[var(--status-warning)]/10 border border-[var(--status-warning)]/30 flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] text-[var(--status-warning)] flex-1 min-w-[180px] leading-snug">
+                                {dict.settings.confirmRestoreText}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
                                 <button
                                   type="button"
                                   disabled={snapshotBusy}
                                   onClick={() => setConfirmRestoreSnapId(null)}
-                                  className="px-2 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                                  className="px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] cursor-pointer shrink-0 whitespace-nowrap"
                                 >
                                   {dict.common.cancel}
                                 </button>
@@ -2957,36 +3020,13 @@ export function SettingsModal() {
                                       setSnapshotBusy(false);
                                     }
                                   }}
-                                  className="px-2.5 py-1 rounded-md bg-[var(--status-warning)] hover:opacity-90 text-[11px] font-medium text-white cursor-pointer"
+                                  className="px-2.5 py-1 rounded-md bg-[var(--status-warning)] hover:opacity-90 text-[11px] font-medium text-white cursor-pointer shrink-0 whitespace-nowrap"
                                 >
                                   {dict.common.confirm}
                                 </button>
                               </div>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={snapshotBusy}
-                                  onClick={() => setConfirmRestoreSnapId(snap.id)}
-                                  className="px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
-                                >
-                                  {dict.settings.snapshotRestoreBtn}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={snapshotBusy}
-                                  onClick={async () => {
-                                    await tauriClient.snapshotDelete(snap.id);
-                                    setSnapshots((prev) => prev.filter((x) => x.id !== snap.id));
-                                  }}
-                                  aria-label={dict.common.delete}
-                                  className="p-1.5 rounded-md hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              </>
-                            )}
-                          </div>
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -3474,10 +3514,16 @@ export function SettingsModal() {
                           setEmergencyBusy(true);
                           try {
                             const res = await tauriClient.localVaultExportEmergencyKit();
-                            downloadExportResult(res, 'application/pdf', true);
+                            const saved = await saveExportResult(res, {
+                              mimeType: 'application/pdf',
+                              isBase64: true,
+                              title: dict.settings.emergencyKitTitle,
+                              extensions: ['pdf'],
+                            });
+                            if (!saved.saved) return;
                             showToast({
                               label: dict.settings.emergencyKitTitle,
-                              text: res.fileName,
+                              text: saved.path ?? res.fileName,
                               kind: 'info',
                             });
                           } catch (err) {
@@ -3651,7 +3697,7 @@ export function SettingsModal() {
                                 <button
                                   type="button"
                                   onClick={() => setConfirmRemoveLocalId(null)}
-                                  className="px-2 py-1 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer"
+                                  className="px-2.5 py-1 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer shrink-0 whitespace-nowrap"
                                 >
                                   {dict.common.cancel}
                                 </button>
@@ -3674,7 +3720,7 @@ export function SettingsModal() {
                                       });
                                     }
                                   }}
-                                  className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer"
+                                  className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer shrink-0 whitespace-nowrap"
                                 >
                                   {dict.common.confirm}
                                 </button>
@@ -3767,7 +3813,7 @@ export function SettingsModal() {
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-3 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                   <button
                     type="button"
                     onClick={async () => {
@@ -3777,49 +3823,55 @@ export function SettingsModal() {
                         return;
                       }
                       await syncNow(getFilter());
-                      showToast({ label: dict.settings.syncNowBtn, text: dict.sidebar.syncing, kind: 'info' });
+                      showToast({
+                        label: localMode ? dict.localVault.syncFileNowBtn : dict.settings.syncNowBtn,
+                        text: dict.sidebar.syncing,
+                        kind: 'info',
+                      });
                     }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[13px] font-medium text-white cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[13px] font-medium text-white cursor-pointer shrink-0 whitespace-nowrap"
                   >
-                    <RefreshCw size={14} />
-                    {dict.settings.syncNowBtn} ({formatShortcutMac(shortcuts.syncVault)})
+                    {localMode ? <HardDrive size={14} /> : <RefreshCw size={14} />}
+                    {localMode ? dict.localVault.syncFileNowBtn : dict.settings.syncNowBtn} ({formatShortcutMac(shortcuts.syncVault)})
                   </button>
 
                   {confirmLogout ? (
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-[var(--status-danger)]">
+                    <div className="w-full p-2.5 rounded-lg bg-[var(--status-danger)]/8 border border-[var(--status-danger)]/25 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-[var(--status-danger)] flex-1 min-w-[200px] leading-snug">
                         {localMode
                           ? dict.localVault.removeFromRecentConfirm
                           : dict.settings.confirmLogoutText}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmLogout(false)}
-                        className="px-2.5 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer"
-                      >
-                        {dict.common.cancel}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmLogout(false);
-                          setSettingsOpen(false);
-                          if (localMode && local) {
-                            void removeLocalProfile(local.vaultId);
-                          } else {
-                            void logout(false);
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer"
-                      >
-                        {dict.common.confirm}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmLogout(false)}
+                          className="px-2.5 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          {dict.common.cancel}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmLogout(false);
+                            setSettingsOpen(false);
+                            if (localMode && local) {
+                              void removeLocalProfile(local.vaultId);
+                            } else {
+                              void logout(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          {dict.common.confirm}
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <button
                       type="button"
                       onClick={() => setConfirmLogout(true)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--status-danger)]/40 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 text-[13px] font-medium cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--status-danger)]/40 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 text-[13px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
                     >
                       <LogOut size={14} />
                       {localMode

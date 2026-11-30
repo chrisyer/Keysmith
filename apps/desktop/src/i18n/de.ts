@@ -1087,6 +1087,8 @@ export const de = {
     errTargetPathRequired: 'Bitte geben Sie einen .keysmith-Dateipfad an.',
     errLocalFileDialogHint: 'Geben Sie den vollständigen Dateipfad direkt ein (nativer Dialog hier nicht verfügbar).',
     syncStateSynced: 'In Datei gespeichert',
+    syncFileNowBtn: 'Lokale Datei synchronisieren',
+    savedRelativePrefix: 'Gespeichert · {time}',
     syncStatePending: 'Sync ausstehend',
     syncStateConflictCopies: '{count} Konfliktkopie(n)',
     syncStateTargetUnavailable: 'Datei nicht verfügbar',

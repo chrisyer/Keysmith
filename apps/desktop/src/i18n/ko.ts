@@ -1087,6 +1087,8 @@ export const ko = {
     errTargetPathRequired: '.keysmith 파일 경로를 지정하세요.',
     errLocalFileDialogHint: '전체 파일 경로를 직접 입력하세요(이 환경에서는 기본 파일 대화상자를 사용할 수 없습니다).',
     syncStateSynced: '파일에 저장됨',
+    syncFileNowBtn: '로컬 파일 동기화',
+    savedRelativePrefix: '저장됨 · {time}',
     syncStatePending: '동기화 대기 중',
     syncStateConflictCopies: '충돌 사본 {count}개',
     syncStateTargetUnavailable: '파일 사용 불가',

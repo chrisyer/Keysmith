@@ -1311,6 +1311,7 @@ pub fn run() {
             commands::local_vault_take_pending_open_path,
             commands::local_vault_pick_file,
             commands::local_vault_save_file,
+            commands::save_export_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Keysmith Tauri application");

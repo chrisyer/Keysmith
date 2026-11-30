@@ -33,8 +33,8 @@ export function NewItemModal() {
       closedBy="any"
       className="rounded-xl w-[min(620px,92vw)] shadow-2xl"
     >
-      <div className="p-5 flex flex-col gap-4">
-        <div className="flex items-center justify-between gap-3">
+      <div className="p-5 flex flex-col gap-3.5 max-h-[min(700px,calc(100dvh-48px))]">
+        <div className="flex items-center justify-between gap-3 shrink-0">
           <div>
             <h1 id="new-item-title" className="text-base font-semibold text-[var(--text-primary)]">
               {dict.newItem.title}
@@ -53,7 +53,7 @@ export function NewItemModal() {
           </button>
         </div>
 
-        <div className="relative flex items-center">
+        <div className="relative flex items-center shrink-0">
           <Search size={15} className="absolute left-3.5 text-[var(--text-muted)]" />
           <input
             type="search"
@@ -65,7 +65,7 @@ export function NewItemModal() {
           />
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[55dvh] overflow-y-auto ks-scroll pr-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 flex-1 min-h-0 overflow-y-auto ks-scroll pr-1 pb-1">
           {filtered.map((tpl) => {
             const label = dict.categories[tpl.category] ?? tpl.label;
             return (
@@ -76,7 +76,7 @@ export function NewItemModal() {
                   setFilter('');
                   startCreatingDraft(tpl.category);
                 }}
-                className="p-3.5 rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-selected)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)]/40 flex items-center gap-3 text-left transition-colors cursor-pointer"
+                className="p-3 rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-selected)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)]/40 flex items-center gap-3 text-left transition-colors cursor-pointer"
               >
                 <ItemIconBadge category={tpl.category} title={label} size="md" />
                 <span className="text-[13.5px] font-medium text-[var(--text-primary)]">{label}</span>

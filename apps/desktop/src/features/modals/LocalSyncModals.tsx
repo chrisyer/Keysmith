@@ -7,7 +7,7 @@ import { tauriClient } from '../../services/tauriClient';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
-import { downloadExportResult } from '../../utils/files';
+import { saveExportResult } from '../../utils/files';
 import { formatLocalVaultError } from '../../utils/localErrors';
 
 const EMPTY_KEY_FILE: KeyFileSelection = { path: '' };
@@ -331,7 +331,7 @@ export function NeedsPasswordModal() {
               autoFocus
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
+              placeholder={dict.localVault.needsPwModalNewPwLabel}
               className="w-full pl-9 pr-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] font-mono-tabular text-[13px] text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
@@ -396,10 +396,16 @@ export function EmergencyKitPromptModal() {
     setBusy(true);
     try {
       const res = await tauriClient.localVaultExportEmergencyKit();
-      downloadExportResult(res, 'application/pdf', true);
+      const saved = await saveExportResult(res, {
+        mimeType: 'application/pdf',
+        isBase64: true,
+        title: dict.settings.emergencyKitTitle,
+        extensions: ['pdf'],
+      });
+      if (!saved.saved) return;
       showToast({
         label: dict.settings.emergencyKitTitle,
-        text: res.fileName,
+        text: saved.path ?? res.fileName,
         kind: 'info',
       });
       setOpen(false);

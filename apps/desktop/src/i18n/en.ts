@@ -1087,6 +1087,8 @@ export const en = {
     errTargetPathRequired: 'Please specify a .keysmith file path.',
     errLocalFileDialogHint: 'Enter the full file path directly (native file dialog is unavailable in this environment).',
     syncStateSynced: 'Saved to file',
+    syncFileNowBtn: 'Sync Local File Now',
+    savedRelativePrefix: 'Saved · {time}',
     syncStatePending: 'Pending sync',
     syncStateConflictCopies: '{count} conflict copy(ies)',
     syncStateTargetUnavailable: 'File unavailable',

@@ -371,8 +371,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   lock: async (reason = 'manual') => {
-    await tauriClient.sessionLock(reason);
+    useUiStore.getState().resetSensitiveUiOnLock();
     set({ status: 'Locked', addingAccount: false });
+    await tauriClient.sessionLock(reason);
   },
 
   switchAccount: async (accountId) => {

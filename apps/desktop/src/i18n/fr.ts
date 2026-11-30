@@ -1087,6 +1087,8 @@ export const fr = {
     errTargetPathRequired: 'Veuillez indiquer un chemin de fichier .keysmith.',
     errLocalFileDialogHint: 'Saisissez le chemin complet du fichier (le sélecteur natif est indisponible ici).',
     syncStateSynced: 'Enregistré dans le fichier',
+    syncFileNowBtn: 'Synchroniser le fichier local',
+    savedRelativePrefix: 'Enregistré · {time}',
     syncStatePending: 'Synchronisation en attente',
     syncStateConflictCopies: '{count} copie(s) en conflit',
     syncStateTargetUnavailable: 'Fichier indisponible',

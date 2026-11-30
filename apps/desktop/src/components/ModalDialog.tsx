@@ -9,6 +9,7 @@ import {
 interface ModalDialogProps {
   open: boolean;
   onClose: () => void;
+  onEscapeIntercept?: () => boolean;
   ariaLabelledBy?: string;
   ariaLabel?: string;
   closedBy?: 'any' | 'closerequest' | 'none';
@@ -19,6 +20,7 @@ interface ModalDialogProps {
 export function ModalDialog({
   open,
   onClose,
+  onEscapeIntercept,
   ariaLabelledBy,
   ariaLabel,
   closedBy = 'any',
@@ -59,8 +61,15 @@ export function ModalDialog({
     const dialog = ref.current;
     if (!dialog) return;
 
+    const handleKeyDownCapture = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && onEscapeIntercept?.()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
     const handleCancel = (e: Event) => {
-      if (closedBy === 'none') {
+      if (closedBy === 'none' || onEscapeIntercept?.()) {
         e.preventDefault();
         return;
       }
@@ -77,6 +86,7 @@ export function ModalDialog({
       if (open) onClose();
     };
 
+    dialog.addEventListener('keydown', handleKeyDownCapture, true);
     dialog.addEventListener('cancel', handleCancel);
     dialog.addEventListener('close', handleClose);
 
@@ -90,11 +100,12 @@ export function ModalDialog({
         : () => {};
 
     return () => {
+      dialog.removeEventListener('keydown', handleKeyDownCapture, true);
       dialog.removeEventListener('cancel', handleCancel);
       dialog.removeEventListener('close', handleClose);
       detachFallback();
     };
-  }, [closedBy, onClose, open]);
+  }, [closedBy, onClose, onEscapeIntercept, open]);
 
   return (
     <dialog

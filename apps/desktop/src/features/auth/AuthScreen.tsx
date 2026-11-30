@@ -852,9 +852,9 @@ export function AuthScreen() {
       ) : (
         inTauri && <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-9" />
       )}
-      <div className="flex-1 min-h-0 overflow-y-auto ks-scroll flex items-center justify-center p-6">
-        <div className="w-full max-w-[490px] rounded-xl bg-[var(--bg-elevated)] backdrop-blur-2xl border border-[var(--border-strong)] shadow-xl overflow-hidden my-auto">
-          <div className="px-6 pt-5 pb-4 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/50">
+      <div className="flex-1 min-h-0 overflow-hidden flex items-center justify-center p-4 sm:p-6">
+        <div className="w-full max-w-[490px] max-h-[calc(100dvh-32px)] rounded-xl bg-[var(--bg-elevated)] backdrop-blur-2xl border border-[var(--border-strong)] shadow-xl overflow-hidden flex flex-col">
+          <div className="px-6 pt-4 pb-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/50 shrink-0">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-3 min-w-0">
                 {addingAccount ? (
@@ -1067,6 +1067,7 @@ export function AuthScreen() {
             </div>
           </div>
 
+          <div className="flex-1 min-h-0 overflow-y-auto ks-scroll">
           {/* Open Existing .keysmith File Form */}
           {topMode === 'local' && localTab === 'open' && (
             <form onSubmit={(e) => void handleOpenLocalSubmit(e)} className="p-6 flex flex-col gap-3.5">
@@ -1243,7 +1244,7 @@ export function AuthScreen() {
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck={false}
-                    placeholder="••••••••"
+                    placeholder={dict.auth.masterPassword}
                     className="w-full pl-3 pr-10 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                   <button
@@ -1322,7 +1323,7 @@ export function AuthScreen() {
 
           {/* Create Local Vault Form */}
           {topMode === 'local' && localTab === 'create' && (
-            <form onSubmit={(e) => void handleCreateLocalSubmit(e)} className="p-6 flex flex-col gap-3.5">
+            <form onSubmit={(e) => void handleCreateLocalSubmit(e)} className="px-6 pt-4 pb-5 flex flex-col gap-2.5">
               <div className="flex items-center justify-between gap-2 pb-1">
                 <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                   {dict.localVault.subCreateLocal}
@@ -1406,7 +1407,7 @@ export function AuthScreen() {
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck={false}
-                    placeholder="••••••••"
+                    placeholder={dict.auth.masterPassword}
                     className="w-full pl-3 pr-10 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                   <button
@@ -1423,7 +1424,10 @@ export function AuthScreen() {
                     <div
                       className="h-full rounded-full transition-all"
                       style={{
-                        width: `${Math.max(15, (localCreateStrength.score + 1) * 20)}%`,
+                        width:
+                          createPassword.length === 0
+                            ? '0%'
+                            : `${Math.max(20, (localCreateStrength.score + 1) * 20)}%`,
                         backgroundColor:
                           localCreateStrength.score >= 3
                             ? 'var(--status-success)'
@@ -1465,7 +1469,7 @@ export function AuthScreen() {
                   autoCorrect="off"
                   autoCapitalize="off"
                   spellCheck={false}
-                  placeholder="••••••••"
+                  placeholder={dict.auth.confirmMasterPassword}
                   className="w-full px-3 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                 />
               </div>
@@ -1809,7 +1813,7 @@ export function AuthScreen() {
                 </div>
               )}
 
-              <div className="mt-1 flex items-center gap-2">
+              <div className="sticky bottom-0 z-10 -mx-6 px-6 pt-2.5 pb-1 bg-[var(--bg-elevated)] border-t border-[var(--border-subtle)]/70 flex items-center gap-2">
                 {canCancelBack && addingAccount && (
                   <button
                     type="button"
@@ -1998,7 +2002,7 @@ export function AuthScreen() {
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck={false}
-                    placeholder="••••••••"
+                    placeholder={dict.auth.masterPassword}
                     className="w-full pl-3 pr-10 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                   <button
@@ -2016,7 +2020,10 @@ export function AuthScreen() {
                       <div
                         className="h-full rounded-full transition-all"
                         style={{
-                          width: `${Math.max(15, (cloudStrength.score + 1) * 20)}%`,
+                          width:
+                            masterPassword.length === 0
+                              ? '0%'
+                              : `${Math.max(20, (cloudStrength.score + 1) * 20)}%`,
                           backgroundColor:
                             cloudStrength.score >= 3
                               ? 'var(--status-success)'
@@ -2078,7 +2085,7 @@ export function AuthScreen() {
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck={false}
-                    placeholder="••••••••"
+                    placeholder={dict.auth.confirmMasterPassword}
                     className="w-full px-3 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                 </div>
@@ -2117,6 +2124,7 @@ export function AuthScreen() {
               )}
             </form>
           )}
+          </div>
         </div>
       </div>
       {customChrome && <WindowResizeHandles disabled={isMaximized} />}

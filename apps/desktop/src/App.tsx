@@ -313,8 +313,32 @@ function MainWorkspaceApp() {
   ]);
 
   useEffect(() => {
+    if (!initialized || authStatus === 'Unlocked') return;
+    resetSensitiveUiOnLock();
+    clearOnLock();
+  }, [initialized, authStatus, resetSensitiveUiOnLock, clearOnLock]);
+
+  useEffect(() => {
     if (!initialized || !isTauriRuntime()) return;
-    void tauriClient.windowSetCompactLock(authStatus === 'Locked' && !addingAccount);
+    const shouldCompact = authStatus === 'Locked' && !addingAccount;
+    if (!shouldCompact) {
+      void tauriClient.windowSetCompactLock(false);
+      return;
+    }
+    let cancelled = false;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (!cancelled) {
+          void tauriClient.windowSetCompactLock(true);
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
   }, [initialized, authStatus, addingAccount]);
 
   useEffect(() => {

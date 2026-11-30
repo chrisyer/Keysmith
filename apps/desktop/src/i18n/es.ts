@@ -1087,6 +1087,8 @@ export const es = {
     errTargetPathRequired: 'Especifique una ruta de archivo .keysmith.',
     errLocalFileDialogHint: 'Introduzca la ruta completa directamente (el selector nativo no está disponible aquí).',
     syncStateSynced: 'Guardado en archivo',
+    syncFileNowBtn: 'Sincronizar archivo local',
+    savedRelativePrefix: 'Guardado · {time}',
     syncStatePending: 'Sincronización pendiente',
     syncStateConflictCopies: '{count} copia(s) en conflicto',
     syncStateTargetUnavailable: 'Archivo no disponible',

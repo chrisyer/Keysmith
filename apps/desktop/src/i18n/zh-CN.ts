@@ -1087,6 +1087,8 @@ export const zhCN = {
     errTargetPathRequired: '请指定 .keysmith 文件路径。',
     errLocalFileDialogHint: '请直接输入完整文件路径（当前环境暂不支持原生文件选择器）。',
     syncStateSynced: '已写入文件',
+    syncFileNowBtn: '同步本地文件',
+    savedRelativePrefix: '已保存 · {time}',
     syncStatePending: '待同步',
     syncStateConflictCopies: '发现 {count} 个冲突副本',
     syncStateTargetUnavailable: '目标文件不可用',

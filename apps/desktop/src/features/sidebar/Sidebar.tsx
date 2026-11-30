@@ -42,9 +42,11 @@ export function Sidebar() {
   const vaultAnchorName = `--vault-btn-${popoverRawId}`;
   const vaultPopoverRef = useRef<HTMLDivElement>(null);
 
-  const accountPopoverId = `acct-switcher-${popoverRawId}`;
-  const accountAnchorName = `--acct-btn-${popoverRawId}`;
-  const accountPopoverRef = useRef<HTMLDivElement>(null);
+  const accountTriggerRef = useRef<HTMLButtonElement>(null);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountMenuPos, setAccountMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const focusAccountOnOpenRef = useRef<'first' | 'last' | null>(null);
 
   const [moreCategoriesOpen, setMoreCategoriesOpen] = useState(false);
 
@@ -165,6 +167,81 @@ export function Sidebar() {
     );
   };
 
+  const openAccountMenu = (focusTarget: 'first' | 'last' | null = null) => {
+    const trig = accountTriggerRef.current;
+    if (trig) {
+      const r = trig.getBoundingClientRect();
+      const menuW = 264;
+      const margin = 12;
+      const left = Math.max(margin, Math.min(r.left, window.innerWidth - menuW - margin));
+      const top = Math.max(margin, Math.min(r.bottom + 6, window.innerHeight - 280));
+      setAccountMenuPos({ left: Math.round(left), top: Math.round(top) });
+    }
+    focusAccountOnOpenRef.current = focusTarget;
+    setAccountMenuOpen(true);
+    void refreshSavedAccounts();
+  };
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    if (focusAccountOnOpenRef.current) {
+      const target = focusAccountOnOpenRef.current;
+      focusAccountOnOpenRef.current = null;
+      requestAnimationFrame(() => {
+        const items = accountMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+        if (items && items.length > 0) {
+          (target === 'last' ? items[items.length - 1] : items[0]).focus();
+        }
+      });
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (accountTriggerRef.current?.contains(target) || accountMenuRef.current?.contains(target)) {
+        return;
+      }
+      setAccountMenuOpen(false);
+    };
+    const onResize = () => setAccountMenuOpen(false);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [accountMenuOpen]);
+
+  const handleAccountMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      accountMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+    );
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setAccountMenuOpen(false);
+      accountTriggerRef.current?.focus();
+      return;
+    }
+    if (e.key === 'Tab') {
+      setAccountMenuOpen(false);
+      return;
+    }
+    if (items.length === 0) return;
+    const activeIdx = items.findIndex((el) => el === document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(activeIdx + 1) % items.length].focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(activeIdx <= 0 ? items.length : activeIdx) - 1].focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0].focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1].focus();
+    }
+  };
+
   return (
     <aside
       style={{ width: sidebarWidth }}
@@ -192,10 +269,29 @@ export function Sidebar() {
         <div className="px-2.5 pb-2 flex flex-col gap-1.5">
           {/* Account Switcher Row (Below traffic lights, cleanly proportioned) */}
           <button
+            ref={accountTriggerRef}
             type="button"
-            popoverTarget={accountPopoverId}
-            style={{ anchorName: accountAnchorName } as React.CSSProperties}
-            onClick={() => void refreshSavedAccounts()}
+            aria-haspopup="menu"
+            aria-expanded={accountMenuOpen}
+            onClick={() => {
+              if (accountMenuOpen) {
+                setAccountMenuOpen(false);
+              } else {
+                openAccountMenu('first');
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                openAccountMenu('first');
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                openAccountMenu('last');
+              } else if (e.key === 'Escape' && accountMenuOpen) {
+                e.preventDefault();
+                setAccountMenuOpen(false);
+              }
+            }}
             title={activeAccountSubtitle}
             className="w-full flex items-center justify-between gap-2 px-2 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left transition-colors cursor-pointer"
           >
@@ -220,111 +316,116 @@ export function Sidebar() {
             <ChevronsUpDown size={14} className="text-[var(--text-muted)] shrink-0" />
           </button>
 
-          {/* Account Switcher Popover */}
-          <div
-            ref={accountPopoverRef}
-            id={accountPopoverId}
-            popover="auto"
-            style={{ positionAnchor: accountAnchorName } as React.CSSProperties}
-            className="ks-popover ks-anchored-popover w-[264px]"
-          >
-            <div className="p-1.5 flex flex-col gap-0.5 text-xs">
-              <div className="px-2.5 py-1 text-[10px] font-semibold text-[var(--text-muted)]">
-                {fmt(dict.sidebar.accountSection, { count: totalAccountsCount || 1 })}
+          {/* Controlled Account Switcher Menu */}
+          {accountMenuOpen && accountMenuPos && (
+            <div
+              ref={accountMenuRef}
+              role="menu"
+              onKeyDown={handleAccountMenuKeyDown}
+              style={{ left: accountMenuPos.left, top: accountMenuPos.top }}
+              className="fixed z-[90] w-[264px] max-h-[calc(100dvh-24px)] overflow-y-auto ks-scroll rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[0_16px_40px_rgba(0,0,0,0.2),0_2px_8px_rgba(0,0,0,0.08)]"
+            >
+              <div className="p-1.5 flex flex-col gap-0.5 text-xs">
+                <div className="px-2.5 py-1 text-[10px] font-semibold text-[var(--text-muted)]">
+                  {fmt(dict.sidebar.accountSection, { count: totalAccountsCount || 1 })}
+                </div>
+                {localProfiles.map((prof) => {
+                  const isActiveLocal = localMode && local?.vaultId === prof.vaultId;
+                  return (
+                    <button
+                      key={`local:${prof.vaultId}`}
+                      type="button"
+                      role="menuitem"
+                      onClick={async () => {
+                        setAccountMenuOpen(false);
+                        if (!isActiveLocal) {
+                          try {
+                            await switchLocalVault(prof.vaultId);
+                          } catch (err) {
+                            const msg = err instanceof Error ? err.message : String(err);
+                            showToast({ label: prof.displayName, text: msg, kind: 'warning' });
+                            setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
+                            startAddingAccount();
+                          }
+                        }
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <HardDrive size={11} className="text-[var(--accent-primary)] shrink-0" />
+                          <span className="font-medium text-[var(--text-primary)] truncate">
+                            {prof.displayName}
+                          </span>
+                          <span className="px-1 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[9px] font-medium shrink-0">
+                            {dict.localVault.localBadge}
+                          </span>
+                        </div>
+                        <div
+                          title={prof.targetPath}
+                          className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate mt-0.5"
+                        >
+                          {prof.targetPath}
+                        </div>
+                      </div>
+                      {isActiveLocal && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
+                    </button>
+                  );
+                })}
+                {savedAccounts.map((acct) => {
+                  const isActiveCloud = !localMode && acct.isActive;
+                  return (
+                    <button
+                      key={acct.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={async () => {
+                        setAccountMenuOpen(false);
+                        if (!isActiveCloud) {
+                          try {
+                            await switchAccount(acct.id);
+                          } catch (err) {
+                            showToast({
+                              label: acct.email,
+                              text: err instanceof Error ? err.message : String(err),
+                              kind: 'warning',
+                            });
+                          }
+                        }
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <Cloud size={11} className="text-[var(--text-muted)] shrink-0" />
+                          <span className="font-medium text-[var(--text-primary)] truncate">
+                            {acct.email}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                          {acct.serverUrl}
+                        </div>
+                      </div>
+                      {isActiveCloud && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
+                    </button>
+                  );
+                })}
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    startAddingAccount();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-[var(--accent-primary)] font-medium cursor-pointer"
+                >
+                  <UserPlus size={13} />
+                  {dict.sidebar.addAccount}
+                </button>
               </div>
-              {localProfiles.map((prof) => {
-                const isActiveLocal = localMode && local?.vaultId === prof.vaultId;
-                return (
-                  <button
-                    key={`local:${prof.vaultId}`}
-                    type="button"
-                    onClick={async () => {
-                      accountPopoverRef.current?.hidePopover?.();
-                      if (!isActiveLocal) {
-                        try {
-                          await switchLocalVault(prof.vaultId);
-                        } catch (err) {
-                          const msg = err instanceof Error ? err.message : String(err);
-                          showToast({ label: prof.displayName, text: msg, kind: 'warning' });
-                          setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
-                          startAddingAccount();
-                        }
-                      }
-                    }}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <HardDrive size={11} className="text-[var(--accent-primary)] shrink-0" />
-                        <span className="font-medium text-[var(--text-primary)] truncate">
-                          {prof.displayName}
-                        </span>
-                        <span className="px-1 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[9px] font-medium shrink-0">
-                          {dict.localVault.localBadge}
-                        </span>
-                      </div>
-                      <div
-                        title={prof.targetPath}
-                        className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate mt-0.5"
-                      >
-                        {prof.targetPath}
-                      </div>
-                    </div>
-                    {isActiveLocal && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
-                  </button>
-                );
-              })}
-              {savedAccounts.map((acct) => {
-                const isActiveCloud = !localMode && acct.isActive;
-                return (
-                  <button
-                    key={acct.id}
-                    type="button"
-                    onClick={async () => {
-                      accountPopoverRef.current?.hidePopover?.();
-                      if (!isActiveCloud) {
-                        try {
-                          await switchAccount(acct.id);
-                        } catch (err) {
-                          showToast({
-                            label: acct.email,
-                            text: err instanceof Error ? err.message : String(err),
-                            kind: 'warning',
-                          });
-                        }
-                      }
-                    }}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-left cursor-pointer"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <Cloud size={11} className="text-[var(--text-muted)] shrink-0" />
-                        <span className="font-medium text-[var(--text-primary)] truncate">
-                          {acct.email}
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
-                        {acct.serverUrl}
-                      </div>
-                    </div>
-                    {isActiveCloud && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
-                  </button>
-                );
-              })}
-              <div className="my-1 border-t border-[var(--border-subtle)]" />
-              <button
-                type="button"
-                onClick={() => {
-                  accountPopoverRef.current?.hidePopover?.();
-                  startAddingAccount();
-                }}
-                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--accent-primary)] font-medium cursor-pointer"
-              >
-                <UserPlus size={13} />
-                {dict.sidebar.addAccount}
-              </button>
             </div>
-          </div>
+          )}
 
           {/* Vault Switcher */}
           <button
@@ -722,12 +823,14 @@ export function Sidebar() {
                       : 'bg-[var(--status-success)]'
                 }`}
               />
-              <RefreshCw
-                size={12}
-                className={`shrink-0 ${
-                  syncStatus.state === 'syncing' ? 'animate-spin text-[var(--accent-primary)]' : ''
-                }`}
-              />
+              {syncStatus.state === 'syncing' ? (
+                <RefreshCw
+                  size={12}
+                  className="shrink-0 animate-spin text-[var(--accent-primary)]"
+                />
+              ) : (
+                <HardDrive size={12} className="shrink-0" />
+              )}
               <span
                 className={`truncate ${
                   local?.syncState === 'needs_password'
@@ -750,7 +853,9 @@ export function Sidebar() {
                         : local?.syncState === 'pending'
                           ? dict.localVault.syncStatePending
                           : local?.lastPushedAt
-                            ? formatRelativeTime(local.lastPushedAt)
+                            ? fmt(dict.localVault.savedRelativePrefix, {
+                                time: formatRelativeTime(local.lastPushedAt),
+                              })
                             : dict.localVault.syncStateSynced}
               </span>
             </>
