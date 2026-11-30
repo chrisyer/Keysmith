@@ -35,9 +35,9 @@ use crate::importers::{
     generate_emergency_kit_pdf, parse_import_payload_with_options, EmergencyKitInput,
 };
 use crate::protocol::{
-    two_factor_provider, validate_favicon_host, CipherDto, CollectionDto, FolderDto,
-    OrganizationDto, RegisterKeysRequest, RegisterRequest, SendDto, SendFileDto,
-    TwoFactorSubmission, VaultwardenClient,
+    two_factor_provider, validate_favicon_host, CipherDto, CollectionDto, DomainsDto, FolderDto,
+    GlobalEquivalentDomainDto, OrganizationDto, RegisterKeysRequest, RegisterRequest, SendDto,
+    SendFileDto, TwoFactorSubmission, UpdateDomainsRequest, VaultwardenClient,
 };
 use crate::storage::{
     Storage, StoredAccount, StoredCipher, StoredGeneratorHistory, StoredLocalAttachment,
@@ -281,10 +281,10 @@ pub(crate) fn load_app_settings(
         .get("masked_email")
         .and_then(|s| serde_json::from_str::<MaskedEmailConfig>(s).ok())
         .unwrap_or_default();
+    let state_guard = state.try_read().ok();
     if masked_email.api_key.starts_with("2.") {
-        let dec = state
-            .read()
-            .ok()
+        let dec = state_guard
+            .as_ref()
             .and_then(|g| {
                 g.unlocked
                     .as_ref()
@@ -299,6 +299,35 @@ pub(crate) fn load_app_settings(
     let custom_equivalent_domains = raw
         .get("custom_equivalent_domains")
         .and_then(|s| serde_json::from_str::<Vec<Vec<String>>>(s).ok())
+        .unwrap_or_default();
+    let active_cloud_id = match state_guard.as_ref() {
+        Some(g) if g.mode == AccountMode::Cloud => g.account.as_ref().map(|a| a.id.clone()),
+        Some(_) => None,
+        None if raw.get("last_active_mode").map(String::as_str) != Some("local") => storage
+            .load_primary_account()
+            .ok()
+            .flatten()
+            .map(|a| a.id),
+        None => None,
+    };
+    let synced_global_equivalent_domains = active_cloud_id
+        .as_deref()
+        .and_then(|id| raw.get(&format!("server_global_equivalent_domains:{id}")))
+        .and_then(|s| serde_json::from_str::<Vec<GlobalEquivalentDomainDto>>(s).ok())
+        .map(|globals| {
+            globals
+                .into_iter()
+                .filter(|g| !g.excluded)
+                .map(|g| {
+                    g.domains
+                        .into_iter()
+                        .map(|d| crate::domain::normalize_host(&d))
+                        .filter(|d| !d.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|g| g.len() >= 2)
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     let disabled_autofill_domains = raw
         .get("disabled_autofill_domains")
@@ -343,6 +372,7 @@ pub(crate) fn load_app_settings(
         last_server_url,
         masked_email,
         custom_equivalent_domains,
+        synced_global_equivalent_domains,
         disabled_autofill_domains,
         auto_copy_totp_on_fill,
         ssh_agent_enabled,
@@ -365,6 +395,101 @@ pub(crate) struct CloudBackend {
 }
 
 impl CloudBackend {
+    fn normalize_domain_groups(groups: &[Vec<String>]) -> Vec<Vec<String>> {
+        groups
+            .iter()
+            .map(|g| {
+                let mut seen = HashSet::new();
+                g.iter()
+                    .map(|d| crate::domain::normalize_host(d))
+                    .filter(|d| !d.is_empty() && seen.insert(d.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|g| g.len() >= 2)
+            .collect()
+    }
+
+    fn persist_synced_domains(
+        storage: &Storage,
+        account_id: &str,
+        domains: Option<&DomainsDto>,
+    ) -> Result<(), CoreError> {
+        let Some(d) = domains else {
+            return Ok(());
+        };
+        let raw_settings = storage.get_all_app_settings().unwrap_or_default();
+        let server_custom_key = format!("server_equivalent_domains:{account_id}");
+        let server_global_key = format!("server_global_equivalent_domains:{account_id}");
+        let had_server_custom = raw_settings.contains_key(&server_custom_key);
+
+        let cleaned_custom = Self::normalize_domain_groups(&d.equivalent_domains);
+        let custom_json = serde_json::to_string(&cleaned_custom)
+            .map_err(|e| CoreError::Internal(format!("序列化服务器等价域名失败: {e}")))?;
+        storage.set_app_setting(&server_custom_key, &custom_json)?;
+
+        if !cleaned_custom.is_empty() || had_server_custom {
+            storage.set_app_setting("custom_equivalent_domains", &custom_json)?;
+        }
+
+        let global_json = serde_json::to_string(&d.global_equivalent_domains)
+            .map_err(|e| CoreError::Internal(format!("序列化全局等价域名失败: {e}")))?;
+        storage.set_app_setting(&server_global_key, &global_json)?;
+        Ok(())
+    }
+
+    pub async fn push_equivalent_domains(&self, groups: Vec<Vec<String>>) -> Result<(), CoreError> {
+        let mut account = {
+            let guard = self.read_state()?;
+            if guard.mode != AccountMode::Cloud || guard.unlocked.is_none() {
+                return Ok(());
+            }
+            match guard.account.clone() {
+                Some(acc) => acc,
+                None => return Ok(()),
+            }
+        };
+
+        let cleaned = Self::normalize_domain_groups(&groups);
+        let excluded_global_equivalent_domains: Vec<u32> = self
+            .storage
+            .get_all_app_settings()
+            .ok()
+            .and_then(|m| {
+                m.get(&format!("server_global_equivalent_domains:{}", account.id))
+                    .cloned()
+            })
+            .and_then(|s| serde_json::from_str::<Vec<GlobalEquivalentDomainDto>>(&s).ok())
+            .map(|globals| {
+                globals
+                    .into_iter()
+                    .filter(|g| g.excluded)
+                    .map(|g| g.domain_type)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let req = UpdateDomainsRequest {
+            excluded_global_equivalent_domains,
+            equivalent_domains: cleaned,
+        };
+        let client = self.client.clone();
+        let server_url = account.server_url.clone();
+        let updated = self
+            .with_fresh_token(&mut account, move |tok| {
+                let client = client.clone();
+                let server_url = server_url.clone();
+                let req = req.clone();
+                async move {
+                    client
+                        .update_equivalent_domains(&server_url, &tok, &req)
+                        .await
+                }
+            })
+            .await?;
+        Self::persist_synced_domains(&self.storage, &account.id, Some(&updated))?;
+        Ok(())
+    }
+
     fn read_state(&self) -> Result<std::sync::RwLockReadGuard<'_, CoreState>, CoreError> {
         self.state
             .read()
@@ -972,6 +1097,7 @@ impl CloudBackend {
         let collections = sync_resp.collections;
         let ciphers = sync_resp.ciphers;
         let sends = sync_resp.sends;
+        let synced_domains = sync_resp.domains;
         let orgs: Vec<OrganizationDto> = if !sync_resp.organizations.is_empty() {
             sync_resp.organizations
         } else {
@@ -991,6 +1117,7 @@ impl CloudBackend {
             storage.replace_synced_vaults_clean(&account_clone.id, &folders, &collections)?;
             storage.replace_synced_ciphers_clean(&account_clone.id, &ciphers)?;
             storage.replace_synced_sends(&account_clone.id, &sends)?;
+            Self::persist_synced_domains(&storage, &account_clone.id, synced_domains.as_ref())?;
             let unlocked = Self::load_unlocked_from_storage_sync(
                 &storage,
                 &account_clone.id,
@@ -1250,6 +1377,12 @@ impl CloudBackend {
         let _ = self
             .storage
             .delete_app_setting(&format!("allow_insecure_http:{id}"));
+        let _ = self
+            .storage
+            .delete_app_setting(&format!("server_equivalent_domains:{id}"));
+        let _ = self
+            .storage
+            .delete_app_setting(&format!("server_global_equivalent_domains:{id}"));
         if clear_local_cache {
             let _ = self.storage.delete_two_factor_token(server_url, email);
         }
@@ -1465,9 +1598,11 @@ impl CloudBackend {
                 })?;
                 let cloud = unlocked.backend.cloud()?;
                 let lang = self
-                    .app_settings_get()
-                    .map(|s| s.language)
-                    .unwrap_or_else(|_| "en".to_string());
+                    .storage
+                    .get_all_app_settings()
+                    .ok()
+                    .and_then(|m| m.get("language").cloned())
+                    .unwrap_or_else(|| "en".to_string());
                 let reason = localized_biometric_reason(&lang, "unlock");
                 self.biometric.verify_user(reason)?;
                 self.biometric
@@ -3662,6 +3797,7 @@ impl CloudBackend {
         let collections = sync_resp.collections;
         let ciphers = sync_resp.ciphers;
         let sends = sync_resp.sends;
+        let synced_domains = sync_resp.domains;
         let orgs: Vec<OrganizationDto> = if !sync_resp.organizations.is_empty() {
             sync_resp.organizations
         } else {
@@ -3726,6 +3862,7 @@ impl CloudBackend {
             )?;
             storage.replace_synced_ciphers_clean(&account_clone.id, &eff_ciphers)?;
             storage.replace_synced_sends(&account_clone.id, &sends)?;
+            Self::persist_synced_domains(&storage, &account_clone.id, synced_domains.as_ref())?;
             storage.upsert_account(&account_clone)?;
             let pending = storage.count_pending_dirty(&account_clone.id)?;
             let unlocked = match usk_opt {

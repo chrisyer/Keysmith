@@ -1,11 +1,21 @@
-import { CheckCircle2, ExternalLink, Globe, KeyRound, Layers, RefreshCw, Shield, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Globe,
+  KeyRound,
+  Layers,
+  RefreshCw,
+  Shield,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { ModalDialog } from '../../components/ModalDialog';
 import { useI18n } from '../../i18n';
 import { isLocalMode, tauriClient } from '../../services/tauriClient';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
-import type { AppUpdateInfo } from '../../types/domain';
+import type { AppUpdateInfo, UpdaterProgressPayload } from '../../types/domain';
 import { openExternalUrl } from '../../utils/opener';
 
 const AUTHOR_URL = 'https://github.com/chrisyer';
@@ -25,6 +35,29 @@ export function AboutContent({ autoCheckUpdate = false }: AboutContentProps) {
 
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installProgress, setInstallProgress] = useState<UpdaterProgressPayload | null>(null);
+
+  useEffect(() => {
+    return tauriClient.onEvent('updater:progress', (payload) => {
+      setInstallProgress(payload);
+    });
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setInstallingUpdate(true);
+    setInstallProgress({ stage: 'downloading', downloaded: 0, percent: 0 });
+    try {
+      await tauriClient.appInstallUpdate(updateInfo?.latestVersion);
+    } catch (err) {
+      showToast({
+        label: dict.settings.appVersion,
+        text: err instanceof Error ? err.message : dict.about.updateInstallFailed,
+        kind: 'warning',
+      });
+      setInstallingUpdate(false);
+    }
+  }, [dict.about.updateInstallFailed, dict.settings.appVersion, showToast, updateInfo?.latestVersion]);
 
   const handleCheckUpdate = useCallback(async () => {
     setCheckingUpdate(true);
@@ -142,22 +175,56 @@ export function AboutContent({ autoCheckUpdate = false }: AboutContentProps) {
               {updateInfo.notes}
             </div>
           )}
+          {installingUpdate && installProgress && (
+            <div className="mt-2 flex flex-col gap-1">
+              <div className="text-[11px] font-medium text-[var(--accent-primary)]">
+                {installProgress.stage === 'installing'
+                  ? dict.about.installingUpdate
+                  : installProgress.stage === 'relaunching'
+                    ? dict.about.relaunchingUpdate
+                    : fmt(dict.about.downloadingUpdate, {
+                        percent: installProgress.percent ?? 0,
+                      })}
+              </div>
+              <div className="h-1.5 w-full max-w-[240px] rounded-full bg-[var(--bg-detail)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--accent-primary)] transition-all"
+                  style={{ width: `${Math.min(100, Math.max(4, installProgress.percent ?? 15))}%` }}
+                />
+              </div>
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {updateInfo?.updateAvailable && updateInfo.canAutoInstall && (
+            <button
+              type="button"
+              disabled={installingUpdate}
+              onClick={() => void handleInstallUpdate()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+            >
+              <Download size={13} />
+              {installingUpdate ? dict.about.installingUpdate : dict.about.installUpdateBtn}
+            </button>
+          )}
           {updateInfo?.updateAvailable && updateInfo.releaseUrl && (
             <button
               type="button"
               onClick={() => void openExternalUrl(updateInfo.releaseUrl!)}
-              className="px-3 py-2 rounded-lg bg-[var(--accent-primary)] text-white text-xs font-medium cursor-pointer"
+              className={
+                updateInfo.canAutoInstall
+                  ? 'px-2.5 py-2 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-secondary)] cursor-pointer'
+                  : 'px-3 py-2 rounded-lg bg-[var(--accent-primary)] text-white text-xs font-medium cursor-pointer'
+              }
             >
               {dict.settings.download}
             </button>
           )}
           <button
             type="button"
-            disabled={checkingUpdate}
+            disabled={checkingUpdate || installingUpdate}
             onClick={() => void handleCheckUpdate()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-60"
           >
             <RefreshCw size={13} className={checkingUpdate ? 'animate-spin' : ''} />
             {checkingUpdate ? dict.settings.checkingUpdate : dict.settings.checkUpdate}

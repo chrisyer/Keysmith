@@ -419,6 +419,7 @@ fn convert_kdbx_entry(
             sensitive: false,
             copyable: true,
             purpose: Some(FieldPurpose::Username),
+            linked_id: None,
         });
     }
     if !password.is_empty() {
@@ -430,6 +431,7 @@ fn convert_kdbx_entry(
             sensitive: true,
             copyable: true,
             purpose: Some(FieldPurpose::Password),
+            linked_id: None,
         });
     }
     if let Some(totp) = totp_value {
@@ -441,6 +443,7 @@ fn convert_kdbx_entry(
             sensitive: true,
             copyable: true,
             purpose: Some(FieldPurpose::Totp),
+            linked_id: None,
         });
     }
 
@@ -472,6 +475,7 @@ fn convert_kdbx_entry(
                 sensitive,
                 copyable: true,
                 purpose: None,
+                linked_id: None,
             });
         }
     }
@@ -1905,6 +1909,7 @@ mod tests {
                             sensitive: false,
                             copyable: true,
                             purpose: Some(FieldPurpose::Username),
+                            linked_id: None,
                         },
                         ItemField {
                             id: "f2".to_string(),
@@ -1914,6 +1919,7 @@ mod tests {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::Password),
+                            linked_id: None,
                         },
                         ItemField {
                             id: "f3".to_string(),
@@ -1923,6 +1929,7 @@ mod tests {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::Totp),
+                            linked_id: None,
                         },
                     ],
                 },
@@ -1937,6 +1944,7 @@ mod tests {
                         sensitive: true,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     }],
                 },
             ],
@@ -1981,6 +1989,7 @@ mod tests {
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::CardNumber),
+                    linked_id: None,
                 }],
             }],
         );
@@ -2129,6 +2138,7 @@ mod tests {
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
                 }],
             }],
         );
@@ -2354,6 +2364,7 @@ mod tests {
                     sensitive: false,
                     copyable: true,
                     purpose: None,
+                    linked_id: None,
                 }],
             }],
         );

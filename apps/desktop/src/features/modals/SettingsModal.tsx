@@ -2581,7 +2581,16 @@ export function SettingsModal() {
                 {/* Equivalent Domains & Disabled Autofill Domains */}
                 <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3">
                   <div>
-                    <div className="font-semibold text-[var(--text-primary)]">{dict.settings.equivDomainsTitle}</div>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="font-semibold text-[var(--text-primary)]">{dict.settings.equivDomainsTitle}</div>
+                      {!localMode && (appSettings.syncedGlobalEquivalentDomains?.length ?? 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-medium">
+                          {fmt(dict.settings.equivDomainsSyncedBadge, {
+                            count: appSettings.syncedGlobalEquivalentDomains?.length ?? 0,
+                          })}
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.equivDomainsDesc}</div>
                     <textarea
                       rows={3}

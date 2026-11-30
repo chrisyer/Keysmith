@@ -413,6 +413,19 @@ pub struct CipherIdentityDto {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CipherSshKeyDto {
+    #[serde(default, alias = "PrivateKey")]
+    pub private_key: Option<String>,
+    #[serde(default, alias = "PublicKey")]
+    pub public_key: Option<String>,
+    #[serde(default, alias = "KeyFingerprint")]
+    pub key_fingerprint: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CipherFieldDto {
     #[serde(default, alias = "Name")]
     pub name: Option<String>,
@@ -462,6 +475,8 @@ pub struct CipherDto {
     pub card: Option<CipherCardDto>,
     #[serde(default, alias = "Identity")]
     pub identity: Option<CipherIdentityDto>,
+    #[serde(default, alias = "SshKey")]
+    pub ssh_key: Option<CipherSshKeyDto>,
     #[serde(default, alias = "Fields", deserialize_with = "deserialize_null_default")]
     pub fields: Vec<CipherFieldDto>,
     #[serde(default, alias = "PasswordHistory", deserialize_with = "deserialize_null_default")]
@@ -526,6 +541,8 @@ pub struct CipherCreateUpdatePayload {
     pub card: Option<CipherCardDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<CipherIdentityDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_key: Option<CipherSshKeyDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<CipherFieldDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -572,6 +589,7 @@ impl CipherCreateUpdatePayload {
             secure_note: c.secure_note.clone(),
             card: c.card.clone(),
             identity: c.identity.clone(),
+            ssh_key: c.ssh_key.clone(),
             fields: c.fields.clone(),
             password_history: c.password_history.clone(),
             reprompt: c.reprompt,
@@ -710,6 +728,33 @@ pub struct SendFileV2Response {
     pub extra: Map<String, Value>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalEquivalentDomainDto {
+    #[serde(default, alias = "Type", rename = "type")]
+    pub domain_type: u32,
+    #[serde(default, alias = "Domains", deserialize_with = "deserialize_null_default")]
+    pub domains: Vec<String>,
+    #[serde(default, alias = "Excluded", deserialize_with = "deserialize_null_default")]
+    pub excluded: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainsDto {
+    #[serde(default, alias = "EquivalentDomains", deserialize_with = "deserialize_null_default")]
+    pub equivalent_domains: Vec<Vec<String>>,
+    #[serde(default, alias = "GlobalEquivalentDomains", deserialize_with = "deserialize_null_default")]
+    pub global_equivalent_domains: Vec<GlobalEquivalentDomainDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDomainsRequest {
+    pub excluded_global_equivalent_domains: Vec<u32>,
+    pub equivalent_domains: Vec<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncResponse {
@@ -725,6 +770,8 @@ pub struct SyncResponse {
     pub sends: Vec<SendDto>,
     #[serde(default, alias = "Organizations", deserialize_with = "deserialize_null_default")]
     pub organizations: Vec<OrganizationDto>,
+    #[serde(default, alias = "Domains")]
+    pub domains: Option<DomainsDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -908,6 +955,7 @@ pub async fn check_github_latest_release(
             release_url: Some(format!("https://github.com/{trimmed_repo}/releases")),
             notes: None,
             checked_at,
+            can_auto_install: false,
         });
     };
 
@@ -934,6 +982,7 @@ pub async fn check_github_latest_release(
         release_url,
         notes,
         checked_at,
+        can_auto_install: false,
     })
 }
 
@@ -1847,7 +1896,7 @@ impl VaultwardenClient {
         let ep = self.resolve_request_endpoints(server_url)?;
         let resp = Self::with_bw_headers(
             self.http
-                .get(format!("{}/sync?excludeDomains=true", ep.api_url))
+                .get(format!("{}/sync?excludeDomains=false", ep.api_url))
                 .bearer_auth(access_token),
         )
         .send()
@@ -1863,6 +1912,38 @@ impl VaultwardenClient {
         }
         serde_json::from_str(&text)
             .map_err(|e| CoreError::Network(format!("解析同步数据失败: {e}")))
+    }
+
+    pub async fn update_equivalent_domains(
+        &self,
+        server_url: &str,
+        access_token: &str,
+        req: &UpdateDomainsRequest,
+    ) -> Result<DomainsDto, CoreError> {
+        let ep = self.resolve_request_endpoints(server_url)?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/settings/domains", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(req)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?;
+        if !status.is_success() {
+            return Err(Self::map_http_status_err(
+                status,
+                "同步等价域名设置失败",
+                &text,
+            ));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| CoreError::Network(format!("解析等价域名响应失败: {e}")))
     }
 
     pub async fn get_revision_date(

@@ -48,6 +48,7 @@ import type {
   SshKeyPair,
   SyncStatus,
   TotpCode,
+  UpdaterProgressPayload,
   Vault,
   WatchtowerFlags,
   WatchtowerReport,
@@ -218,6 +219,7 @@ export type TauriEventMap = {
   'ui:window_shown': unknown;
   'ui:open_local_vault': { path: string };
   'auth:webauthn_callback': AuthWebauthnCallbackPayload;
+  'updater:progress': UpdaterProgressPayload;
 };
 
 type EventListener<K extends keyof TauriEventMap> = (payload: TauriEventMap[K]) => void;
@@ -434,6 +436,7 @@ export interface KeysmithClient {
   browserIntegrationConfigure(extraExtensionId?: string): Promise<BrowserIntegrationStatus>;
   browserOpenExtensionFolder(): Promise<string>;
   appCheckUpdateInfo(): Promise<AppUpdateInfo>;
+  appInstallUpdate(version?: string): Promise<void>;
   appSettingsGet(): Promise<AppSettings>;
   appSettingsUpdate(patch: AppSettingsPatch): Promise<AppSettings>;
   platformGetCapabilities(): Promise<PlatformCapabilities>;
@@ -1186,6 +1189,10 @@ class KeysmithTauriClient implements KeysmithClient {
     return invokeCore<AppUpdateInfo>('app_check_update_info');
   }
 
+  appInstallUpdate(version?: string): Promise<void> {
+    return invokeCore<void>('app_install_update', { version });
+  }
+
   appSettingsGet(): Promise<AppSettings> {
     return invokeCore<AppSettings>('app_settings_get');
   }
@@ -1308,6 +1315,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
     customShortcuts: {},
     maskedEmail: { provider: 'catch_all', apiKey: '', domain: 'example.com' },
     customEquivalentDomains: [],
+    syncedGlobalEquivalentDomains: [],
     disabledAutofillDomains: [],
     autoCopyTotpOnFill: true,
     sshAgentEnabled: false,
@@ -3401,7 +3409,16 @@ class KeysmithPrototypeClient implements KeysmithClient {
       updateAvailable: false,
       notes: 'v0.1.0',
       checkedAt: new Date().toISOString(),
+      canAutoInstall: false,
     };
+  }
+
+  async appInstallUpdate(): Promise<void> {
+    this.emit('updater:progress', { stage: 'downloading', downloaded: 50, total: 100, percent: 50 });
+    await new Promise((r) => setTimeout(r, 80));
+    this.emit('updater:progress', { stage: 'installing', downloaded: 100, total: 100, percent: 100 });
+    await new Promise((r) => setTimeout(r, 50));
+    this.emit('updater:progress', { stage: 'relaunching', downloaded: 100, total: 100, percent: 100 });
   }
 
   async appSettingsGet(): Promise<AppSettings> {

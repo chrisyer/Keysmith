@@ -3,10 +3,12 @@ use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::socket_client::SocketClient;
+use crate::standalone::CliClient;
 
 fn is_ref_terminator(ch: char) -> bool {
     ch.is_whitespace()
@@ -139,8 +141,7 @@ pub fn mask_secrets_in_text(text: &str, secrets: &[String]) -> String {
     masked
 }
 
-pub async fn resolve_reference_string(client: &SocketClient, reference: &str) -> Result<String> {
-    let res = client.resolve_secret_ref(reference).await?;
+fn parse_secret_response(res: Value, reference: &str) -> Result<String> {
     if let Some(s) = res.get("value").and_then(|v| v.as_str()) {
         Ok(s.to_string())
     } else if let Some(s) = res.as_str() {
@@ -152,6 +153,19 @@ pub async fn resolve_reference_string(client: &SocketClient, reference: &str) ->
     }
 }
 
+pub async fn resolve_reference_string(client: &SocketClient, reference: &str) -> Result<String> {
+    let res = client.resolve_secret_ref(reference).await?;
+    parse_secret_response(res, reference)
+}
+
+pub async fn resolve_reference_string_with_client(
+    client: &CliClient,
+    reference: &str,
+) -> Result<String> {
+    let res = client.resolve_secret_ref(reference).await?;
+    parse_secret_response(res, reference)
+}
+
 pub async fn resolve_all_references(
     client: &SocketClient,
     refs: &[String],
@@ -160,6 +174,20 @@ pub async fn resolve_all_references(
     for r in refs {
         if !map.contains_key(r) {
             let val = resolve_reference_string(client, r).await?;
+            map.insert(r.clone(), val);
+        }
+    }
+    Ok(map)
+}
+
+pub async fn resolve_all_references_with_client(
+    client: &CliClient,
+    refs: &[String],
+) -> Result<HashMap<String, String>> {
+    let mut map = HashMap::with_capacity(refs.len());
+    for r in refs {
+        if !map.contains_key(r) {
+            let val = resolve_reference_string_with_client(client, r).await?;
             map.insert(r.clone(), val);
         }
     }
@@ -195,14 +223,10 @@ pub fn write_restricted_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve `ks://` references in environment variables, optional `--env-file`, and command args,
-/// then execute the child process in memory without writing any plaintext `.env` to disk.
-pub async fn run_with_secret_env(
-    client: &SocketClient,
+fn collect_env_and_refs(
     env_file: Option<&Path>,
-    no_masking: bool,
     command: &[String],
-) -> Result<i32> {
+) -> Result<(Vec<(String, String)>, Vec<String>)> {
     if command.is_empty() {
         return Err(anyhow!("Missing command to execute after `ks run --`"));
     }
@@ -236,7 +260,15 @@ pub async fn run_with_secret_env(
         }
     }
 
-    let resolved_map = resolve_all_references(client, &all_refs).await?;
+    Ok((env_pairs, all_refs))
+}
+
+async fn execute_command_with_resolved(
+    env_pairs: Vec<(String, String)>,
+    resolved_map: HashMap<String, String>,
+    no_masking: bool,
+    command: &[String],
+) -> Result<i32> {
     let secret_values: Vec<String> = resolved_map.values().cloned().collect();
 
     let mut cmd = Command::new(&command[0]);
@@ -321,6 +353,31 @@ pub async fn run_with_secret_env(
     let _ = stdout_task.await;
     let _ = stderr_task.await;
     Ok(status.code().unwrap_or(1))
+}
+
+/// Resolve `ks://` references in environment variables, optional `--env-file`, and command args,
+/// then execute the child process in memory without writing any plaintext `.env` to disk.
+pub async fn run_with_secret_env(
+    client: &SocketClient,
+    env_file: Option<&Path>,
+    no_masking: bool,
+    command: &[String],
+) -> Result<i32> {
+    let (env_pairs, all_refs) = collect_env_and_refs(env_file, command)?;
+    let resolved_map = resolve_all_references(client, &all_refs).await?;
+    execute_command_with_resolved(env_pairs, resolved_map, no_masking, command).await
+}
+
+/// Unified daemon/standalone variant of [`run_with_secret_env`].
+pub async fn run_with_secret_env_with_client(
+    client: &CliClient,
+    env_file: Option<&Path>,
+    no_masking: bool,
+    command: &[String],
+) -> Result<i32> {
+    let (env_pairs, all_refs) = collect_env_and_refs(env_file, command)?;
+    let resolved_map = resolve_all_references_with_client(client, &all_refs).await?;
+    execute_command_with_resolved(env_pairs, resolved_map, no_masking, command).await
 }
 
 #[cfg(test)]

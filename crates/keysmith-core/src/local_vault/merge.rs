@@ -1536,6 +1536,7 @@ mod tests {
                         sensitive: true,
                         copyable: true,
                         purpose: Some(FieldPurpose::Password),
+                        linked_id: None,
                     }],
                 }],
                 passkeys: Vec::new(),

@@ -1,5 +1,6 @@
 use std::io::Read as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -7,12 +8,12 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use keysmith_cli::inject::{
-    extract_ks_references, render_template, resolve_all_references, resolve_reference_string,
-    run_with_secret_env, write_restricted_file,
+    extract_ks_references, render_template, resolve_all_references_with_client,
+    resolve_reference_string_with_client, run_with_secret_env_with_client, write_restricted_file,
 };
 use keysmith_cli::nmh::{install_nmh_manifests, run_nmh, BrowserTarget, DEFAULT_EXTENSION_ID};
-use keysmith_cli::socket_client::SocketClient;
-use keysmith_cli::ssh_agent::run_ssh_agent;
+use keysmith_cli::ssh_agent::run_ssh_agent_with_client;
+use keysmith_cli::standalone::{CliClient, StandaloneClient, StandaloneOptions};
 
 #[derive(Parser)]
 #[command(
@@ -25,13 +26,84 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Run directly against Keysmith database / vault without the desktop daemon
+    #[arg(long, global = true)]
+    standalone: bool,
+
+    /// Custom Keysmith application data directory (or KS_DATA_DIR env var)
+    #[arg(long = "data-dir", global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Standalone CLI session token (or KS_SESSION env var)
+    #[arg(long, global = true)]
+    session: Option<String>,
+
+    /// Path to a `.keysmith` local vault file for standalone unlock
+    #[arg(long, global = true)]
+    vault: Option<PathBuf>,
+
+    /// Optional keyfile path for opening a `.keysmith` local vault
+    #[arg(long = "key-file", global = true)]
+    key_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Check Keysmith desktop daemon and vault lock status
+    /// Sign in to a Bitwarden / Vaultwarden server in headless standalone mode
+    Login {
+        /// Server base URL
+        #[arg(long, default_value = "https://vault.bitwarden.com")]
+        server: String,
+        /// Account email address
+        #[arg(long)]
+        email: String,
+        /// Read master password from stdin instead of interactive prompt
+        #[arg(long = "password-stdin")]
+        password_stdin: bool,
+        /// Two-factor authentication code
+        #[arg(long = "two-factor-code")]
+        two_factor_code: Option<String>,
+        /// Two-factor provider numeric ID (0=Authenticator, 1=Email, 3=YubiKey)
+        #[arg(long = "two-factor-provider")]
+        two_factor_provider: Option<u8>,
+        /// Remember two-factor device token
+        #[arg(long = "two-factor-remember")]
+        two_factor_remember: bool,
+        /// Allow plain HTTP server URLs for self-hosted testing
+        #[arg(long = "allow-insecure-http")]
+        allow_insecure_http: bool,
+        /// Print only the raw KS_SESSION token
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Unlock the active account or `--vault` local vault in headless standalone mode
+    Unlock {
+        /// Read master password from stdin instead of interactive prompt
+        #[arg(long = "password-stdin")]
+        password_stdin: bool,
+        /// Cloud account ID or local vault ID to switch to before unlocking
+        #[arg(long)]
+        account: Option<String>,
+        /// Print only the raw KS_SESSION token
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Lock the standalone CLI session by deleting the encrypted session file
+    Lock,
+    /// Clear the CLI session and sign out the active cloud account in standalone mode
+    Logout {
+        /// Also purge cached local items for the logged-out cloud account
+        #[arg(long = "clear-cache")]
+        clear_cache: bool,
+    },
+    /// Sync the active cloud or local vault in standalone mode
+    Sync,
+    /// List locally saved cloud accounts and local vault profiles
+    Accounts,
+    /// Check Keysmith daemon / standalone vault lock status
     Status,
     /// List vault items (optionally filtered by search query)
     List {
@@ -110,6 +182,21 @@ fn print_json(val: &Value) -> Result<()> {
     Ok(())
 }
 
+fn read_password_input(password_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
+    if password_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("Failed to read master password from stdin")?;
+        Ok(Zeroizing::new(
+            buf.trim_end_matches(['\r', '\n']).to_string(),
+        ))
+    } else {
+        let pw = rpassword::prompt_password(prompt).context("Failed to prompt master password")?;
+        Ok(Zeroizing::new(pw))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // When Chrome/Edge/Arc launches `ks` via the Native Messaging Host manifest,
@@ -122,10 +209,142 @@ async fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    let opts = StandaloneOptions {
+        standalone: cli.standalone,
+        data_dir: cli.data_dir,
+        session_token: cli.session.map(Zeroizing::new),
+        vault_path: cli.vault,
+        key_file: cli.key_file,
+        socket_path: None,
+    };
 
     match cli.command {
+        Commands::Login {
+            server,
+            email,
+            password_stdin,
+            two_factor_code,
+            two_factor_provider,
+            two_factor_remember,
+            allow_insecure_http,
+            raw,
+        } => {
+            let password = read_password_input(password_stdin, "Master Password: ")?;
+            let standalone = StandaloneClient::from_options(&opts)?;
+            let (state, token) = standalone
+                .login(
+                    &server,
+                    &email,
+                    &password,
+                    two_factor_code.as_deref(),
+                    two_factor_provider,
+                    two_factor_remember,
+                    allow_insecure_http,
+                )
+                .await?;
+            if raw {
+                println!("{}", &*token);
+            } else if cli.json {
+                print_json(&json!({
+                    "session": state,
+                    "sessionToken": &*token,
+                }))?;
+            } else {
+                println!(
+                    "Signed in and unlocked ({}).\nTo unlock CLI commands in this shell, run:\n  export KS_SESSION=\"{}\"",
+                    state.email,
+                    &*token
+                );
+            }
+        }
+        Commands::Unlock {
+            password_stdin,
+            account,
+            raw,
+        } => {
+            let password = read_password_input(password_stdin, "Master Password: ")?;
+            let standalone = StandaloneClient::from_options(&opts)?;
+            let (state, token) = standalone.unlock(&password, account.as_deref()).await?;
+            if raw {
+                println!("{}", &*token);
+            } else if cli.json {
+                print_json(&json!({
+                    "session": state,
+                    "sessionToken": &*token,
+                }))?;
+            } else {
+                let label = state
+                    .local
+                    .as_ref()
+                    .map(|l| l.display_name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(state.email.as_str());
+                println!(
+                    "Vault unlocked ({label}).\nTo use standalone commands in this shell, run:\n  export KS_SESSION=\"{}\"",
+                    &*token
+                );
+            }
+        }
+        Commands::Lock => {
+            let standalone = StandaloneClient::from_options(&opts)?;
+            standalone.lock()?;
+            if cli.json {
+                print_json(&json!({ "locked": true }))?;
+            } else {
+                println!("Standalone CLI session locked.");
+            }
+        }
+        Commands::Logout { clear_cache } => {
+            let standalone = StandaloneClient::from_options(&opts)?;
+            standalone.logout(clear_cache).await?;
+            if cli.json {
+                print_json(&json!({ "loggedOut": true }))?;
+            } else {
+                println!("Signed out and cleared standalone CLI session.");
+            }
+        }
+        Commands::Sync => {
+            let standalone = StandaloneClient::from_options(&opts)?;
+            let res = standalone.sync().await?;
+            if cli.json {
+                print_json(&res)?;
+            } else {
+                println!("Sync completed.");
+            }
+        }
+        Commands::Accounts => {
+            let standalone = StandaloneClient::from_options(&opts)?;
+            let res = standalone.accounts()?;
+            if cli.json {
+                print_json(&res)?;
+            } else {
+                if let Some(arr) = res.get("cloudAccounts").and_then(|v| v.as_array()) {
+                    for acc in arr {
+                        let id = acc.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                        let email = acc.get("email").and_then(|v| v.as_str()).unwrap_or("-");
+                        let server = acc.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("-");
+                        let active = acc
+                            .get("isActive")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        println!(
+                            "cloud\t{id}\t{email}\t{server}{}",
+                            if active { "\t[active]" } else { "" }
+                        );
+                    }
+                }
+                if let Some(arr) = res.get("localVaults").and_then(|v| v.as_array()) {
+                    for lv in arr {
+                        let id = lv.get("vaultId").and_then(|v| v.as_str()).unwrap_or("-");
+                        let name = lv.get("vaultName").and_then(|v| v.as_str()).unwrap_or("-");
+                        let path = lv.get("lastKnownPath").and_then(|v| v.as_str()).unwrap_or("-");
+                        println!("local\t{id}\t{name}\t{path}");
+                    }
+                }
+            }
+        }
         Commands::Status => {
-            let client = SocketClient::from_default_path()?;
+            let client = CliClient::resolve(&opts).await?;
             let res = client.status().await?;
             if cli.json {
                 print_json(&res)?;
@@ -135,15 +354,20 @@ async fn main() -> Result<()> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Unknown");
                 let email = res.get("email").and_then(|v| v.as_str()).unwrap_or("");
-                if email.is_empty() {
-                    println!("Status: {status}");
+                let mode_tag = if res.get("standalone").and_then(|v| v.as_bool()) == Some(true) {
+                    " [standalone]"
                 } else {
-                    println!("Status: {status} ({email})");
+                    ""
+                };
+                if email.is_empty() {
+                    println!("Status: {status}{mode_tag}");
+                } else {
+                    println!("Status: {status} ({email}){mode_tag}");
                 }
             }
         }
         Commands::List { query } => {
-            let client = SocketClient::from_default_path()?;
+            let client = CliClient::resolve(&opts).await?;
             let res = client.list(query.as_deref()).await?;
             if cli.json {
                 print_json(&res)?;
@@ -168,7 +392,7 @@ async fn main() -> Result<()> {
             field,
             reveal,
         } => {
-            let client = SocketClient::from_default_path()?;
+            let client = CliClient::resolve(&opts).await?;
             let res = client
                 .get_with_reveal(&id_or_title, field.as_deref(), reveal)
                 .await?;
@@ -189,7 +413,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Totp { id_or_title } => {
-            let client = SocketClient::from_default_path()?;
+            let client = CliClient::resolve(&opts).await?;
             let res = client.totp(&id_or_title).await?;
             if cli.json {
                 print_json(&res)?;
@@ -203,7 +427,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Generate { length, passphrase } => {
-            let client = SocketClient::from_default_path()?;
+            let client = CliClient::resolve(&opts).await?;
             let res = client.generate(length, passphrase).await?;
             if cli.json {
                 print_json(&res)?;
@@ -218,8 +442,9 @@ async fn main() -> Result<()> {
             reference,
             no_newline,
         } => {
-            let client = SocketClient::from_default_path()?;
-            let secret = Zeroizing::new(resolve_reference_string(&client, &reference).await?);
+            let client = CliClient::resolve(&opts).await?;
+            let secret =
+                Zeroizing::new(resolve_reference_string_with_client(&client, &reference).await?);
             if cli.json {
                 print_json(&json!({ "reference": reference, "value": &*secret }))?;
             } else if no_newline {
@@ -244,8 +469,8 @@ async fn main() -> Result<()> {
             let resolved = if refs.is_empty() {
                 std::collections::HashMap::new()
             } else {
-                let client = SocketClient::from_default_path()?;
-                resolve_all_references(&client, &refs).await?
+                let client = CliClient::resolve(&opts).await?;
+                resolve_all_references_with_client(&client, &refs).await?
             };
             let rendered = Zeroizing::new(render_template(&template, &resolved)?);
             if let Some(out_path) = out_file {
@@ -264,15 +489,17 @@ async fn main() -> Result<()> {
                     "[keysmith] warning: detected 'ks://' reference in command-line arguments. Arguments are visible via process listings (ps); prefer --env-file or environment variables instead."
                 );
             }
-            let client = SocketClient::from_default_path()?;
+            let client = CliClient::resolve(&opts).await?;
             let code =
-                run_with_secret_env(&client, env_file.as_deref(), no_masking, &command).await?;
+                run_with_secret_env_with_client(&client, env_file.as_deref(), no_masking, &command)
+                    .await?;
             if code != 0 {
                 std::process::exit(code);
             }
         }
         Commands::SshAgent { socket } => {
-            run_ssh_agent(socket).await?;
+            let client = Arc::new(CliClient::resolve(&opts).await?);
+            run_ssh_agent_with_client(socket, client).await?;
         }
         Commands::Nmh => {
             run_nmh().await?;

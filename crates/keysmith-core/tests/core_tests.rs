@@ -202,6 +202,7 @@ fn domain_decodes_bitwarden_native_ciphers_and_preserves_fields_on_update() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![CipherFieldDto {
             name: Some(usk.encrypt_string("Recovery Hint").unwrap()),
             value: Some(usk.encrypt_string("YubiKey").unwrap()),
@@ -379,6 +380,7 @@ fn generator_and_watchtower_and_search() {
                 sensitive: true,
                 copyable: true,
                 purpose: Some(FieldPurpose::Password),
+                linked_id: None,
             }],
         }],
         passkeys: vec![],
@@ -500,6 +502,7 @@ async fn app_core_offline_unlock_lock_zeroize_and_crud() {
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
                 }],
             }],
             passkeys: vec![],
@@ -611,6 +614,7 @@ async fn app_core_vaults_trash_passkeys_and_disk_zero_plaintext() {
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
                 }],
             }],
             passkeys: vec![],
@@ -1021,6 +1025,7 @@ async fn ssh_keygen_sign_qr_decode_and_import_export() {
                     sensitive: false,
                     copyable: true,
                     purpose: None,
+                    linked_id: None,
                 },
                 ItemField {
                     id: "f2".to_string(),
@@ -1030,6 +1035,7 @@ async fn ssh_keygen_sign_qr_decode_and_import_export() {
                     sensitive: true,
                     copyable: true,
                     purpose: None,
+                    linked_id: None,
                 },
             ],
         }],
@@ -1229,6 +1235,7 @@ fn fido2_credentials_decode_and_preserve() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: Vec::new(),
         password_history: Vec::new(),
         attachments: Vec::new(),
@@ -1402,6 +1409,7 @@ fn search_excludes_email_domain_noise_and_ranks_relevance() {
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
                 }],
             }],
             passkeys: vec![],
@@ -1446,6 +1454,7 @@ fn search_excludes_email_domain_noise_and_ranks_relevance() {
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
                 }],
             }],
             passkeys: vec![],
@@ -1490,6 +1499,7 @@ fn search_excludes_email_domain_noise_and_ranks_relevance() {
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
                 }],
             }],
             passkeys: vec![],
@@ -1885,6 +1895,7 @@ fn bitwarden_login_fido2_credentials_roundtrip_and_assert() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![],
         password_history: vec![],
         attachments: vec![],
@@ -2120,6 +2131,7 @@ async fn semver_compare_rsa_org_key_and_offline_revision_preservation() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![],
         password_history: vec![],
         attachments: vec![],
@@ -2272,6 +2284,7 @@ fn passkey_fido2_creation_date_plain_and_rp_id_scheme_port_normalization() {
                 sensitive: false,
                 copyable: true,
                 purpose: Some(FieldPurpose::Username),
+                linked_id: None,
             }],
         }],
         passkeys: vec![created.credential.clone()],
@@ -2545,6 +2558,7 @@ async fn roadmap_watchtower_emergency_kit_snapshots_travel_mode_secret_ref_and_s
                         sensitive: false,
                         copyable: true,
                         purpose: Some(FieldPurpose::Username),
+                        linked_id: None,
                     },
                     ItemField {
                         id: "f-pw".to_string(),
@@ -2554,6 +2568,7 @@ async fn roadmap_watchtower_emergency_kit_snapshots_travel_mode_secret_ref_and_s
                         sensitive: true,
                         copyable: true,
                         purpose: Some(FieldPurpose::Password),
+                        linked_id: None,
                     },
                     ItemField {
                         id: "f-tok".to_string(),
@@ -2563,6 +2578,7 @@ async fn roadmap_watchtower_emergency_kit_snapshots_travel_mode_secret_ref_and_s
                         sensitive: true,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     },
                 ],
             }],
@@ -2593,6 +2609,7 @@ async fn roadmap_watchtower_emergency_kit_snapshots_travel_mode_secret_ref_and_s
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
                 }],
             }],
             linked_item_ids: vec![db_item.id.clone()],
@@ -2634,6 +2651,7 @@ async fn roadmap_watchtower_emergency_kit_snapshots_travel_mode_secret_ref_and_s
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::CardExpiry),
+                    linked_id: None,
                 }],
             }],
             ..Default::default()
@@ -2853,6 +2871,7 @@ async fn auto_sync_revision_detection_manual_mode_and_offline_flush() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![],
         password_history: vec![],
         attachments: vec![],
@@ -2875,6 +2894,7 @@ async fn auto_sync_revision_detection_manual_mode_and_offline_flush() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![],
         password_history: vec![],
         attachments: vec![],
@@ -3105,6 +3125,7 @@ async fn sync_heals_missing_remote_delete_and_update_and_surfaces_push_error() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![],
         password_history: vec![],
         attachments: vec![],
@@ -3258,6 +3279,7 @@ async fn sync_heals_missing_remote_delete_and_update_and_surfaces_push_error() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![],
         password_history: vec![],
         attachments: vec![],
@@ -3307,6 +3329,7 @@ async fn sync_heals_missing_remote_delete_and_update_and_surfaces_push_error() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![],
         password_history: vec![],
         attachments: vec![],
@@ -3777,6 +3800,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: vec![CipherFieldDto {
             name: Some(usk.encrypt_string("Recovery Hint").unwrap()),
             value: Some(usk.encrypt_string("Safe box").unwrap()),
@@ -3804,6 +3828,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         sensitive: true,
         copyable: true,
         purpose: Some(FieldPurpose::RecoveryCodes),
+        linked_id: None,
     });
     sections[0].fields.push(ItemField {
         id: "f-rec-single".to_string(),
@@ -3813,6 +3838,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         sensitive: true,
         copyable: true,
         purpose: Some(FieldPurpose::RecoveryCodes),
+        linked_id: None,
     });
     sections.push(ItemSection {
         id: "sec-backup".to_string(),
@@ -3825,6 +3851,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
             sensitive: false,
             copyable: true,
             purpose: None,
+            linked_id: None,
         }],
     });
 
@@ -3977,6 +4004,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
                 },
                 ItemField {
                     id: "f-p".to_string(),
@@ -3986,6 +4014,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
                 },
                 ItemField {
                     id: "f-r".to_string(),
@@ -3995,6 +4024,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::RecoveryCodes),
+                    linked_id: None,
                 },
             ],
         }],
@@ -4054,6 +4084,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
             extra: Default::default(),
         }),
         identity: None,
+        ssh_key: None,
         fields: Vec::new(),
         password_history: Vec::new(),
         attachments: Vec::new(),
@@ -4073,6 +4104,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         sensitive: true,
         copyable: true,
         purpose: Some(FieldPurpose::RecoveryCodes),
+        linked_id: None,
     });
     let card_draft = ItemDraft {
         id: Some(card_item.id.clone()),
@@ -4125,6 +4157,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
             ssn: Some(usk.encrypt_string("123-45-6789").unwrap()),
             ..Default::default()
         }),
+        ssh_key: None,
         fields: Vec::new(),
         password_history: Vec::new(),
         attachments: Vec::new(),
@@ -4144,6 +4177,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         sensitive: true,
         copyable: true,
         purpose: Some(FieldPurpose::RecoveryCodes),
+        linked_id: None,
     });
     let id_draft = ItemDraft {
         id: Some(id_item.id.clone()),
@@ -5216,6 +5250,7 @@ async fn cloud_native_login_item_update_and_sync_preserves_canonical_recovery_co
         sensitive: true,
         copyable: true,
         purpose: Some(FieldPurpose::RecoveryCodes),
+        linked_id: None,
     });
     draft.sections.push(ItemSection {
         id: "sec-bw-fields-bw-login-1".to_string(),
@@ -5228,6 +5263,7 @@ async fn cloud_native_login_item_update_and_sync_preserves_canonical_recovery_co
             sensitive: false,
             copyable: true,
             purpose: None,
+            linked_id: None,
         }],
     });
 
@@ -5337,6 +5373,7 @@ async fn cloud_vault_export_keysmith_supports_independent_pw_keyfile_and_master_
                         sensitive: false,
                         copyable: true,
                         purpose: Some(FieldPurpose::Username),
+                        linked_id: None,
                     },
                     ItemField {
                         id: "f-rec".to_string(),
@@ -5346,6 +5383,7 @@ async fn cloud_vault_export_keysmith_supports_independent_pw_keyfile_and_master_
                         sensitive: true,
                         copyable: true,
                         purpose: Some(FieldPurpose::RecoveryCodes),
+                        linked_id: None,
                     },
                 ],
             }],
@@ -5644,6 +5682,575 @@ async fn cloud_account_remove_handles_inactive_local_fallback_and_missing() {
         core.account_remove("   ", true),
         Err(CoreError::Validation(_))
     ));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn native_ssh_key_cipher_type_5_codec_and_bitwarden_json_roundtrip() {
+    use keysmith_core::importers::{build_export_content, parse_import_payload};
+    use keysmith_core::protocol::CipherSshKeyDto;
+    use keysmith_core::ssh::ssh_generate_ed25519;
+
+    let usk = UserSymmetricKey::generate();
+    let kp = ssh_generate_ed25519(Some("deploy@prod")).unwrap();
+
+    // 1. Decode incoming Bitwarden native CipherType = 5 (SshKey) without explicit fingerprint
+    let cipher = CipherDto {
+        id: "cipher-ssh-5".to_string(),
+        organization_id: None,
+        folder_id: Some(DEFAULT_PERSONAL_VAULT_ID.to_string()),
+        collection_ids: Vec::new(),
+        cipher_type: 5,
+        name: Some(usk.encrypt_string("Prod Deploy Key").unwrap()),
+        notes: Some(usk.encrypt_string("Primary deploy key").unwrap()),
+        favorite: true,
+        login: None,
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: Some(CipherSshKeyDto {
+            private_key: Some(usk.encrypt_string(&kp.private_key_openssh).unwrap()),
+            public_key: Some(usk.encrypt_string(&kp.public_key).unwrap()),
+            key_fingerprint: None,
+            extra: Default::default(),
+        }),
+        fields: Vec::new(),
+        password_history: Vec::new(),
+        attachments: Vec::new(),
+        reprompt: Some(0),
+        revision_date: Some("2026-01-01T00:00:00Z".to_string()),
+        creation_date: None,
+        deleted_date: None,
+        extra: Default::default(),
+    };
+
+    let item = cipher_to_item(&cipher, &usk).unwrap();
+    assert_eq!(item.payload.category, ItemCategory::SshKey);
+    assert_eq!(item.title, "Prod Deploy Key");
+    assert_eq!(item.payload.notes, "Primary deploy key");
+
+    let fields: Vec<&ItemField> = item
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .collect();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|f| f.field_type == FieldType::SshPublicKey)
+            .map(|f| f.value.as_str()),
+        Some(kp.public_key.as_str())
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|f| f.field_type == FieldType::SshPrivateKey)
+            .map(|f| f.value.as_str()),
+        Some(kp.private_key_openssh.as_str())
+    );
+    // Fingerprint is auto-derived from the public key when omitted by the server
+    assert_eq!(
+        fields
+            .iter()
+            .find(|f| f.value.starts_with("SHA256:"))
+            .map(|f| f.value.as_str()),
+        Some(kp.fingerprint_sha256.as_str())
+    );
+
+    // 2. Encode back to native Bitwarden CipherDto (type = 5, sshKey populated)
+    let draft = ItemDraft {
+        id: Some(item.id.clone()),
+        vault_id: item.vault_id.clone(),
+        category: ItemCategory::SshKey,
+        title: item.title.clone(),
+        favorite: item.favorite,
+        sections: item.payload.sections.clone(),
+        notes: item.payload.notes.clone(),
+        urls: item.payload.urls.clone(),
+        tags: item.payload.tags.clone(),
+        ..Default::default()
+    };
+    let (encoded_cipher, _) = draft_to_cipher(&item.id, &draft, None, None, &usk).unwrap();
+    assert_eq!(encoded_cipher.cipher_type, 5);
+    assert!(encoded_cipher.ssh_key.is_some());
+    let ssh_dto = encoded_cipher.ssh_key.unwrap();
+    assert_eq!(
+        usk.decrypt_string_authenticated(ssh_dto.public_key.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        kp.public_key
+    );
+    assert_eq!(
+        usk.decrypt_string_authenticated(ssh_dto.key_fingerprint.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        kp.fingerprint_sha256
+    );
+
+    // 3. Bitwarden JSON export & re-import roundtrip preserves native SSH Key (type = 5)
+    let vaults = vec![Vault {
+        id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        name: "Personal".to_string(),
+        icon: "folder".to_string(),
+        color: "#6b7280".to_string(),
+        is_default: true,
+        is_organization: false,
+        travel_safe: false,
+        item_count: 1,
+    }];
+    let (_fname, content) = build_export_content(
+        "bitwarden_json",
+        &vaults,
+        std::slice::from_ref(&item),
+        &usk,
+        None,
+    )
+    .unwrap();
+    let exported_val: serde_json::Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(exported_val["items"][0]["type"], 5);
+    assert_eq!(
+        exported_val["items"][0]["sshKey"]["publicKey"],
+        serde_json::json!(kp.public_key)
+    );
+
+    let reimported = parse_import_payload("bitwarden_json", &content, false).unwrap();
+    assert_eq!(reimported.items.len(), 1);
+    assert_eq!(reimported.items[0].1.category, ItemCategory::SshKey);
+}
+
+#[tokio::test]
+async fn complete_custom_field_types_boolean_and_linked_roundtrip() {
+    use keysmith_core::domain::resolve_linked_field_value;
+    use keysmith_core::importers::{build_export_content, parse_import_payload};
+    use keysmith_core::protocol::CipherFieldDto;
+
+    let usk = UserSymmetricKey::generate();
+    let cipher = CipherDto {
+        id: "cipher-custom-fields".to_string(),
+        organization_id: None,
+        folder_id: Some(DEFAULT_PERSONAL_VAULT_ID.to_string()),
+        collection_ids: Vec::new(),
+        cipher_type: 1,
+        name: Some(usk.encrypt_string("Corp SSO").unwrap()),
+        notes: None,
+        favorite: false,
+        login: Some(CipherLoginDto {
+            username: Some(usk.encrypt_string("alice@corp.io").unwrap()),
+            password: Some(usk.encrypt_string("CorpPass#2026").unwrap()),
+            totp: None,
+            uris: vec![CipherLoginUriDto {
+                uri: Some(usk.encrypt_string("https://sso.corp.io").unwrap()),
+                uri_match: None,
+                extra: Default::default(),
+            }],
+            fido2_credentials: Vec::new(),
+            extra: Default::default(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: None,
+        fields: vec![
+            CipherFieldDto {
+                name: Some(usk.encrypt_string("SSO Enabled").unwrap()),
+                value: Some(usk.encrypt_string("true").unwrap()),
+                field_type: 2, // Boolean
+                linked_id: None,
+                extra: Default::default(),
+            },
+            CipherFieldDto {
+                name: Some(usk.encrypt_string("html_username_alias").unwrap()),
+                value: None,
+                field_type: 3, // Linked
+                linked_id: Some(100), // Login.Username
+                extra: Default::default(),
+            },
+            CipherFieldDto {
+                name: Some(usk.encrypt_string("html_password_alias").unwrap()),
+                value: None,
+                field_type: 3, // Linked
+                linked_id: Some(101), // Login.Password
+                extra: Default::default(),
+            },
+        ],
+        password_history: Vec::new(),
+        attachments: Vec::new(),
+        reprompt: Some(0),
+        revision_date: Some("2026-01-01T00:00:00Z".to_string()),
+        creation_date: None,
+        deleted_date: None,
+        extra: Default::default(),
+    };
+
+    let item = cipher_to_item(&cipher, &usk).unwrap();
+    let all_fields: Vec<&ItemField> = item
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .collect();
+    let bool_field = all_fields.iter().find(|f| f.label == "SSO Enabled").unwrap();
+    assert_eq!(bool_field.field_type, FieldType::Boolean);
+    assert_eq!(bool_field.value, "true");
+
+    let linked_user = all_fields
+        .iter()
+        .find(|f| f.label == "html_username_alias")
+        .unwrap();
+    assert_eq!(linked_user.field_type, FieldType::Linked);
+    assert_eq!(linked_user.linked_id, Some(100));
+    assert_eq!(
+        resolve_linked_field_value(&item.payload, 100).as_deref(),
+        Some("alice@corp.io")
+    );
+    assert_eq!(
+        resolve_linked_field_value(&item.payload, 101).as_deref(),
+        Some("CorpPass#2026")
+    );
+
+    // Roundtrip through native CipherDto update (`prev_cipher = Some(&cipher)`) + Bitwarden JSON export/import
+    let draft = ItemDraft {
+        id: Some(item.id.clone()),
+        vault_id: item.vault_id.clone(),
+        category: item.payload.category,
+        title: item.title.clone(),
+        favorite: item.favorite,
+        sections: item.payload.sections.clone(),
+        urls: item.payload.urls.clone(),
+        notes: item.payload.notes.clone(),
+        ..Default::default()
+    };
+    let (encoded_cipher, _) =
+        draft_to_cipher(&item.id, &draft, Some(&cipher), Some(&item), &usk).unwrap();
+    assert!(encoded_cipher.fields.iter().any(|f| f.field_type == 2));
+    assert!(encoded_cipher
+        .fields
+        .iter()
+        .any(|f| f.field_type == 3 && f.linked_id == Some(100)));
+
+    let (_fname, exported_content) = build_export_content(
+        "bitwarden_json",
+        &[Vault {
+            id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+            name: "Personal".to_string(),
+            icon: "folder".to_string(),
+            color: "#6b7280".to_string(),
+            is_default: true,
+            is_organization: false,
+            travel_safe: false,
+            item_count: 1,
+        }],
+        std::slice::from_ref(&item),
+        &usk,
+        None,
+    )
+    .unwrap();
+    let reimported = parse_import_payload("bitwarden_json", &exported_content, false).unwrap();
+    let re_fields: Vec<&ItemField> = reimported.items[0]
+        .1
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .collect();
+    assert!(re_fields
+        .iter()
+        .any(|f| f.field_type == FieldType::Boolean && f.value == "true"));
+    assert!(re_fields
+        .iter()
+        .any(|f| f.field_type == FieldType::Linked && f.linked_id == Some(101)));
+
+    // Verify AppCore::resolve_secret_reference resolves linked fields dynamically
+    let core = AppCore::with_storage(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "keysmith-linked-field-ref-{}",
+        keysmith_core::domain::codec::new_uuid()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let vault_path = temp_dir.join("linked.keysmith");
+    core.local_vault_create(keysmith_core::domain::LocalVaultCreateInput {
+        target_path: vault_path.to_string_lossy().to_string(),
+        name: "Personal".to_string(),
+        master_password: "LinkedVault#2026".to_string(),
+        key_file_path: None,
+        generate_key_file_path: None,
+        kdf_iterations: Some(1),
+        kdf_memory_mib: Some(16),
+        kdf_parallelism: Some(1),
+    })
+    .await
+    .unwrap();
+    core.item_create(ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        category: ItemCategory::Login,
+        title: "CorpSSO".to_string(),
+        sections: item.payload.sections,
+        urls: item.payload.urls,
+        notes: item.payload.notes,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (_, resolved) = core
+        .resolve_secret_reference("ks://Personal/CorpSSO/html_password_alias")
+        .unwrap();
+    assert_eq!(resolved, "CorpPass#2026");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn server_equivalent_domains_sync_and_push_roundtrip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let kdf = KdfConfig {
+        kdf: 0,
+        kdf_iterations: 5_000,
+        kdf_memory: None,
+        kdf_parallelism: None,
+    };
+    let mk = derive_master_key("DomainsPass#2026", "domains@example.com", &kdf).unwrap();
+    let smk = stretch_master_key(&mk).unwrap();
+    let usk = UserSymmetricKey::generate();
+    let protected_key = protect_user_symmetric_key(&usk, &smk).unwrap();
+    let (_, enc_priv) = keysmith_core::crypto::generate_rsa_keypair(&usk).unwrap();
+    let srv_protected = protected_key.clone();
+    let srv_priv = enc_priv.clone();
+
+    let posted_domains: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let posted_clone = Arc::clone(&posted_domains);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = sock.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos + 4]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("Content-Length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let split_at = header_end.unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..split_at]).to_string();
+            let body = String::from_utf8_lossy(&buf[split_at..]).to_string();
+            let first_line = head.lines().next().unwrap_or("");
+
+            let (status, resp_body) = if first_line.starts_with("GET /api/sync") {
+                assert!(first_line.contains("excludeDomains=false"));
+                let payload = serde_json::json!({
+                    "profile": {
+                        "id": "acc-domains-sync",
+                        "email": "domains@example.com",
+                        "name": "Domains User",
+                        "key": srv_protected,
+                        "privateKey": srv_priv
+                    },
+                    "folders": [],
+                    "collections": [],
+                    "ciphers": [],
+                    "domains": {
+                        "equivalentDomains": [["acme.com", "acme.dev"]],
+                        "globalEquivalentDomains": [
+                            { "type": 0, "domains": ["google.com", "youtube.com"], "excluded": false },
+                            { "type": 1, "domains": ["ignored.example", "ignored2.example"], "excluded": true }
+                        ]
+                    }
+                });
+                ("200 OK", payload.to_string())
+            } else if first_line.starts_with("POST /api/settings/domains") {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                posted_clone.lock().unwrap().push(parsed);
+                ("200 OK", "{}".to_string())
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let storage = Storage::open_in_memory().unwrap();
+    let mut acc = make_test_account(
+        "acc-domains-sync",
+        "domains@example.com",
+        &base_url,
+        &kdf,
+        protected_key,
+    );
+    acc.encrypted_private_key = Some(enc_priv);
+    acc.access_token = Some("tok-domains".to_string());
+    acc.refresh_token = Some("ref-domains".to_string());
+    storage.upsert_account(&acc).unwrap();
+    storage
+        .set_app_setting("allow_insecure_http:acc-domains-sync", "true")
+        .unwrap();
+
+    let core = AppCore::with_storage(
+        storage,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    core.session_unlock_password("DomainsPass#2026")
+        .await
+        .unwrap();
+
+    core.sync_now().await.unwrap();
+    let settings = core.app_settings_get().unwrap();
+    assert_eq!(
+        settings.custom_equivalent_domains,
+        vec![vec!["acme.com".to_string(), "acme.dev".to_string()]]
+    );
+    assert_eq!(
+        settings.synced_global_equivalent_domains,
+        vec![vec!["google.com".to_string(), "youtube.com".to_string()]]
+    );
+    let combined = settings.all_equivalent_domain_groups();
+    assert!(combined.iter().any(|g| g.contains(&"acme.com".to_string())));
+    assert!(combined.iter().any(|g| g.contains(&"google.com".to_string())));
+
+    // Push updated user equivalent domain groups to server
+    core.push_equivalent_domains(vec![vec![
+        "corp.example".to_string(),
+        "corp.internal".to_string(),
+    ]])
+    .await
+    .unwrap();
+    let posted = posted_domains.lock().unwrap();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(
+        posted[0]["equivalentDomains"],
+        serde_json::json!([["corp.example", "corp.internal"]])
+    );
+    assert_eq!(
+        posted[0]["excludedGlobalEquivalentDomains"],
+        serde_json::json!([1])
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cli_session_key_export_and_unlock_across_fresh_app_core() {
+    use keysmith_core::domain::AccountMode;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "keysmith-cli-helper-{}",
+        keysmith_core::domain::codec::new_uuid()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let vault_path = temp_dir.join("headless.keysmith");
+
+    // 1. Create and populate a local vault using AppCore::with_data_dir
+    let core_writer = AppCore::with_data_dir(
+        &temp_dir,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    core_writer
+        .local_vault_create(keysmith_core::domain::LocalVaultCreateInput {
+            target_path: vault_path.to_string_lossy().to_string(),
+            name: "Headless Vault".to_string(),
+            master_password: "HeadlessPassword#2026".to_string(),
+            key_file_path: None,
+            generate_key_file_path: None,
+            kdf_iterations: Some(1),
+            kdf_memory_mib: Some(16),
+            kdf_parallelism: Some(1),
+        })
+        .await
+        .unwrap();
+
+    core_writer
+        .item_create(ItemDraft {
+            vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+            category: ItemCategory::Login,
+            title: "Headless Item".to_string(),
+            sections: vec![ItemSection {
+                id: "sec-1".to_string(),
+                title: "Credentials".to_string(),
+                fields: vec![ItemField {
+                    id: "f-pw".to_string(),
+                    label: "Password".to_string(),
+                    value: "headless-secret-999".to_string(),
+                    field_type: FieldType::Password,
+                    purpose: Some(FieldPurpose::Password),
+                    sensitive: true,
+                    copyable: true,
+                    linked_id: None,
+                }],
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let (mode, scope_id, key_bytes) = core_writer.cli_export_session_key().unwrap();
+    assert_eq!(mode, AccountMode::Local);
+    drop(core_writer);
+
+    // 2. Open a brand-new AppCore pointing at the same data dir and unlock purely with session key
+    let core_reader = AppCore::with_data_dir(
+        &temp_dir,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    assert_eq!(core_reader.session_get_state().status, AuthStatus::Locked);
+
+    let unlocked = core_reader
+        .cli_unlock_with_session_key(mode, &scope_id, &key_bytes)
+        .await
+        .unwrap();
+    assert_eq!(unlocked.status, AuthStatus::Unlocked);
+    let (_, resolved) = core_reader
+        .resolve_secret_reference("ks://Personal/Headless Item/password")
+        .unwrap();
+    assert_eq!(resolved, "headless-secret-999");
+
+    // Wrong key length fails cleanly
+    assert!(core_reader
+        .cli_unlock_with_session_key(mode, &scope_id, &[1, 2, 3])
+        .await
+        .is_err());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

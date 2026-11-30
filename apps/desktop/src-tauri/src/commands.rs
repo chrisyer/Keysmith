@@ -29,9 +29,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::events::{
     AuthWebauthnCallbackPayload, LargeTypePayload, SessionStateChangedPayload,
-    SyncDataChangedPayload, UiFocusItemPayload, EVENT_AUTH_WEBAUTHN_CALLBACK,
-    EVENT_LARGE_TYPE_UPDATED, EVENT_SESSION_STATE_CHANGED, EVENT_SYNC_DATA_CHANGED,
-    EVENT_SYNC_STATUS, EVENT_UI_FOCUS_ITEM, EVENT_UI_SETTINGS_CHANGED, EVENT_UI_WINDOW_SHOWN,
+    SyncDataChangedPayload, UiFocusItemPayload, UpdaterProgressPayload,
+    EVENT_AUTH_WEBAUTHN_CALLBACK, EVENT_LARGE_TYPE_UPDATED, EVENT_SESSION_STATE_CHANGED,
+    EVENT_SYNC_DATA_CHANGED, EVENT_SYNC_STATUS, EVENT_UI_FOCUS_ITEM, EVENT_UI_SETTINGS_CHANGED,
+    EVENT_UI_WINDOW_SHOWN, EVENT_UPDATER_PROGRESS,
 };
 use crate::macos::{
     activate_app_foreground, apply_window_vibrancy, auto_type_sequence,
@@ -1528,6 +1529,9 @@ pub async fn sync_now(
         Ok(status) => {
             let _ = app.emit(EVENT_SYNC_STATUS, status.clone());
             emit_data_changed(&app, true, Vec::new(), Vec::new());
+            if let Ok(settings) = state.core.app_settings_get() {
+                let _ = app.emit(EVENT_UI_SETTINGS_CHANGED, &settings);
+            }
             poke_signalr_only(&state);
             Ok(status)
         }
@@ -2830,11 +2834,58 @@ pub fn app_quit(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
+fn resolve_updater_pubkey() -> Option<String> {
+    option_env!("KEYSMITH_UPDATER_PUBKEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("KEYSMITH_UPDATER_PUBKEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn resolve_updater_endpoint(version: Option<&str>) -> Result<Url, CoreError> {
+    let raw = match version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            let clean = v.trim_start_matches(['v', 'V']);
+            format!("https://github.com/chrisyer/Keysmith/releases/download/v{clean}/latest.json")
+        }
+        None => {
+            "https://github.com/chrisyer/Keysmith/releases/latest/download/latest.json".to_string()
+        }
+    };
+    Url::parse(&raw).map_err(|e| CoreError::Internal(format!("更新地址无效: {e}")))
+}
+
 #[tauri::command]
-pub async fn app_check_update_info() -> Result<AppUpdateInfo, CoreError> {
+pub async fn app_check_update_info(app: AppHandle) -> Result<AppUpdateInfo, CoreError> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     match check_github_latest_release("chrisyer/Keysmith", &current).await {
-        Ok(info) => Ok(info),
+        Ok(mut info) => {
+            if info.update_available {
+                if let Some(pubkey) = resolve_updater_pubkey() {
+                    if let Ok(endpoint) = resolve_updater_endpoint(info.latest_version.as_deref()) {
+                        #[cfg(desktop)]
+                        {
+                            use tauri_plugin_updater::UpdaterExt;
+                            if let Ok(builder) =
+                                app.updater_builder().pubkey(pubkey).endpoints(vec![endpoint])
+                            {
+                                if let Ok(updater) = builder.build() {
+                                    if let Ok(Some(_)) = updater.check().await {
+                                        info.can_auto_install = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(info)
+        }
         Err(err) => Ok(AppUpdateInfo {
             current_version: current.clone(),
             latest_version: Some(current),
@@ -2842,7 +2893,111 @@ pub async fn app_check_update_info() -> Result<AppUpdateInfo, CoreError> {
             release_url: Some("https://github.com/chrisyer/Keysmith/releases/latest".to_string()),
             notes: Some(err.to_string()),
             checked_at: Some(keysmith_core::passkey::now_rfc3339()),
+            can_auto_install: false,
         }),
+    }
+}
+
+#[tauri::command]
+pub async fn app_install_update(
+    app: AppHandle,
+    version: Option<String>,
+) -> Result<(), CoreError> {
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, version);
+        return Err(CoreError::Validation("当前平台不支持应用内自动更新".to_string()));
+    }
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_updater::UpdaterExt;
+        let pubkey = resolve_updater_pubkey().ok_or_else(|| {
+            CoreError::Validation(
+                "当前构建未配置自动更新签名公钥，请前往 GitHub Releases 手动下载更新".to_string(),
+            )
+        })?;
+        let endpoint = resolve_updater_endpoint(version.as_deref())?;
+        let updater = app
+            .updater_builder()
+            .pubkey(pubkey)
+            .endpoints(vec![endpoint])
+            .map_err(|e| CoreError::Network(format!("初始化更新器失败: {e}")))?
+            .build()
+            .map_err(|e| CoreError::Network(format!("构建更新器失败: {e}")))?;
+
+        let Some(update) = updater
+            .check()
+            .await
+            .map_err(|e| CoreError::Network(format!("检查更新包失败: {e}")))?
+        else {
+            return Err(CoreError::NotFound(
+                "未找到适用于当前系统的已签名更新包，请前往 Releases 页面下载".to_string(),
+            ));
+        };
+
+        let _ = app.emit(
+            EVENT_UPDATER_PROGRESS,
+            UpdaterProgressPayload {
+                stage: "downloading".to_string(),
+                downloaded: 0,
+                total: None,
+                percent: Some(0),
+                message: None,
+            },
+        );
+
+        let app_dl = app.clone();
+        let mut downloaded_bytes: u64 = 0;
+        let app_fin = app.clone();
+        update
+            .download_and_install(
+                move |chunk_len, content_len| {
+                    downloaded_bytes = downloaded_bytes.saturating_add(chunk_len as u64);
+                    let percent = content_len.and_then(|total| {
+                        if total > 0 {
+                            Some(((downloaded_bytes.saturating_mul(100) / total).min(100)) as u8)
+                        } else {
+                            None
+                        }
+                    });
+                    let _ = app_dl.emit(
+                        EVENT_UPDATER_PROGRESS,
+                        UpdaterProgressPayload {
+                            stage: "downloading".to_string(),
+                            downloaded: downloaded_bytes,
+                            total: content_len,
+                            percent,
+                            message: None,
+                        },
+                    );
+                },
+                move || {
+                    let _ = app_fin.emit(
+                        EVENT_UPDATER_PROGRESS,
+                        UpdaterProgressPayload {
+                            stage: "installing".to_string(),
+                            downloaded: 0,
+                            total: None,
+                            percent: Some(100),
+                            message: None,
+                        },
+                    );
+                },
+            )
+            .await
+            .map_err(|e| CoreError::Network(format!("下载或安装更新失败: {e}")))?;
+
+        let _ = app.emit(
+            EVENT_UPDATER_PROGRESS,
+            UpdaterProgressPayload {
+                stage: "relaunching".to_string(),
+                downloaded: 0,
+                total: None,
+                percent: Some(100),
+                message: None,
+            },
+        );
+        app.restart();
     }
 }
 
@@ -2862,9 +3017,17 @@ pub async fn app_settings_update(
     let theme_changed = patch.theme.is_some();
     let sync_mode_changed = patch.sync_mode.is_some();
     let macos_fallback_changed = patch.macos_login_keychain_fallback.is_some();
+    let equiv_domains_to_push = patch.custom_equivalent_domains.clone();
     let clear_ssh_cache = patch.ssh_approval_policy.as_deref() == Some("always");
     let core = Arc::clone(&state.core);
-    let updated = run_blocking(move || core.app_settings_update(patch)).await??;
+    let mut updated = run_blocking(move || core.app_settings_update(patch)).await??;
+    if let Some(groups) = equiv_domains_to_push {
+        if state.core.push_equivalent_domains(groups).await.is_ok() {
+            if let Ok(refreshed) = state.core.app_settings_get() {
+                updated = refreshed;
+            }
+        }
+    }
     if clear_ssh_cache {
         crate::ipc_socket::clear_ssh_approval_cache();
     }

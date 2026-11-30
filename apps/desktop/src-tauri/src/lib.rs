@@ -991,7 +991,7 @@ fn spawn_auto_sync_loop(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -1001,7 +1001,12 @@ pub fn run() {
                     }
                 })
                 .build(),
-        )
+        );
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    let app = builder
         .setup(|app| {
             let handle = app.handle().clone();
             set_app_dock_icon(DOCK_ICON_PNG);
@@ -1302,6 +1307,7 @@ pub fn run() {
             commands::platform_get_capabilities,
             commands::app_quit,
             commands::app_check_update_info,
+            commands::app_install_update,
             commands::app_settings_get,
             commands::app_settings_update,
             commands::local_vault_inspect_header,

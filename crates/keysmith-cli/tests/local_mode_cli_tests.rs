@@ -305,3 +305,290 @@ async fn cli_nmh_and_ssh_agent_wire_framing_roundtrip() {
     assert_eq!(decode_ssh_string(&mut slice).unwrap(), &raw_sig);
     assert!(slice.is_empty());
 }
+
+#[tokio::test]
+async fn standalone_headless_cli_binary_e2e_workflow() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    use keysmith_cli::standalone::session_file_path;
+    use keysmith_core::domain::{
+        FieldPurpose, FieldType, ItemCategory, ItemDraft, ItemField, ItemSection,
+        LocalVaultCreateInput, DEFAULT_PERSONAL_VAULT_ID,
+    };
+    use keysmith_core::traits::{NoopBiometricKeyStore, NoopClipboardManager};
+    use keysmith_core::AppCore;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "keysmith-cli-standalone-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let vault_path = temp_dir.join("standalone-cli.keysmith");
+
+    // 1. Seed a real `.keysmith` vault + item with linked custom field in temp data dir
+    {
+        let core = AppCore::with_data_dir(
+            &temp_dir,
+            Arc::new(NoopBiometricKeyStore),
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+        core.local_vault_create(LocalVaultCreateInput {
+            target_path: vault_path.to_string_lossy().to_string(),
+            name: "StandaloneVault".to_string(),
+            master_password: "CliStandalone#2026".to_string(),
+            key_file_path: None,
+            generate_key_file_path: None,
+            kdf_iterations: Some(1),
+            kdf_memory_mib: Some(16),
+            kdf_parallelism: Some(1),
+        })
+        .await
+        .unwrap();
+
+        core.item_create(ItemDraft {
+            vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+            category: ItemCategory::Login,
+            title: "ProdDB".to_string(),
+            sections: vec![ItemSection {
+                id: "sec-1".to_string(),
+                title: "Credentials".to_string(),
+                fields: vec![
+                    ItemField {
+                        id: "f-user".to_string(),
+                        label: "Username".to_string(),
+                        value: "db_admin".to_string(),
+                        field_type: FieldType::Text,
+                        purpose: Some(FieldPurpose::Username),
+                        sensitive: false,
+                        copyable: true,
+                        linked_id: None,
+                    },
+                    ItemField {
+                        id: "f-pass".to_string(),
+                        label: "Password".to_string(),
+                        value: "StandaloneSecret!99".to_string(),
+                        field_type: FieldType::Password,
+                        purpose: Some(FieldPurpose::Password),
+                        sensitive: true,
+                        copyable: true,
+                        linked_id: None,
+                    },
+                    ItemField {
+                        id: "f-linked".to_string(),
+                        label: "LinkedUsername".to_string(),
+                        value: String::new(),
+                        field_type: FieldType::Linked,
+                        purpose: None,
+                        sensitive: false,
+                        copyable: true,
+                        linked_id: Some(100),
+                    },
+                ],
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    let ks_bin = env!("CARGO_BIN_EXE_ks");
+    let data_dir_str = temp_dir.to_string_lossy().to_string();
+    let vault_path_str = vault_path.to_string_lossy().to_string();
+
+    // 2. Unlock headlessly via `--password-stdin --raw`
+    let mut unlock_child = Command::new(ks_bin)
+        .args([
+            "--standalone",
+            "--data-dir",
+            &data_dir_str,
+            "--vault",
+            &vault_path_str,
+            "unlock",
+            "--password-stdin",
+            "--raw",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    unlock_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"CliStandalone#2026\n")
+        .unwrap();
+    let unlock_out = unlock_child.wait_with_output().unwrap();
+    assert!(
+        unlock_out.status.success(),
+        "unlock failed: {}",
+        String::from_utf8_lossy(&unlock_out.stderr)
+    );
+    let session_token = String::from_utf8(unlock_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(!session_token.is_empty());
+
+    let ses_file = session_file_path(&temp_dir);
+    assert!(ses_file.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ses_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 3. `ks status --json`
+    let status_out = Command::new(ks_bin)
+        .args(["--standalone", "--data-dir", &data_dir_str, "status", "--json"])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["status"], "Unlocked");
+    assert_eq!(status_json["standalone"], true);
+
+    // 4. `ks list --json`
+    let list_out = Command::new(ks_bin)
+        .args(["--standalone", "--data-dir", &data_dir_str, "list", "--json"])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json[0]["title"], "ProdDB");
+
+    // 5. `ks get` redacted vs `--reveal` + Linked field resolution
+    let redacted_out = Command::new(ks_bin)
+        .args([
+            "--standalone",
+            "--data-dir",
+            &data_dir_str,
+            "get",
+            "ProdDB",
+            "--field",
+            "password",
+        ])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(redacted_out.status.success());
+    assert_eq!(
+        String::from_utf8(redacted_out.stdout).unwrap().trim(),
+        "[REDACTED]"
+    );
+
+    let revealed_out = Command::new(ks_bin)
+        .args([
+            "--standalone",
+            "--data-dir",
+            &data_dir_str,
+            "get",
+            "ProdDB",
+            "--field",
+            "password",
+            "--reveal",
+        ])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(revealed_out.status.success());
+    assert_eq!(
+        String::from_utf8(revealed_out.stdout).unwrap().trim(),
+        "StandaloneSecret!99"
+    );
+
+    let linked_out = Command::new(ks_bin)
+        .args([
+            "--standalone",
+            "--data-dir",
+            &data_dir_str,
+            "get",
+            "ProdDB",
+            "--field",
+            "LinkedUsername",
+        ])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(linked_out.status.success());
+    assert_eq!(
+        String::from_utf8(linked_out.stdout).unwrap().trim(),
+        "db_admin"
+    );
+
+    // 6. `ks read` & `ks inject`
+    let read_out = Command::new(ks_bin)
+        .args([
+            "--standalone",
+            "--data-dir",
+            &data_dir_str,
+            "read",
+            "-n",
+            "ks://Personal/ProdDB/password",
+        ])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(read_out.status.success());
+    assert_eq!(
+        String::from_utf8(read_out.stdout).unwrap(),
+        "StandaloneSecret!99"
+    );
+
+    let tpl_path = temp_dir.join("tpl.env");
+    let rendered_path = temp_dir.join("out.env");
+    std::fs::write(&tpl_path, "DB_PASS={{ ks://Personal/ProdDB/password }}\n").unwrap();
+    let inject_out = Command::new(ks_bin)
+        .args([
+            "--standalone",
+            "--data-dir",
+            &data_dir_str,
+            "inject",
+            "-i",
+            &tpl_path.to_string_lossy(),
+            "-o",
+            &rendered_path.to_string_lossy(),
+        ])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(inject_out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&rendered_path).unwrap(),
+        "DB_PASS=StandaloneSecret!99\n"
+    );
+
+    // 7. Wrong KS_SESSION token must fail authentication
+    let bad_out = Command::new(ks_bin)
+        .args(["--standalone", "--data-dir", &data_dir_str, "list"])
+        .env("KS_SESSION", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==")
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+
+    // 8. `ks lock` removes cli-session.json and transitions status back to Locked
+    let lock_out = Command::new(ks_bin)
+        .args(["--standalone", "--data-dir", &data_dir_str, "lock"])
+        .output()
+        .unwrap();
+    assert!(lock_out.status.success());
+    assert!(!ses_file.exists());
+
+    let locked_status = Command::new(ks_bin)
+        .args(["--standalone", "--data-dir", &data_dir_str, "status", "--json"])
+        .env("KS_SESSION", &session_token)
+        .output()
+        .unwrap();
+    assert!(locked_status.status.success());
+    let locked_json: serde_json::Value = serde_json::from_slice(&locked_status.stdout).unwrap();
+    assert_eq!(locked_json["status"], "Locked");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

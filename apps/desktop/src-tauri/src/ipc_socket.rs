@@ -929,9 +929,12 @@ async fn rpc_get(core: &AppCore, role: ClientRole, params: &Value) -> Result<Val
                     {
                         return Err("Browser extension cannot access SSH private keys".to_string());
                     }
+                    let is_linked_sensitive = f.field_type == FieldType::Linked
+                        && matches!(f.linked_id, Some(101 | 303 | 305 | 412 | 414 | 415));
                     let redacted = role == ClientRole::Cli
                         && !reveal_cli
                         && (f.sensitive
+                            || is_linked_sensitive
                             || matches!(
                                 f.field_type,
                                 FieldType::Password
@@ -940,6 +943,12 @@ async fn rpc_get(core: &AppCore, role: ClientRole, params: &Value) -> Result<Val
                             ));
                     let value = if redacted {
                         "[REDACTED]".to_string()
+                    } else if f.field_type == FieldType::Linked {
+                        f.linked_id
+                            .and_then(|lid| {
+                                keysmith_core::domain::resolve_linked_field_value(&item.payload, lid)
+                            })
+                            .unwrap_or_default()
                     } else {
                         f.value.clone()
                     };
@@ -956,8 +965,25 @@ async fn rpc_get(core: &AppCore, role: ClientRole, params: &Value) -> Result<Val
         return Err(format!("Field \"{field_name}\" not found in item \"{}\"", item.title));
     }
 
-    let (username, password, totp) = extract_credentials(&item);
-    let mut val = serde_json::to_value(&item).map_err(|e| e.to_string())?;
+    let mut resolved_item = item.clone();
+    for sec in &mut resolved_item.payload.sections {
+        for f in &mut sec.fields {
+            if f.field_type == FieldType::Linked {
+                if let Some(lid) = f.linked_id {
+                    if let Some(resolved) =
+                        keysmith_core::domain::resolve_linked_field_value(&item.payload, lid)
+                    {
+                        f.value = resolved;
+                    }
+                    if matches!(lid, 101 | 303 | 305 | 412 | 414 | 415) {
+                        f.sensitive = true;
+                    }
+                }
+            }
+        }
+    }
+    let (username, password, totp) = extract_credentials(&resolved_item);
+    let mut val = serde_json::to_value(&resolved_item).map_err(|e| e.to_string())?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("hasTotp".to_string(), Value::Bool(totp.is_some()));
         if let Some(ref sso) = item.payload.sso_provider {
@@ -1237,7 +1263,7 @@ fn rpc_url_match(core: &AppCore, params: &Value) -> Result<Value, String> {
     let site_disabled =
         is_domain_autofill_disabled(&target_host, &settings.disabled_autofill_domains);
     let auto_copy_totp = settings.auto_copy_totp_on_fill;
-    let custom_equiv = &settings.custom_equivalent_domains;
+    let custom_equiv = &settings.all_equivalent_domain_groups();
 
     let summaries = core
         .item_list(ItemFilter {
@@ -1447,7 +1473,7 @@ fn rpc_check_login_save(core: &AppCore, params: &Value) -> Result<Value, String>
     };
     let custom_equiv = core
         .app_settings_get()
-        .map(|s| s.custom_equivalent_domains)
+        .map(|s| s.all_equivalent_domain_groups())
         .unwrap_or_default();
 
     let summaries = core
@@ -1554,6 +1580,7 @@ fn upsert_section_field(
         sensitive,
         copyable: true,
         purpose: Some(purpose),
+        linked_id: None,
     });
 }
 
@@ -1634,7 +1661,7 @@ async fn rpc_save_or_update_login(
         if let Some((target_url, target_host)) = parse_url_host(raw_url) {
             let custom_equiv = core
                 .app_settings_get()
-                .map(|s| s.custom_equivalent_domains)
+                .map(|s| s.all_equivalent_domain_groups())
                 .unwrap_or_default();
             let already_has_url = draft.urls.iter().any(|u| {
                 url_matches_target(
@@ -1690,6 +1717,7 @@ async fn rpc_save_or_update_login(
             sensitive: false,
             copyable: true,
             purpose: Some(FieldPurpose::Username),
+            linked_id: None,
         });
     }
     if !password.is_empty() {
@@ -1701,6 +1729,7 @@ async fn rpc_save_or_update_login(
             sensitive: true,
             copyable: true,
             purpose: Some(FieldPurpose::Password),
+            linked_id: None,
         });
     }
 
@@ -1800,7 +1829,7 @@ fn rpc_check_sso_save(core: &AppCore, params: &Value) -> Result<Value, String> {
             raw_url,
             &target_url,
             &target_host,
-            &settings.custom_equivalent_domains,
+            &settings.all_equivalent_domain_groups(),
         ) {
             continue;
         }
@@ -1908,7 +1937,7 @@ async fn rpc_save_sso_login(
         if let Some((target_url, target_host)) = parse_url_host(raw_url) {
             let custom_equiv = core
                 .app_settings_get()
-                .map(|s| s.custom_equivalent_domains)
+                .map(|s| s.all_equivalent_domain_groups())
                 .unwrap_or_default();
             let already_has_url = draft.urls.iter().any(|u| {
                 url_matches_target(
@@ -1961,6 +1990,7 @@ async fn rpc_save_sso_login(
             sensitive: false,
             copyable: true,
             purpose: Some(FieldPurpose::Username),
+            linked_id: None,
         });
     }
 
@@ -2085,7 +2115,7 @@ fn rpc_passkey_list_for_rp(core: &AppCore, params: &Value) -> Result<Value, Stri
 
     let custom_equiv = core
         .app_settings_get()
-        .map(|s| s.custom_equivalent_domains)
+        .map(|s| s.all_equivalent_domain_groups())
         .unwrap_or_default();
 
     if !origin.is_empty() && !rp_id_matches_origin_ext(&resolved_rp_id, origin, &custom_equiv) {
@@ -2276,7 +2306,7 @@ async fn rpc_passkey_create(
 
     let custom_equiv = core
         .app_settings_get()
-        .map(|s| s.custom_equivalent_domains)
+        .map(|s| s.all_equivalent_domain_groups())
         .unwrap_or_default();
 
     if !rp_id_matches_origin_ext(&rp_id, &origin, &custom_equiv) {
@@ -2487,6 +2517,7 @@ async fn rpc_passkey_create(
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
                 }],
             }],
             passkeys: vec![created.credential],
@@ -2608,7 +2639,7 @@ async fn rpc_passkey_assert(
 
     let custom_equiv = core
         .app_settings_get()
-        .map(|s| s.custom_equivalent_domains)
+        .map(|s| s.all_equivalent_domain_groups())
         .unwrap_or_default();
 
     let prf_ext_in = options.get("extensions").and_then(|e| e.get("prf"));
@@ -3251,7 +3282,7 @@ fn rpc_passkey_match(core: &AppCore, params: &Value) -> Result<Value, String> {
 
     let custom_equiv = core
         .app_settings_get()
-        .map(|s| s.custom_equivalent_domains)
+        .map(|s| s.all_equivalent_domain_groups())
         .unwrap_or_default();
 
     let mut matched_count = 0usize;
@@ -3535,6 +3566,7 @@ mod tests {
                             sensitive: false,
                             copyable: true,
                             purpose: Some(FieldPurpose::Username),
+                            linked_id: None,
                         },
                         ItemField {
                             id: format!("f-pass-{}", new_uuid()),
@@ -3544,6 +3576,7 @@ mod tests {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::Password),
+                            linked_id: None,
                         },
                         ItemField {
                             id: format!("f-totp-{}", new_uuid()),
@@ -3553,6 +3586,7 @@ mod tests {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::Totp),
+                            linked_id: None,
                         },
                     ],
                 }],

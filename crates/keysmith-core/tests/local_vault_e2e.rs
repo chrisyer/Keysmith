@@ -285,6 +285,7 @@ fn make_login_draft(
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
                 },
                 ItemField {
                     id: "f-pw".to_string(),
@@ -294,6 +295,7 @@ fn make_login_draft(
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
                 },
             ],
         }],
@@ -1115,6 +1117,7 @@ async fn e2e_app_core_local_mode_isolation_passkey_ssh_watchtower_travel_mode_an
                         sensitive: false,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     },
                     ItemField {
                         id: "f-priv".to_string(),
@@ -1124,6 +1127,7 @@ async fn e2e_app_core_local_mode_isolation_passkey_ssh_watchtower_travel_mode_an
                         sensitive: true,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     },
                 ],
             }],
@@ -1419,6 +1423,7 @@ async fn e2e_kdbx_import_to_keysmith_to_kdbx_export_roundtrip() {
         sensitive: true,
         copyable: true,
         purpose: Some(FieldPurpose::Totp),
+        linked_id: None,
     });
 
     let now = now_utc_ms();
@@ -1962,6 +1967,7 @@ async fn e2e_local_vault_export_to_keysmith_file_preserves_subvaults_attachments
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::RecoveryCodes),
+                    linked_id: None,
                 }],
             }],
             passkeys: vec![],

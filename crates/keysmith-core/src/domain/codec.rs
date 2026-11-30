@@ -16,8 +16,8 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::protocol::{
     CipherDto, CipherFido2CredentialDto, CipherFieldDto, CipherIdentityDto, CipherLoginDto,
-    CipherLoginUriDto, CipherPasswordHistoryDto, CipherSecureNoteDto, CollectionDto, FolderDto,
-    SendCreateUpdatePayload, SendDto, SendFileDto, SendTextDto,
+    CipherLoginUriDto, CipherPasswordHistoryDto, CipherSecureNoteDto, CipherSshKeyDto,
+    CollectionDto, FolderDto, SendCreateUpdatePayload, SendDto, SendFileDto, SendTextDto,
 };
 
 fn dec_opt(usk: &UserSymmetricKey, val: Option<&str>) -> String {
@@ -350,11 +350,23 @@ fn collect_unconsumed_native_fields(
         {
             continue;
         }
+        let (field_type, value, linked_id) = match f.field_type {
+            FieldType::Boolean => {
+                let norm = if f.value.trim().eq_ignore_ascii_case("true") {
+                    "true"
+                } else {
+                    "false"
+                };
+                (2u8, enc_opt(usk, norm)?, None)
+            }
+            FieldType::Linked => (3u8, None, f.linked_id.or(Some(100))),
+            _ => (if f.sensitive { 1 } else { 0 }, enc_opt(usk, &f.value)?, None),
+        };
         fields.push(CipherFieldDto {
             name: enc_opt(usk, &f.label)?,
-            value: enc_opt(usk, &f.value)?,
-            field_type: if f.sensitive { 1 } else { 0 },
-            linked_id: None,
+            value,
+            field_type,
+            linked_id,
             extra: Default::default(),
         });
     }
@@ -474,6 +486,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
                 });
                 primary_fields.push(ItemField {
                     id: format!("f-pass-{}", cipher.id),
@@ -483,6 +496,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
                 });
                 if !totp.is_empty() {
                     primary_fields.push(ItemField {
@@ -493,6 +507,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: true,
                         copyable: true,
                         purpose: Some(FieldPurpose::Totp),
+                        linked_id: None,
                     });
                 }
 
@@ -553,6 +568,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                     sensitive: false,
                     copyable: true,
                     purpose: None,
+                    linked_id: None,
                 });
                 card_fields.push(ItemField {
                     id: format!("f-num-{}", cipher.id),
@@ -562,6 +578,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::CardNumber),
+                    linked_id: None,
                 });
                 card_fields.push(ItemField {
                     id: format!("f-exp-{}", cipher.id),
@@ -571,6 +588,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                     sensitive: false,
                     copyable: true,
                     purpose: Some(FieldPurpose::CardExpiry),
+                    linked_id: None,
                 });
                 card_fields.push(ItemField {
                     id: format!("f-cvv-{}", cipher.id),
@@ -580,6 +598,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                     sensitive: true,
                     copyable: true,
                     purpose: Some(FieldPurpose::CardCvv),
+                    linked_id: None,
                 });
                 if !brand.is_empty() {
                     billing_fields.push(ItemField {
@@ -590,6 +609,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: false,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
             }
@@ -640,6 +660,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: false,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
                 if !last.is_empty() {
@@ -651,6 +672,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: false,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
                 if !company.is_empty() {
@@ -662,6 +684,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: false,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
                 if !email.is_empty() {
@@ -673,6 +696,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: false,
                         copyable: true,
                         purpose: Some(FieldPurpose::Username),
+                        linked_id: None,
                     });
                 }
                 if !phone.is_empty() {
@@ -684,6 +708,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: false,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
                 if !addr.is_empty() {
@@ -695,6 +720,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: false,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
                 if !ssn.is_empty() {
@@ -706,6 +732,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: true,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
                 if !passport.is_empty() {
@@ -717,6 +744,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: true,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
                 if !license.is_empty() {
@@ -728,6 +756,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                         sensitive: true,
                         copyable: true,
                         purpose: None,
+                        linked_id: None,
                     });
                 }
             }
@@ -753,6 +782,64 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                 });
             }
             ItemCategory::Identity
+        }
+        5 => {
+            let mut ssh_fields = Vec::new();
+            if let Some(ssh) = &cipher.ssh_key {
+                let private_key = dec_opt(usk, ssh.private_key.as_deref());
+                let public_key = dec_opt(usk, ssh.public_key.as_deref());
+                let mut fingerprint = dec_opt(usk, ssh.key_fingerprint.as_deref());
+                if fingerprint.trim().is_empty() && !public_key.trim().is_empty() {
+                    fingerprint =
+                        crate::ssh::ssh_fingerprint_from_public(&public_key).unwrap_or_default();
+                }
+                if !public_key.is_empty() {
+                    ssh_fields.push(ItemField {
+                        id: format!("f-ssh-pub-{}", cipher.id),
+                        label: "公钥".to_string(),
+                        field_type: FieldType::SshPublicKey,
+                        value: public_key,
+                        sensitive: false,
+                        copyable: true,
+                        purpose: None,
+                        linked_id: None,
+                    });
+                }
+                if !private_key.is_empty() {
+                    ssh_fields.push(ItemField {
+                        id: format!("f-ssh-priv-{}", cipher.id),
+                        label: "私钥".to_string(),
+                        field_type: FieldType::SshPrivateKey,
+                        value: private_key,
+                        sensitive: true,
+                        copyable: true,
+                        purpose: None,
+                        linked_id: None,
+                    });
+                }
+                if !fingerprint.is_empty() {
+                    ssh_fields.push(ItemField {
+                        id: format!("f-ssh-fp-{}", cipher.id),
+                        label: "指纹".to_string(),
+                        field_type: FieldType::Text,
+                        value: fingerprint,
+                        sensitive: false,
+                        copyable: true,
+                        purpose: None,
+                        linked_id: None,
+                    });
+                }
+            }
+            sections.push(ItemSection {
+                id: format!("sec-main-{}", cipher.id),
+                title: String::new(),
+                fields: ssh_fields,
+            });
+            icon = Some(ItemIcon::Preset {
+                name: "terminal".to_string(),
+                color: "#0F766E".to_string(),
+            });
+            ItemCategory::SshKey
         }
         _ => ItemCategory::SecureNote,
     };
@@ -780,36 +867,66 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                     .collect();
                 continue;
             }
-            let sensitive = cf.field_type == 1;
             let effective_label = if label.is_empty() {
                 format!("字段 {}", idx + 1)
             } else {
                 label
             };
-            let is_recovery = is_recovery_codes_label(&effective_label);
-            let is_multiline = value.contains('\n')
-                || value.contains('\r')
-                || is_recovery
-                || is_multiline_label(&effective_label);
-            let item_field = ItemField {
-                id: format!("f-bw-{}-{idx}", cipher.id),
-                label: effective_label,
-                field_type: if is_multiline {
-                    FieldType::Multiline
-                } else if sensitive {
-                    FieldType::Password
-                } else {
-                    FieldType::Text
+            let item_field = match cf.field_type {
+                2 => ItemField {
+                    id: format!("f-bw-{}-{idx}", cipher.id),
+                    label: effective_label,
+                    field_type: FieldType::Boolean,
+                    value: if value.trim().eq_ignore_ascii_case("true") {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    },
+                    sensitive: false,
+                    copyable: false,
+                    purpose: None,
+                    linked_id: None,
                 },
-                value,
-                sensitive,
-                copyable: true,
-                purpose: if is_recovery {
-                    Some(FieldPurpose::RecoveryCodes)
-                } else {
-                    None
+                3 => ItemField {
+                    id: format!("f-bw-{}-{idx}", cipher.id),
+                    label: effective_label,
+                    field_type: FieldType::Linked,
+                    value: String::new(),
+                    sensitive: false,
+                    copyable: false,
+                    purpose: None,
+                    linked_id: cf.linked_id,
                 },
+                _ => {
+                    let sensitive = cf.field_type == 1;
+                    let is_recovery = is_recovery_codes_label(&effective_label);
+                    let is_multiline = value.contains('\n')
+                        || value.contains('\r')
+                        || is_recovery
+                        || is_multiline_label(&effective_label);
+                    ItemField {
+                        id: format!("f-bw-{}-{idx}", cipher.id),
+                        label: effective_label,
+                        field_type: if is_multiline {
+                            FieldType::Multiline
+                        } else if sensitive {
+                            FieldType::Password
+                        } else {
+                            FieldType::Text
+                        },
+                        value,
+                        sensitive,
+                        copyable: true,
+                        purpose: if is_recovery {
+                            Some(FieldPurpose::RecoveryCodes)
+                        } else {
+                            None
+                        },
+                        linked_id: None,
+                    }
+                }
             };
+            let is_recovery = item_field.purpose == Some(FieldPurpose::RecoveryCodes);
             if is_recovery && sections.first().is_some_and(|s| s.title.is_empty()) {
                 sections[0].fields.push(item_field);
             } else {
@@ -1275,6 +1392,35 @@ pub fn draft_to_cipher(
                     identity.license_number = enc_opt(usk, license)?;
                     next.identity = Some(identity);
                 }
+                5 => {
+                    let mut ssh = next.ssh_key.take().unwrap_or_default();
+                    let priv_key = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.field_type == FieldType::SshPrivateKey
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    let pub_key = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.field_type == FieldType::SshPublicKey
+                    })
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("");
+                    let fp_field = take_native_field(&all_fields, &mut consumed, |f| {
+                        f.id.starts_with("f-ssh-fp-")
+                            || f.label == "指纹"
+                            || f.label.to_ascii_lowercase().contains("fingerprint")
+                    })
+                    .map(|f| f.value.trim().to_string())
+                    .unwrap_or_default();
+                    let computed_fp = if fp_field.is_empty() && !pub_key.trim().is_empty() {
+                        crate::ssh::ssh_fingerprint_from_public(pub_key).unwrap_or_default()
+                    } else {
+                        fp_field
+                    };
+                    ssh.private_key = enc_opt(usk, priv_key)?;
+                    ssh.public_key = enc_opt(usk, pub_key)?;
+                    ssh.key_fingerprint = enc_opt(usk, &computed_fp)?;
+                    next.ssh_key = Some(ssh);
+                }
                 _ => {}
             }
 
@@ -1370,6 +1516,84 @@ pub fn draft_to_cipher(
             secure_note: None,
             card: None,
             identity: None,
+            ssh_key: None,
+            fields: meta_fields,
+            password_history: Vec::new(),
+            attachments: Vec::new(),
+            reprompt: Some(if draft.reprompt { 1 } else { 0 }),
+            revision_date: Some(now),
+            creation_date: Some(created_at),
+            deleted_date: None,
+            extra: Default::default(),
+        };
+        let canonical_item = cipher_to_item(&cipher, usk)?;
+        return Ok((cipher, canonical_item));
+    }
+
+    // Emit native Bitwarden SSH Key (type=5) when creating a new SSH Key item
+    if prev_cipher.is_none()
+        && draft.category == ItemCategory::SshKey
+        && !draft.archived
+        && draft.tags.is_empty()
+        && draft
+            .sections
+            .iter()
+            .all(|s| s.title.is_empty() || s.title == "自定义字段")
+    {
+        let all_fields: Vec<&ItemField> = draft
+            .sections
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .collect();
+        let mut consumed = vec![false; all_fields.len()];
+        let priv_key = take_native_field(&all_fields, &mut consumed, |f| {
+            f.field_type == FieldType::SshPrivateKey
+        })
+        .map(|f| f.value.as_str())
+        .unwrap_or("");
+        let pub_key = take_native_field(&all_fields, &mut consumed, |f| {
+            f.field_type == FieldType::SshPublicKey
+        })
+        .map(|f| f.value.as_str())
+        .unwrap_or("");
+        let fp_field = take_native_field(&all_fields, &mut consumed, |f| {
+            f.id.starts_with("f-ssh-fp-")
+                || f.label == "指纹"
+                || f.label.to_ascii_lowercase().contains("fingerprint")
+        })
+        .map(|f| f.value.trim().to_string())
+        .unwrap_or_default();
+        let computed_fp = if fp_field.is_empty() && !pub_key.trim().is_empty() {
+            crate::ssh::ssh_fingerprint_from_public(pub_key).unwrap_or_default()
+        } else {
+            fp_field
+        };
+        let meta_fields = collect_unconsumed_native_fields(
+            &all_fields,
+            &consumed,
+            clean_sso.as_deref(),
+            &clean_linked,
+            usk,
+        )?;
+        let cipher = CipherDto {
+            id: id.to_string(),
+            organization_id: None,
+            folder_id,
+            collection_ids: Vec::new(),
+            cipher_type: 5,
+            name: Some(usk.encrypt_string(&title)?),
+            notes: enc_opt(usk, &draft.notes)?,
+            favorite: draft.favorite,
+            login: None,
+            secure_note: None,
+            card: None,
+            identity: None,
+            ssh_key: Some(CipherSshKeyDto {
+                private_key: enc_opt(usk, priv_key)?,
+                public_key: enc_opt(usk, pub_key)?,
+                key_fingerprint: enc_opt(usk, &computed_fp)?,
+                extra: Default::default(),
+            }),
             fields: meta_fields,
             password_history: Vec::new(),
             attachments: Vec::new(),
@@ -1401,6 +1625,7 @@ pub fn draft_to_cipher(
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         fields: Vec::new(),
         password_history: Vec::new(),
         attachments: Vec::new(),
@@ -1427,6 +1652,7 @@ pub fn draft_to_cipher(
     }
     cipher.login = None;
     cipher.card = None;
+    cipher.ssh_key = None;
     cipher.revision_date = Some(now);
 
     Ok((cipher, item))

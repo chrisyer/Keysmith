@@ -313,4 +313,97 @@ describe('Local Vault client, error codes, and store mode isolation', () => {
 
     await useSessionStore.getState().removeLocalProfile(localId);
   });
+
+  it('supports Boolean and Linked custom field types, synced domain settings, and updater progress events', async () => {
+    const created = await useSessionStore.getState().createLocalVault({
+      targetPath: '/tmp/custom-fields-updater-test.keysmith',
+      name: 'Custom Fields & Updater Vault',
+      masterPassword: 'CorrectHorseBatteryStaple!',
+      kdfIterations: 4,
+      kdfMemoryMib: 64,
+      kdfParallelism: 4,
+    });
+    const localId = created.local!.vaultId;
+    const vaults = await tauriClient.vaultList();
+    const targetVaultId = vaults[0]!.id;
+
+    const saved = await tauriClient.itemCreate({
+      vaultId: targetVaultId,
+      category: 'login',
+      title: 'Linked Custom Field Entry',
+      favorite: false,
+      tags: [],
+      archived: false,
+      urls: [],
+      sections: [
+        {
+          id: 'sec-1',
+          title: 'Credentials',
+          fields: [
+            {
+              id: 'f-user',
+              label: 'Username',
+              value: 'alice@example.com',
+              fieldType: 'text',
+              purpose: 'username',
+              sensitive: false,
+              copyable: true,
+            },
+            {
+              id: 'f-bool',
+              label: 'MFA Enabled',
+              value: 'true',
+              fieldType: 'boolean',
+              sensitive: false,
+              copyable: false,
+            },
+            {
+              id: 'f-linked',
+              label: 'user_field_alias',
+              value: '',
+              fieldType: 'linked',
+              sensitive: false,
+              copyable: true,
+              linkedId: 100,
+            },
+          ],
+        },
+      ],
+      passkeys: [],
+      notes: '',
+      passwordHistory: [],
+      reprompt: false,
+      watchtower: {
+        ignoreWeak: false,
+        ignoreReused: false,
+        ignoreMissing2fa: false,
+        ignoreUnsecuredUrl: false,
+      },
+    });
+
+    const fields = saved.sections[0]!.fields;
+    expect(fields.find((f) => f.label === 'MFA Enabled')?.fieldType).toBe('boolean');
+    const linked = fields.find((f) => f.label === 'user_field_alias');
+    expect(linked?.fieldType).toBe('linked');
+    expect(linked?.linkedId).toBe(100);
+
+    const settings = await tauriClient.appSettingsGet();
+    expect(Array.isArray(settings.syncedGlobalEquivalentDomains ?? [])).toBe(true);
+
+    const updateInfo = await tauriClient.appCheckUpdateInfo();
+    expect(typeof updateInfo.currentVersion).toBe('string');
+
+    const stages: string[] = [];
+    const unlisten = tauriClient.onEvent('updater:progress', (evt) => {
+      stages.push(evt.stage);
+    });
+    try {
+      await tauriClient.appInstallUpdate();
+      expect(stages).toEqual(['downloading', 'installing', 'relaunching']);
+    } finally {
+      unlisten();
+    }
+
+    await useSessionStore.getState().removeLocalProfile(localId);
+  });
 });

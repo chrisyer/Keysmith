@@ -33,7 +33,9 @@ export type FieldType =
   | 'multiline'
   | 'ssh_private_key'
   | 'ssh_public_key'
-  | 'key_value';
+  | 'key_value'
+  | 'boolean'
+  | 'linked';
 
 export type FieldPurpose =
   | 'username'
@@ -59,6 +61,7 @@ export interface ItemField {
   sensitive: boolean;
   copyable: boolean;
   purpose?: FieldPurpose;
+  linkedId?: number;
 }
 
 export interface ItemSection {
@@ -590,6 +593,15 @@ export interface AppUpdateInfo {
   releaseUrl?: string;
   notes?: string;
   checkedAt?: string;
+  canAutoInstall?: boolean;
+}
+
+export interface UpdaterProgressPayload {
+  stage: 'downloading' | 'installing' | 'relaunching' | string;
+  downloaded: number;
+  total?: number;
+  percent?: number;
+  message?: string;
 }
 
 export type LanguageMode =
@@ -613,6 +625,7 @@ export interface AppSettings {
   lastServerUrl?: string;
   maskedEmail?: MaskedEmailConfig;
   customEquivalentDomains?: string[][];
+  syncedGlobalEquivalentDomains?: string[][];
   disabledAutofillDomains?: string[];
   autoCopyTotpOnFill?: boolean;
   sshAgentEnabled?: boolean;
@@ -630,6 +643,7 @@ export interface AppSettingsPatch {
   lastServerUrl?: string;
   maskedEmail?: MaskedEmailConfig;
   customEquivalentDomains?: string[][];
+  syncedGlobalEquivalentDomains?: string[][];
   disabledAutofillDomains?: string[];
   autoCopyTotpOnFill?: boolean;
   sshAgentEnabled?: boolean;

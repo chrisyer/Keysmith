@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::socket_client::{SocketClient, APP_SUPPORT_DIR_NAME};
+use crate::standalone::CliClient;
 
 pub const SSH_AGENT_FAILURE: u8 = 5;
 pub const SSH_AGENT_SUCCESS: u8 = 6;
@@ -179,6 +180,53 @@ fn extract_identities(value: &Value) -> Vec<(Vec<u8>, String)> {
     out
 }
 
+fn build_identities_response(val: Value) -> (u8, Vec<u8>) {
+    let keys = extract_identities(&val);
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&(keys.len() as u32).to_be_bytes());
+    for (blob, comment) in keys {
+        encode_ssh_string(&mut resp, &blob);
+        encode_ssh_string(&mut resp, comment.as_bytes());
+    }
+    (SSH_AGENT_IDENTITIES_ANSWER, resp)
+}
+
+fn parse_sign_request(mut slice: &[u8]) -> Option<(String, String, u32)> {
+    let key_blob = decode_ssh_string(&mut slice).ok()?;
+    let data = decode_ssh_string(&mut slice).ok()?;
+    let flags = decode_u32(&mut slice).unwrap_or(0);
+    Some((B64.encode(key_blob), B64.encode(data), flags))
+}
+
+fn build_sign_response(val: Value) -> (u8, Vec<u8>) {
+    if let Some(blob_b64) = val.get("signatureBlob").and_then(|v| v.as_str()) {
+        let Ok(sig_blob) = B64.decode(blob_b64.trim()) else {
+            return (SSH_AGENT_FAILURE, Vec::new());
+        };
+        let mut resp = Vec::new();
+        encode_ssh_string(&mut resp, &sig_blob);
+        return (SSH_AGENT_SIGN_RESPONSE, resp);
+    }
+
+    let sig_b64_opt = val
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.as_str());
+
+    let Some(sig_b64) = sig_b64_opt else {
+        return (SSH_AGENT_FAILURE, Vec::new());
+    };
+    let Ok(raw_sig) = B64.decode(sig_b64.trim()) else {
+        return (SSH_AGENT_FAILURE, Vec::new());
+    };
+    let Ok(sig_blob) = format_ed25519_signature_blob(&raw_sig) else {
+        return (SSH_AGENT_FAILURE, Vec::new());
+    };
+    let mut resp = Vec::new();
+    encode_ssh_string(&mut resp, &sig_blob);
+    (SSH_AGENT_SIGN_RESPONSE, resp)
+}
+
 /// Processes a single SSH agent request `(msg_type, payload)` using `client` RPC.
 pub async fn handle_agent_message(
     client: &SocketClient,
@@ -197,63 +245,46 @@ pub async fn handle_agent_message_with_client(
 ) -> (u8, Vec<u8>) {
     match msg_type {
         SSH_AGENTC_REQUEST_IDENTITIES => match client.ssh_list_keys().await {
-            Ok(val) => {
-                let keys = extract_identities(&val);
-                let mut resp = Vec::new();
-                resp.extend_from_slice(&(keys.len() as u32).to_be_bytes());
-                for (blob, comment) in keys {
-                    encode_ssh_string(&mut resp, &blob);
-                    encode_ssh_string(&mut resp, comment.as_bytes());
-                }
-                (SSH_AGENT_IDENTITIES_ANSWER, resp)
-            }
+            Ok(val) => build_identities_response(val),
             Err(_) => (SSH_AGENT_FAILURE, Vec::new()),
         },
         SSH_AGENTC_SIGN_REQUEST => {
-            let mut slice = payload;
-            let Ok(key_blob) = decode_ssh_string(&mut slice) else {
+            let Some((key_b64, data_b64, flags)) = parse_sign_request(payload) else {
                 return (SSH_AGENT_FAILURE, Vec::new());
             };
-            let Ok(data) = decode_ssh_string(&mut slice) else {
-                return (SSH_AGENT_FAILURE, Vec::new());
-            };
-            let flags = decode_u32(&mut slice).unwrap_or(0);
-
-            let key_b64 = B64.encode(key_blob);
-            let data_b64 = B64.encode(data);
-
             match client
                 .ssh_sign_ed25519_with_client(&key_b64, &data_b64, flags, client_process)
                 .await
             {
-                Ok(val) => {
-                    if let Some(blob_b64) = val.get("signatureBlob").and_then(|v| v.as_str()) {
-                        let Ok(sig_blob) = B64.decode(blob_b64.trim()) else {
-                            return (SSH_AGENT_FAILURE, Vec::new());
-                        };
-                        let mut resp = Vec::new();
-                        encode_ssh_string(&mut resp, &sig_blob);
-                        return (SSH_AGENT_SIGN_RESPONSE, resp);
-                    }
+                Ok(val) => build_sign_response(val),
+                Err(_) => (SSH_AGENT_FAILURE, Vec::new()),
+            }
+        }
+        _ => (SSH_AGENT_FAILURE, Vec::new()),
+    }
+}
 
-                    let sig_b64_opt = val
-                        .get("signature")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| val.as_str());
-
-                    let Some(sig_b64) = sig_b64_opt else {
-                        return (SSH_AGENT_FAILURE, Vec::new());
-                    };
-                    let Ok(raw_sig) = B64.decode(sig_b64.trim()) else {
-                        return (SSH_AGENT_FAILURE, Vec::new());
-                    };
-                    let Ok(sig_blob) = format_ed25519_signature_blob(&raw_sig) else {
-                        return (SSH_AGENT_FAILURE, Vec::new());
-                    };
-                    let mut resp = Vec::new();
-                    encode_ssh_string(&mut resp, &sig_blob);
-                    (SSH_AGENT_SIGN_RESPONSE, resp)
-                }
+/// Processes a single SSH agent request `(msg_type, payload)` via unified [`CliClient`].
+pub async fn handle_agent_message_with_cli_client(
+    client: &CliClient,
+    msg_type: u8,
+    payload: &[u8],
+    client_process: Option<&str>,
+) -> (u8, Vec<u8>) {
+    match msg_type {
+        SSH_AGENTC_REQUEST_IDENTITIES => match client.ssh_list_keys().await {
+            Ok(val) => build_identities_response(val),
+            Err(_) => (SSH_AGENT_FAILURE, Vec::new()),
+        },
+        SSH_AGENTC_SIGN_REQUEST => {
+            let Some((key_b64, data_b64, flags)) = parse_sign_request(payload) else {
+                return (SSH_AGENT_FAILURE, Vec::new());
+            };
+            match client
+                .ssh_sign_ed25519_with_client(&key_b64, &data_b64, flags, client_process)
+                .await
+            {
+                Ok(val) => build_sign_response(val),
                 Err(_) => (SSH_AGENT_FAILURE, Vec::new()),
             }
         }
@@ -295,7 +326,7 @@ fn resolve_cli_peer_process_label(pid: u32) -> Option<String> {
 }
 
 #[cfg(unix)]
-async fn serve_connection(mut stream: UnixStream, client: Arc<SocketClient>) {
+async fn serve_connection(mut stream: UnixStream, client: Arc<CliClient>) {
     let client_process = stream
         .peer_cred()
         .ok()
@@ -304,7 +335,7 @@ async fn serve_connection(mut stream: UnixStream, client: Arc<SocketClient>) {
         .and_then(resolve_cli_peer_process_label);
     let (mut reader, mut writer) = stream.split();
     while let Ok(Some((msg_type, payload))) = read_agent_frame(&mut reader).await {
-        let (resp_type, resp_payload) = handle_agent_message_with_client(
+        let (resp_type, resp_payload) = handle_agent_message_with_cli_client(
             &client,
             msg_type,
             &payload,
@@ -320,9 +351,19 @@ async fn serve_connection(mut stream: UnixStream, client: Arc<SocketClient>) {
     }
 }
 
-/// Runs the OpenSSH-compatible Unix domain socket agent loop.
+/// Runs the OpenSSH-compatible Unix domain socket agent loop against Keysmith Desktop daemon.
 #[cfg(unix)]
 pub async fn run_ssh_agent(socket_path: Option<PathBuf>) -> Result<()> {
+    let client = Arc::new(CliClient::Daemon(SocketClient::from_default_path()?));
+    run_ssh_agent_with_client(socket_path, client).await
+}
+
+/// Runs the OpenSSH-compatible Unix domain socket agent loop using a unified [`CliClient`].
+#[cfg(unix)]
+pub async fn run_ssh_agent_with_client(
+    socket_path: Option<PathBuf>,
+    client: Arc<CliClient>,
+) -> Result<()> {
     let bind_path = match socket_path {
         Some(p) => p,
         None => default_ssh_agent_socket_path()?,
@@ -349,8 +390,6 @@ pub async fn run_ssh_agent(socket_path: Option<PathBuf>) -> Result<()> {
         bind_path.display()
     );
 
-    let client = Arc::new(SocketClient::from_default_path()?);
-
     loop {
         tokio::select! {
             accept_res = listener.accept() => {
@@ -376,6 +415,16 @@ pub async fn run_ssh_agent(socket_path: Option<PathBuf>) -> Result<()> {
 
 #[cfg(not(unix))]
 pub async fn run_ssh_agent(_socket_path: Option<PathBuf>) -> Result<()> {
+    Err(anyhow!(
+        "ks ssh-agent currently uses Unix domain sockets and is only supported on macOS/Linux"
+    ))
+}
+
+#[cfg(not(unix))]
+pub async fn run_ssh_agent_with_client(
+    _socket_path: Option<PathBuf>,
+    _client: Arc<CliClient>,
+) -> Result<()> {
     Err(anyhow!(
         "ks ssh-agent currently uses Unix domain sockets and is only supported on macOS/Linux"
     ))

@@ -276,6 +276,15 @@ impl AppCore {
         Self::with_storage(storage, biometric, clipboard)
     }
 
+    pub fn with_data_dir(
+        app_data_dir: impl AsRef<std::path::Path>,
+        biometric: Arc<dyn BiometricKeyStore>,
+        clipboard: Arc<dyn ClipboardManager>,
+    ) -> Result<Self, CoreError> {
+        let storage = Storage::open(&app_data_dir.as_ref().join("keysmith.db"))?;
+        Self::with_storage(storage, biometric, clipboard)
+    }
+
     pub fn with_storage(
         storage: Storage,
         biometric: Arc<dyn BiometricKeyStore>,
@@ -718,6 +727,66 @@ impl AppCore {
         self.cloud
             .session_unlock_biometric_with_reason(custom_reason)
             .await
+    }
+
+    /// Exports the unlocked session master key bytes (`UserSymmetricKey` or
+    /// `LocalTransformedKey`) along with the active mode and scope identifier
+    /// so headless CLI sessions can wrap them under a user-held `KS_SESSION`
+    /// token.
+    pub fn cli_export_session_key(
+        &self,
+    ) -> Result<(AccountMode, String, zeroize::Zeroizing<Vec<u8>>), CoreError> {
+        let guard = self.read_state()?;
+        let unlocked = guard
+            .unlocked
+            .as_ref()
+            .ok_or_else(|| CoreError::InvalidState("当前保险库已锁定，请先解锁".to_string()))?;
+        match &unlocked.backend {
+            backend::BackendState::Cloud(c) => {
+                let account = guard
+                    .account
+                    .as_ref()
+                    .ok_or_else(|| CoreError::InvalidState("当前无活跃云端账户".to_string()))?;
+                Ok((
+                    AccountMode::Cloud,
+                    account.id.clone(),
+                    zeroize::Zeroizing::new(c.usk.to_bytes().to_vec()),
+                ))
+            }
+            backend::BackendState::Local(l) => Ok((
+                AccountMode::Local,
+                l.info.vault_id.clone(),
+                zeroize::Zeroizing::new(l.km.as_bytes().to_vec()),
+            )),
+        }
+    }
+
+    /// Re-hydrates an unlocked session from raw key bytes unwrapped by the CLI
+    /// session envelope (`cli-session.json` + `KS_SESSION`).
+    pub async fn cli_unlock_with_session_key(
+        &self,
+        mode: AccountMode,
+        scope_id: &str,
+        key_bytes: &[u8],
+    ) -> Result<SessionState, CoreError> {
+        match mode {
+            AccountMode::Cloud => {
+                let account = self.storage.set_active_account(scope_id)?;
+                let _ = self.storage.set_app_setting("last_active_mode", "cloud");
+                {
+                    let mut guard = self.write_state()?;
+                    guard.mode = AccountMode::Cloud;
+                }
+                let usk = UserSymmetricKey::from_bytes(key_bytes)?;
+                self.cloud.unlock_with_usk(account, usk).await
+            }
+            AccountMode::Local => {
+                let km = LocalTransformedKey::from_bytes(key_bytes)?;
+                self.local
+                    .unlock_with_km(scope_id.trim().to_ascii_lowercase(), km)
+                    .await
+            }
+        }
     }
 
     pub async fn session_enable_pin(
@@ -1750,6 +1819,13 @@ impl AppCore {
         load_app_settings(&self.storage, &self.state)
     }
 
+    pub async fn push_equivalent_domains(&self, groups: Vec<Vec<String>>) -> Result<(), CoreError> {
+        if self.is_local_mode() {
+            return Ok(());
+        }
+        self.cloud.push_equivalent_domains(groups).await
+    }
+
     pub fn app_settings_update(&self, patch: AppSettingsPatch) -> Result<AppSettings, CoreError> {
         if let Some(lang) = patch.language {
             if matches!(
@@ -2079,6 +2155,7 @@ mod tests {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::Password),
+                            linked_id: None,
                         }],
                     }],
                     passkeys: Vec::new(),
@@ -2829,6 +2906,7 @@ mod tests {
                         sensitive: false,
                         copyable: true,
                         purpose: Some(FieldPurpose::Username),
+                        linked_id: None,
                     }],
                 }],
                 passkeys: Vec::new(),
@@ -2978,6 +3056,7 @@ mod tests {
                             sensitive: false,
                             copyable: true,
                             purpose: Some(FieldPurpose::Username),
+                            linked_id: None,
                         },
                         ItemField {
                             id: "f-p".to_string(),
@@ -2987,6 +3066,7 @@ mod tests {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::Password),
+                            linked_id: None,
                         },
                     ],
                 }],

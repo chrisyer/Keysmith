@@ -17,6 +17,7 @@ pub const EVENT_UI_SYNC_VAULT: &str = "ui:sync_vault";
 pub const EVENT_UI_WINDOW_SHOWN: &str = "ui:window_shown";
 pub const EVENT_UI_OPEN_LOCAL_VAULT: &str = "ui:open_local_vault";
 pub const EVENT_AUTH_WEBAUTHN_CALLBACK: &str = "auth:webauthn_callback";
+pub const EVENT_UPDATER_PROGRESS: &str = "updater:progress";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,4 +80,17 @@ pub struct AuthWebauthnCallbackPayload {
     pub token: Option<String>,
     pub error: Option<String>,
     pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterProgressPayload {
+    pub stage: String,
+    pub downloaded: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }

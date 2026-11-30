@@ -374,7 +374,14 @@ impl WorkingSet {
                             && format!("{}.{}", sec_title.to_lowercase(), f.label.to_lowercase())
                                 == fq_lower)
                 })
-                .map(|(_, f)| f.value.clone()),
+                .and_then(|(_, f)| {
+                    if f.field_type == FieldType::Linked {
+                        f.linked_id
+                            .and_then(|lid| crate::domain::resolve_linked_field_value(&item.payload, lid))
+                    } else {
+                        Some(f.value.clone())
+                    }
+                }),
         }
         .ok_or_else(|| {
             CoreError::NotFound(format!(

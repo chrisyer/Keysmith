@@ -51,6 +51,10 @@ import type {
   UrlMatchRule,
 } from '../../types/domain';
 import { makeId } from '../../utils/format';
+import {
+  defaultLinkedIdForCategory,
+  getLinkedFieldOptionsForCategory,
+} from '../../utils/linkedFields';
 import { formatShortcut } from '../../utils/shortcuts';
 
 const ICON_COLOR_PRESETS = [
@@ -68,6 +72,8 @@ const FIELD_TYPE_ORDER: FieldType[] = [
   'text',
   'password',
   'totp',
+  'boolean',
+  'linked',
   'email',
   'url',
   'date',
@@ -166,6 +172,20 @@ function getCommonFieldPresets(dict: Dictionary): CommonFieldPreset[] {
       fieldType: 'date',
       sensitive: false,
       icon: <Calendar size={13} className="text-[var(--text-secondary)] shrink-0" />,
+    },
+    {
+      id: 'boolean',
+      label: dict.editor.fieldTypes.boolean,
+      fieldType: 'boolean',
+      sensitive: false,
+      icon: <Check size={13} className="text-[var(--text-secondary)] shrink-0" />,
+    },
+    {
+      id: 'linked',
+      label: dict.editor.fieldTypes.linked,
+      fieldType: 'linked',
+      sensitive: false,
+      icon: <Link2 size={13} className="text-[var(--text-secondary)] shrink-0" />,
     },
     {
       id: 'custom_text',
@@ -649,10 +669,27 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
       curLabel === dict.editor.customFieldDefault ||
       curLabel === dict.editor.customSectionFieldDefault ||
       curLabel === defaultLabelForFieldType(field.fieldType, dict);
+    const linkedOptions = getLinkedFieldOptionsForCategory(draft.category);
+    const defaultLinked = linkedOptions[0]?.id ?? defaultLinkedIdForCategory(draft.category);
     updateField(sectionId, field.id, {
       fieldType: nextType,
       label: shouldAutoLabel ? defaultLabelForFieldType(nextType, dict) : field.label,
-      sensitive: autoSensitive ? true : field.sensitive,
+      sensitive: nextType === 'boolean' || nextType === 'linked' ? false : autoSensitive ? true : field.sensitive,
+      copyable: nextType !== 'boolean' && nextType !== 'linked',
+      value:
+        nextType === 'boolean'
+          ? field.value.trim().toLowerCase() === 'true'
+            ? 'true'
+            : 'false'
+          : nextType === 'linked'
+            ? ''
+            : field.fieldType === 'boolean' && (field.value === 'true' || field.value === 'false')
+              ? ''
+              : field.value,
+      linkedId:
+        nextType === 'linked'
+          ? field.linkedId ?? defaultLinked
+          : undefined,
       purpose:
         nextType === 'totp' ? 'totp' : field.purpose === 'totp' ? undefined : field.purpose,
     });
@@ -834,6 +871,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
       }
     }
 
+    const fieldType = preset?.fieldType ?? 'text';
     const newField: ItemField = {
       id: newFieldId,
       label: preset
@@ -841,11 +879,12 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
           ? dict.editor.customFieldDefault
           : preset.label
         : dict.editor.customFieldDefault,
-      fieldType: preset?.fieldType ?? 'text',
-      value: '',
+      fieldType,
+      value: fieldType === 'boolean' ? 'false' : '',
       sensitive: preset?.sensitive ?? false,
-      copyable: true,
+      copyable: fieldType !== 'boolean' && fieldType !== 'linked',
       purpose: preset?.purpose,
+      linkedId: fieldType === 'linked' ? defaultLinkedIdForCategory(cur.category) : undefined,
     };
 
     setDraft((prev) => {
@@ -1423,7 +1462,47 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                           )}
                       </div>
 
-                      {isMultiline ? (
+                      {field.fieldType === 'boolean' ? (
+                        <label className="inline-flex items-center gap-2 pt-0.5 cursor-pointer select-none">
+                          <input
+                            data-field-value-input="true"
+                            type="checkbox"
+                            checked={field.value.trim().toLowerCase() === 'true'}
+                            onChange={(e) =>
+                              updateField(section.id, field.id, {
+                                value: e.target.checked ? 'true' : 'false',
+                              })
+                            }
+                            className="h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer"
+                          />
+                          <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                            {field.value.trim().toLowerCase() === 'true'
+                              ? dict.editor.booleanTrue
+                              : dict.editor.booleanFalse}
+                          </span>
+                        </label>
+                      ) : field.fieldType === 'linked' ? (
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <Link2 size={12} className="text-[var(--accent-primary)] shrink-0" />
+                          <select
+                            data-field-value-input="true"
+                            aria-label={dict.editor.linkedTargetLabel}
+                            value={field.linkedId ?? defaultLinkedIdForCategory(draft.category)}
+                            onChange={(e) =>
+                              updateField(section.id, field.id, {
+                                linkedId: Number(e.target.value),
+                              })
+                            }
+                            className="ks-select text-[12.5px] py-1 min-w-[180px]"
+                          >
+                            {getLinkedFieldOptionsForCategory(draft.category).map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {dict.editor.linkedTargets[opt.key]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ) : isMultiline ? (
                         <textarea
                           data-field-value-input="true"
                           rows={3}

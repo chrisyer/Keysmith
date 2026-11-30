@@ -325,6 +325,7 @@ fn parse_1pux(zip_bytes: &[u8]) -> Result<ParsedImportData, CoreError> {
                                     sensitive,
                                     copyable: true,
                                     purpose,
+                                    linked_id: None,
                                 });
                             }
                         }
@@ -355,6 +356,7 @@ fn parse_1pux(zip_bytes: &[u8]) -> Result<ParsedImportData, CoreError> {
                                                 sensitive: true,
                                                 copyable: true,
                                                 purpose: Some(FieldPurpose::Totp),
+                                                linked_id: None,
                                             });
                                         } else if let Some(str_val) = val_obj
                                             .and_then(|v| v.get("concealed").or_else(|| v.get("string")).or_else(|| v.get("email")).or_else(|| v.get("url")))
@@ -373,6 +375,7 @@ fn parse_1pux(zip_bytes: &[u8]) -> Result<ParsedImportData, CoreError> {
                                                 sensitive: is_concealed,
                                                 copyable: true,
                                                 purpose: None,
+                                                linked_id: None,
                                             });
                                         }
                                     }
@@ -514,6 +517,7 @@ fn parse_bitwarden_json(text: &str) -> Result<ParsedImportData, CoreError> {
                             sensitive: false,
                             copyable: true,
                             purpose: Some(FieldPurpose::Username),
+                            linked_id: None,
                         });
                     }
                     if let Some(p) = login.get("password").and_then(|v| v.as_str()) {
@@ -525,6 +529,7 @@ fn parse_bitwarden_json(text: &str) -> Result<ParsedImportData, CoreError> {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::Password),
+                            linked_id: None,
                         });
                     }
                     if let Some(t) = login.get("totp").and_then(|v| v.as_str()) {
@@ -537,6 +542,7 @@ fn parse_bitwarden_json(text: &str) -> Result<ParsedImportData, CoreError> {
                                 sensitive: true,
                                 copyable: true,
                                 purpose: Some(FieldPurpose::Totp),
+                                linked_id: None,
                             });
                         }
                     }
@@ -568,6 +574,7 @@ fn parse_bitwarden_json(text: &str) -> Result<ParsedImportData, CoreError> {
                             sensitive: false,
                             copyable: true,
                             purpose: None,
+                            linked_id: None,
                         });
                     }
                     if let Some(n) = card.get("number").and_then(|v| v.as_str()) {
@@ -579,6 +586,7 @@ fn parse_bitwarden_json(text: &str) -> Result<ParsedImportData, CoreError> {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::CardNumber),
+                            linked_id: None,
                         });
                     }
                     if let Some(c) = card.get("code").and_then(|v| v.as_str()) {
@@ -590,12 +598,72 @@ fn parse_bitwarden_json(text: &str) -> Result<ParsedImportData, CoreError> {
                             sensitive: true,
                             copyable: true,
                             purpose: Some(FieldPurpose::CardCvv),
+                            linked_id: None,
                         });
                     }
                 }
                 ItemCategory::CreditCard
             }
             4 => ItemCategory::Identity,
+            5 => {
+                if let Some(ssh) = raw.get("sshKey") {
+                    let pub_k = ssh
+                        .get("publicKey")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let priv_k = ssh
+                        .get("privateKey")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut fp = ssh
+                        .get("keyFingerprint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if fp.trim().is_empty() && !pub_k.trim().is_empty() {
+                        fp = crate::ssh::ssh_fingerprint_from_public(&pub_k).unwrap_or_default();
+                    }
+                    if !pub_k.is_empty() {
+                        fields.push(ItemField {
+                            id: new_id("f"),
+                            label: "公钥".to_string(),
+                            field_type: FieldType::SshPublicKey,
+                            value: pub_k,
+                            sensitive: false,
+                            copyable: true,
+                            purpose: None,
+                            linked_id: None,
+                        });
+                    }
+                    if !priv_k.is_empty() {
+                        fields.push(ItemField {
+                            id: new_id("f"),
+                            label: "私钥".to_string(),
+                            field_type: FieldType::SshPrivateKey,
+                            value: priv_k,
+                            sensitive: true,
+                            copyable: true,
+                            purpose: None,
+                            linked_id: None,
+                        });
+                    }
+                    if !fp.is_empty() {
+                        fields.push(ItemField {
+                            id: new_id("f"),
+                            label: "指纹".to_string(),
+                            field_type: FieldType::Text,
+                            value: fp,
+                            sensitive: false,
+                            copyable: true,
+                            purpose: None,
+                            linked_id: None,
+                        });
+                    }
+                }
+                ItemCategory::SshKey
+            }
             2 => ItemCategory::SecureNote,
             _ => {
                 skipped_items += 1;
@@ -615,27 +683,58 @@ fn parse_bitwarden_json(text: &str) -> Result<ParsedImportData, CoreError> {
             let custom: Vec<ItemField> = cf_arr
                 .iter()
                 .map(|cf| {
-                    let sensitive = cf.get("type").and_then(|t| t.as_u64()).unwrap_or(0) == 1;
-                    ItemField {
-                        id: new_id("f"),
-                        label: cf
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("自定义字段")
-                            .to_string(),
-                        field_type: if sensitive {
-                            FieldType::Password
-                        } else {
-                            FieldType::Text
+                    let ftype = cf.get("type").and_then(|t| t.as_u64()).unwrap_or(0);
+                    let label = cf
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("自定义字段")
+                        .to_string();
+                    let raw_val = cf.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    match ftype {
+                        2 => ItemField {
+                            id: new_id("f"),
+                            label,
+                            field_type: FieldType::Boolean,
+                            value: if raw_val.trim().eq_ignore_ascii_case("true") {
+                                "true".to_string()
+                            } else {
+                                "false".to_string()
+                            },
+                            sensitive: false,
+                            copyable: false,
+                            purpose: None,
+                            linked_id: None,
                         },
-                        value: cf
-                            .get("value")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        sensitive,
-                        copyable: true,
-                        purpose: None,
+                        3 => ItemField {
+                            id: new_id("f"),
+                            label,
+                            field_type: FieldType::Linked,
+                            value: String::new(),
+                            sensitive: false,
+                            copyable: false,
+                            purpose: None,
+                            linked_id: cf
+                                .get("linkedId")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as u32),
+                        },
+                        _ => {
+                            let sensitive = ftype == 1;
+                            ItemField {
+                                id: new_id("f"),
+                                label,
+                                field_type: if sensitive {
+                                    FieldType::Password
+                                } else {
+                                    FieldType::Text
+                                },
+                                value: raw_val.to_string(),
+                                sensitive,
+                                copyable: true,
+                                purpose: None,
+                                linked_id: None,
+                            }
+                        }
                     }
                 })
                 .collect();
@@ -752,6 +851,7 @@ fn parse_bitwarden_csv(text: &str) -> Result<ParsedImportData, CoreError> {
                 sensitive: false,
                 copyable: true,
                 purpose: Some(FieldPurpose::Username),
+                linked_id: None,
             });
         }
         if !pass.is_empty() {
@@ -763,6 +863,7 @@ fn parse_bitwarden_csv(text: &str) -> Result<ParsedImportData, CoreError> {
                 sensitive: true,
                 copyable: true,
                 purpose: Some(FieldPurpose::Password),
+                linked_id: None,
             });
         }
         if !totp.is_empty() {
@@ -774,6 +875,7 @@ fn parse_bitwarden_csv(text: &str) -> Result<ParsedImportData, CoreError> {
                 sensitive: true,
                 copyable: true,
                 purpose: Some(FieldPurpose::Totp),
+                linked_id: None,
             });
         }
 
@@ -891,6 +993,7 @@ fn parse_browser_csv(text: &str) -> Result<ParsedImportData, CoreError> {
                 sensitive: false,
                 copyable: true,
                 purpose: Some(FieldPurpose::Username),
+                linked_id: None,
             });
         }
         if !pass.is_empty() {
@@ -902,6 +1005,7 @@ fn parse_browser_csv(text: &str) -> Result<ParsedImportData, CoreError> {
                 sensitive: true,
                 copyable: true,
                 purpose: Some(FieldPurpose::Password),
+                linked_id: None,
             });
         }
         if !otp.is_empty() {
@@ -913,6 +1017,7 @@ fn parse_browser_csv(text: &str) -> Result<ParsedImportData, CoreError> {
                 sensitive: true,
                 copyable: true,
                 purpose: Some(FieldPurpose::Totp),
+                linked_id: None,
             });
         }
 
@@ -1182,9 +1287,62 @@ pub fn build_export_content_with_options(
                         ItemCategory::SecureNote => 2,
                         ItemCategory::CreditCard => 3,
                         ItemCategory::Identity | ItemCategory::Passport | ItemCategory::DriverLicense => 4,
+                        ItemCategory::SshKey => 5,
                         _ => 1,
                     };
-                    serde_json::json!({
+                    let ssh_pub = fields_all
+                        .iter()
+                        .find(|f| f.field_type == FieldType::SshPublicKey)
+                        .map(|f| f.value.clone());
+                    let ssh_priv = fields_all
+                        .iter()
+                        .find(|f| f.field_type == FieldType::SshPrivateKey)
+                        .map(|f| f.value.clone());
+                    let ssh_fp = fields_all
+                        .iter()
+                        .find(|f| {
+                            f.id.starts_with("f-ssh-fp-")
+                                || f.label == "指纹"
+                                || f.label.to_ascii_lowercase().contains("fingerprint")
+                        })
+                        .map(|f| f.value.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            ssh_pub
+                                .as_deref()
+                                .and_then(crate::ssh::ssh_fingerprint_from_public)
+                        });
+                    let bw_fields: Vec<Value> = fields_all
+                        .iter()
+                        .filter(|f| {
+                            !matches!(
+                                f.purpose,
+                                Some(FieldPurpose::Username | FieldPurpose::Password | FieldPurpose::Totp)
+                            ) && f.field_type != FieldType::SshPublicKey
+                                && f.field_type != FieldType::SshPrivateKey
+                                && !(bw_type == 5
+                                    && (f.id.starts_with("f-ssh-fp-") || f.label == "指纹"))
+                        })
+                        .map(|f| match f.field_type {
+                            FieldType::Boolean => serde_json::json!({
+                                "name": f.label,
+                                "value": if f.value.trim().eq_ignore_ascii_case("true") { "true" } else { "false" },
+                                "type": 2
+                            }),
+                            FieldType::Linked => serde_json::json!({
+                                "name": f.label,
+                                "value": Value::Null,
+                                "type": 3,
+                                "linkedId": f.linked_id.unwrap_or(100)
+                            }),
+                            _ => serde_json::json!({
+                                "name": f.label,
+                                "value": f.value,
+                                "type": if f.sensitive { 1 } else { 0 }
+                            }),
+                        })
+                        .collect();
+                    let mut obj = serde_json::json!({
                         "id": it.id,
                         "folderId": folder_id,
                         "type": bw_type,
@@ -1200,8 +1358,21 @@ pub fn build_export_content_with_options(
                             })
                         } else {
                             Value::Null
+                        },
+                        "sshKey": if bw_type == 5 {
+                            serde_json::json!({
+                                "privateKey": ssh_priv,
+                                "publicKey": ssh_pub,
+                                "keyFingerprint": ssh_fp
+                            })
+                        } else {
+                            Value::Null
                         }
-                    })
+                    });
+                    if !bw_fields.is_empty() {
+                        obj["fields"] = Value::Array(bw_fields);
+                    }
+                    obj
                 })
                 .collect();
 

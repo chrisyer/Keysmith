@@ -51,6 +51,8 @@ pub enum FieldType {
     SshPrivateKey,
     SshPublicKey,
     KeyValue,
+    Boolean,
+    Linked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +98,8 @@ pub struct ItemField {
     pub copyable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<FieldPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +335,8 @@ pub struct AppUpdateInfo {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
+    #[serde(default)]
+    pub can_auto_install: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1029,6 +1035,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub custom_equivalent_domains: Vec<Vec<String>>,
     #[serde(default)]
+    pub synced_global_equivalent_domains: Vec<Vec<String>>,
+    #[serde(default)]
     pub disabled_autofill_domains: Vec<String>,
     #[serde(default = "default_true_val")]
     pub auto_copy_totp_on_fill: bool,
@@ -1050,6 +1058,25 @@ fn default_ssh_approval_policy() -> String {
     "60s".to_string()
 }
 
+impl AppSettings {
+    /// Merge user custom equivalent domain groups with active server-synced global groups.
+    pub fn all_equivalent_domain_groups(&self) -> Vec<Vec<String>> {
+        let mut merged = Vec::with_capacity(
+            self.custom_equivalent_domains.len() + self.synced_global_equivalent_domains.len(),
+        );
+        for group in self
+            .custom_equivalent_domains
+            .iter()
+            .chain(self.synced_global_equivalent_domains.iter())
+        {
+            if group.len() >= 2 && !merged.contains(group) {
+                merged.push(group.clone());
+            }
+        }
+        merged
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -1059,6 +1086,7 @@ impl Default for AppSettings {
             last_server_url: None,
             masked_email: MaskedEmailConfig::default(),
             custom_equivalent_domains: Vec::new(),
+            synced_global_equivalent_domains: Vec::new(),
             disabled_autofill_domains: Vec::new(),
             auto_copy_totp_on_fill: true,
             ssh_agent_enabled: false,
@@ -1298,6 +1326,124 @@ pub fn derive_subtitle(item: &ItemPayload) -> String {
     }
 
     String::new()
+}
+
+/// Resolve the runtime value for a Bitwarden `Linked` custom field (`linkedId`) from an `ItemPayload`.
+pub fn resolve_linked_field_value(payload: &ItemPayload, linked_id: u32) -> Option<String> {
+    let all_fields: Vec<&ItemField> = payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .filter(|f| f.field_type != FieldType::Linked)
+        .collect();
+
+    let by_purpose = |p: FieldPurpose| -> Option<String> {
+        all_fields
+            .iter()
+            .find(|f| f.purpose == Some(p) && !f.value.is_empty())
+            .map(|f| f.value.clone())
+    };
+    let by_match = |id_prefix: &str, labels: &[&str]| -> Option<String> {
+        all_fields
+            .iter()
+            .find(|f| {
+                if f.value.is_empty() {
+                    return false;
+                }
+                if !id_prefix.is_empty() && f.id.starts_with(id_prefix) {
+                    return true;
+                }
+                let lower = f.label.trim().to_ascii_lowercase();
+                labels.iter().any(|pat| {
+                    let p = pat.to_ascii_lowercase();
+                    lower == p || lower.contains(&p)
+                })
+            })
+            .map(|f| f.value.clone())
+    };
+
+    match linked_id {
+        100 => by_purpose(FieldPurpose::Username)
+            .or_else(|| by_match("f-user-", &["username", "用户名"])),
+        101 => by_purpose(FieldPurpose::Password)
+            .or_else(|| by_match("f-pass-", &["password", "密码"])),
+        300 => by_match("f-holder-", &["cardholder", "持卡人"]),
+        301 => by_purpose(FieldPurpose::CardExpiry).and_then(|exp| {
+            let trimmed = exp.trim();
+            if let Some((_y, m)) = trimmed.split_once('-') {
+                let m = m.trim();
+                (!m.is_empty()).then(|| m.to_string())
+            } else if let Some((m, _y)) = trimmed.split_once('/') {
+                let m = m.trim();
+                (!m.is_empty()).then(|| m.to_string())
+            } else {
+                None
+            }
+        }),
+        302 => by_purpose(FieldPurpose::CardExpiry).and_then(|exp| {
+            let trimmed = exp.trim();
+            if let Some((y, _m)) = trimmed.split_once('-') {
+                let y = y.trim();
+                (!y.is_empty()).then(|| y.to_string())
+            } else if let Some((_m, y)) = trimmed.split_once('/') {
+                let y = y.trim();
+                (!y.is_empty()).then(|| y.to_string())
+            } else {
+                None
+            }
+        }),
+        303 => by_purpose(FieldPurpose::CardCvv)
+            .or_else(|| by_match("f-cvv-", &["cvv", "security code", "安全码"])),
+        304 => by_match("f-brand-", &["brand", "卡组织"]),
+        305 => by_purpose(FieldPurpose::CardNumber)
+            .or_else(|| by_match("f-num-", &["card number", "number", "卡号"])),
+        400 => by_match("", &["称谓", "title"]),
+        401 => by_match("", &["中间名", "middle name"]),
+        402 => by_match("f-ad-", &["地址", "address 1", "address1", "address"])
+            .or_else(|| {
+                all_fields
+                    .iter()
+                    .find(|f| f.field_type == FieldType::Address && !f.value.is_empty())
+                    .map(|f| f.value.clone())
+            }),
+        403 => by_match("", &["地址2", "address 2", "address2"]),
+        404 => by_match("", &["地址3", "address 3", "address3"]),
+        405 => by_match("", &["城市", "city"]),
+        406 => by_match("", &["省", "州", "state", "province"]),
+        407 => by_match("", &["邮编", "邮政编码", "postal", "zip"]),
+        408 => by_match("", &["国家", "country"]),
+        409 => by_match("f-co-", &["公司", "company"]),
+        410 => by_match("f-em-", &["邮箱", "email"]).or_else(|| {
+            all_fields
+                .iter()
+                .find(|f| f.field_type == FieldType::Email && !f.value.is_empty())
+                .map(|f| f.value.clone())
+        }),
+        411 => by_match("f-ph-", &["电话", "手机", "phone"]).or_else(|| {
+            all_fields
+                .iter()
+                .find(|f| f.field_type == FieldType::Phone && !f.value.is_empty())
+                .map(|f| f.value.clone())
+        }),
+        412 => by_match("f-ssn-", &["身份证", "社保", "ssn"]),
+        413 => by_purpose(FieldPurpose::Username)
+            .or_else(|| by_match("f-user-", &["username", "用户名"])),
+        414 => by_match("f-pp-", &["护照", "passport"]),
+        415 => by_match("f-lic-", &["驾照", "license"]),
+        416 => by_match("f-fn-", &["first name", "名"]),
+        417 => by_match("f-ln-", &["last name", "姓"]),
+        418 => {
+            if let Some(full) = by_match("", &["姓名", "full name"]) {
+                Some(full)
+            } else {
+                let first = by_match("f-fn-", &["first name", "名"]).unwrap_or_default();
+                let last = by_match("f-ln-", &["last name", "姓"]).unwrap_or_default();
+                let combined = format!("{} {}", first.trim(), last.trim()).trim().to_string();
+                (!combined.is_empty()).then_some(combined)
+            }
+        }
+        _ => None,
+    }
 }
 
 pub fn extract_domain(uri: &str) -> String {

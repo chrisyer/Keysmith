@@ -55,8 +55,15 @@ import { TEMPLATE_MAP } from '../../services/templates';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
-import type { AttachmentDownloadResult, ItemDetail, ItemField, OrganizationInfo } from '../../types/domain';
+import type {
+  AttachmentDownloadResult,
+  ItemDetail,
+  ItemField,
+  ItemSection,
+  OrganizationInfo,
+} from '../../types/domain';
 import { extractDomain, formatCardNumber, formatDateTime, maskCardNumber } from '../../utils/format';
+import { findLinkedFieldOption, resolveLinkedFieldValue } from '../../utils/linkedFields';
 import { openExternalUrl } from '../../utils/opener';
 import { formatShortcut, formatShortcutMac, isLinuxPlatform, isWindowsPlatform } from '../../utils/shortcuts';
 
@@ -79,6 +86,7 @@ function decodeBase64Utf8(b64: string): string {
 
 interface FieldRowProps {
   field: ItemField;
+  itemSections?: ItemSection[];
   revealed: boolean;
   repromptLocked?: boolean;
   onRequireReprompt?: () => void;
@@ -89,6 +97,7 @@ interface FieldRowProps {
 
 function FieldRow({
   field,
+  itemSections = [],
   revealed,
   repromptLocked = false,
   onRequireReprompt,
@@ -119,6 +128,118 @@ function FieldRow({
       );
     }
     return <TotpRow label={displayLabel} secretOrUri={field.value} />;
+  }
+
+  if (field.fieldType === 'boolean') {
+    const isChecked = field.value.trim().toLowerCase() === 'true';
+    return (
+      <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg hover:bg-[var(--bg-hover)] transition-colors">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium text-[var(--text-secondary)]">{displayLabel}</div>
+          <div className="mt-1">
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border ${
+                isChecked
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)]/25'
+                  : 'bg-[var(--bg-detail)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+              }`}
+            >
+              {isChecked && <Check size={11} />}
+              {isChecked ? dict.editor.booleanTrue : dict.editor.booleanFalse}
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (field.fieldType === 'linked') {
+    const opt = findLinkedFieldOption(field.linkedId);
+    const targetLabel = opt
+      ? dict.editor.linkedTargets[opt.key]
+      : `#${field.linkedId ?? 100}`;
+    const resolvedVal = resolveLinkedFieldValue({ sections: itemSections }, field.linkedId);
+    const targetSensitive = Boolean(opt?.sensitive);
+    const hidden = repromptLocked || (targetSensitive && !revealed);
+    return (
+      <div
+        onClick={() => {
+          if (!resolvedVal) return;
+          if (repromptLocked && targetSensitive) {
+            onRequireReprompt?.();
+            return;
+          }
+          onCopy(resolvedVal, displayLabel, targetSensitive);
+          setJustCopied(true);
+          setTimeout(() => setJustCopied(false), 1400);
+        }}
+        className={`group flex items-start justify-between gap-3 px-4 py-3 rounded-lg hover:bg-[var(--bg-hover)] transition-colors ${
+          resolvedVal ? 'cursor-pointer' : ''
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-xs font-medium text-[var(--text-secondary)]">{displayLabel}</span>
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium">
+              <Link2 size={10} />
+              {targetLabel}
+            </span>
+          </div>
+          <div className="mt-1 text-sm leading-relaxed" data-selectable="true">
+            {!resolvedVal ? (
+              <span className="text-[var(--text-muted)]">—</span>
+            ) : hidden ? (
+              <span className="font-mono-tabular tracking-[0.18em] text-[var(--text-secondary)]">
+                ••••••••••••
+              </span>
+            ) : (
+              <span className={`${targetSensitive ? 'font-mono-tabular' : ''} break-all text-[var(--text-primary)]`}>
+                {resolvedVal}
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-1 shrink-0 pt-1 opacity-80 group-hover:opacity-100 transition-opacity">
+          {targetSensitive && resolvedVal && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (repromptLocked) {
+                  onRequireReprompt?.();
+                  return;
+                }
+                onToggleReveal();
+              }}
+              title={revealed && !repromptLocked ? dict.detail.hideFieldTitle : dict.detail.showFieldTitle}
+              className="p-1.5 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              {revealed && !repromptLocked ? <EyeOff size={15} /> : <Eye size={15} />}
+            </button>
+          )}
+          {resolvedVal && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (repromptLocked && targetSensitive) {
+                  onRequireReprompt?.();
+                  return;
+                }
+                onCopy(resolvedVal, displayLabel, targetSensitive);
+                setJustCopied(true);
+                setTimeout(() => setJustCopied(false), 1400);
+              }}
+              title={dict.common.copy}
+              aria-label={fmt(dict.detail.copyFieldAria, { label: displayLabel })}
+              className="p-1.5 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
+            >
+              {justCopied ? <Check size={15} className="text-[var(--status-success)]" /> : <Copy size={15} />}
+            </button>
+          )}
+        </div>
+      </div>
+    );
   }
 
   const displayValue = (() => {
@@ -1233,6 +1354,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                     <FieldRow
                       key={field.id}
                       field={field}
+                      itemSections={item.sections}
                       revealed={Boolean(revealedIds[field.id])}
                       repromptLocked={repromptLocked}
                       onRequireReprompt={focusRepromptPrompt}
