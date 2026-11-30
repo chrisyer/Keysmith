@@ -69,7 +69,7 @@ export function isTauriRuntime(): boolean {
 }
 
 export type ExtendedImportFormat = ImportFormat | 'kdbx';
-export type ExtendedExportFormat = ExportFormat | 'kdbx';
+export type ExtendedExportFormat = ExportFormat | 'kdbx' | 'keysmith';
 
 export interface LocalSyncNowOptions {
   remotePassword?: string;
@@ -2036,6 +2036,14 @@ class KeysmithPrototypeClient implements KeysmithClient {
         );
       }
       return { fileName: `keysmith-export-${stamp}.csv`, content: rows.join('\n') };
+    }
+    if (format === 'keysmith') {
+      return {
+        fileName: `keysmith-vault-${stamp}.keysmith`,
+        content: encodeBase64Utf8(
+          JSON.stringify({ format: 'keysmith-demo', vaults: exportedVaults, items: active }),
+        ),
+      };
     }
     if (format === 'kdbx') {
       return {

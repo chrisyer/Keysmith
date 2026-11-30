@@ -38,8 +38,9 @@ import { GeneratorPopover } from '../../components/GeneratorPopover';
 import { ItemIconBadge } from '../../components/ItemIconBadge';
 import { isCustomWindowChrome } from '../../components/WindowChrome';
 import { useI18n, type Dictionary } from '../../i18n';
-import { tauriClient } from '../../services/tauriClient';
+import { isLocalMode, tauriClient } from '../../services/tauriClient';
 import { TEMPLATE_MAP } from '../../services/templates';
+import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
 import type {
@@ -296,6 +297,17 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   const fieldMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const fieldCardRefs = useRef(new Map<string, HTMLDivElement>());
   draftRef.current = draft;
+
+  const mode = useSessionStore((s) => s.mode);
+  const localMode = isLocalMode(mode);
+  const isNativeBitwardenItem =
+    !localMode &&
+    !isNew &&
+    !draft.archived &&
+    Boolean(draft.id) &&
+    draft.sections.some(
+      (s) => s.id === `sec-main-${draft.id}` || s.id === `sec-bw-fields-${draft.id}`,
+    );
 
   const vaults = useVaultStore((s) => s.vaults);
   const allItems = useVaultStore((s) => s.items);
@@ -792,36 +804,80 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
   };
 
   const addFieldToSection = (sectionId: string, preset?: CommonFieldPreset) => {
+    const cur = draftRef.current;
+    if (preset && hasExistingSingletonPreset(cur, preset.id)) {
+      return;
+    }
+
+    const newFieldId = makeId('f');
+    const mainSecId = cur.id ? `sec-main-${cur.id}` : '';
+    const customSecId = cur.id ? `sec-bw-fields-${cur.id}` : '';
+    const hasMainSection = Boolean(mainSecId) && cur.sections.some((s) => s.id === mainSecId);
+
+    const belongsInMainSection =
+      preset?.id === 'recovery_codes' ||
+      (cur.category === 'login' &&
+        (preset?.id === 'username' || preset?.id === 'password' || preset?.id === 'totp'));
+
+    let targetSectionId = sectionId;
+    if (isNativeBitwardenItem && cur.id) {
+      if (belongsInMainSection && hasMainSection) {
+        targetSectionId = mainSecId;
+      } else if (!belongsInMainSection && sectionId === mainSecId) {
+        const existingCustom = cur.sections.find(
+          (s) =>
+            s.id === customSecId ||
+            s.title === '自定义字段' ||
+            s.title === dict.detail.customFields,
+        );
+        targetSectionId = existingCustom ? existingCustom.id : customSecId;
+      }
+    }
+
+    const newField: ItemField = {
+      id: newFieldId,
+      label: preset
+        ? preset.id === 'custom_text'
+          ? dict.editor.customFieldDefault
+          : preset.label
+        : dict.editor.customFieldDefault,
+      fieldType: preset?.fieldType ?? 'text',
+      value: '',
+      sensitive: preset?.sensitive ?? false,
+      copyable: true,
+      purpose: preset?.purpose,
+    };
+
     setDraft((prev) => {
       if (preset && hasExistingSingletonPreset(prev, preset.id)) {
         return prev;
       }
+      const hasTarget = prev.sections.some((sec) => sec.id === targetSectionId);
+      if (hasTarget) {
+        return {
+          ...prev,
+          sections: prev.sections.map((sec) =>
+            sec.id !== targetSectionId ? sec : { ...sec, fields: [...sec.fields, newField] },
+          ),
+        };
+      }
       return {
         ...prev,
-        sections: prev.sections.map((sec) =>
-          sec.id !== sectionId
-            ? sec
-            : {
-                ...sec,
-                fields: [
-                  ...sec.fields,
-                  {
-                    id: makeId('f'),
-                    label: preset
-                      ? preset.id === 'custom_text'
-                        ? dict.editor.customFieldDefault
-                        : preset.label
-                      : dict.editor.customFieldDefault,
-                    fieldType: preset?.fieldType ?? 'text',
-                    value: '',
-                    sensitive: preset?.sensitive ?? false,
-                    copyable: true,
-                    purpose: preset?.purpose,
-                  },
-                ],
-              },
-        ),
+        sections: [
+          ...prev.sections,
+          {
+            id: targetSectionId,
+            title: dict.detail.customFields,
+            fields: [newField],
+          },
+        ],
       };
+    });
+
+    requestAnimationFrame(() => {
+      const cardEl = fieldCardRefs.current.get(`${targetSectionId}:${newFieldId}`);
+      cardEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      cardEl?.querySelector<HTMLElement>('[data-field-value-input="true"]')?.focus();
     });
   };
 
@@ -1543,14 +1599,16 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
           </div>
         ))}
 
-        <button
-          type="button"
-          onClick={addSection}
-          className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed border-[var(--border-strong)] hover:border-[var(--accent-primary)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
-        >
-          <Plus size={13} />
-          {dict.editor.addSection}
-        </button>
+        {!isNativeBitwardenItem && (
+          <button
+            type="button"
+            onClick={addSection}
+            className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed border-[var(--border-strong)] hover:border-[var(--accent-primary)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
+          >
+            <Plus size={13} />
+            {dict.editor.addSection}
+          </button>
+        )}
 
         {/* Passkeys Bound List */}
         {draft.passkeys.length > 0 && (
@@ -1953,7 +2011,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
               maxHeight: addMenuState.maxHeight,
               zIndex: 70,
             }}
-            className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xl overflow-y-auto ks-scroll p-1.5 flex flex-col gap-0.5 text-xs"
+            className="ks-floating-menu rounded-xl overflow-y-auto ks-scroll p-1.5 flex flex-col gap-0.5 text-xs"
           >
             <div className="px-2.5 py-1 text-[10.5px] font-semibold text-[var(--text-muted)]">
               {dict.editor.commonFieldsTitle}
@@ -2017,7 +2075,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
               maxHeight: vaultMenuState.maxHeight,
               zIndex: 70,
             }}
-            className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xl overflow-y-auto ks-scroll p-1 flex flex-col gap-0.5 text-xs"
+            className="ks-floating-menu rounded-xl overflow-y-auto ks-scroll p-1 flex flex-col gap-0.5 text-xs"
           >
             {selectableVaults.map((v, idx) => {
               const isSelected = v.id === draft.vaultId;
@@ -2075,7 +2133,7 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
                 maxHeight: fieldMenuState.maxHeight,
                 zIndex: 70,
               }}
-              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xl overflow-y-auto ks-scroll p-1.5 flex flex-col gap-0.5 text-xs"
+              className="ks-floating-menu rounded-xl overflow-y-auto ks-scroll p-1.5 flex flex-col gap-0.5 text-xs"
             >
               <button
                 type="button"

@@ -3848,11 +3848,38 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         ..Default::default()
     };
 
-    let (next_cipher, _) =
+    let (next_cipher, next_item) =
         draft_to_cipher(&item.id, &draft, Some(&bw_login), Some(&item), &usk).unwrap();
     assert_eq!(next_cipher.cipher_type, 1);
 
     let decoded = cipher_to_item(&next_cipher, &usk).unwrap();
+    assert_eq!(
+        next_item.payload.sections, decoded.payload.sections,
+        "draft_to_cipher must immediately return canonical sections and field IDs matching cipher_to_item"
+    );
+
+    let main_sec = &decoded.payload.sections[0];
+    assert!(main_sec.title.is_empty());
+    let rec_multi = main_sec
+        .fields
+        .iter()
+        .find(|f| f.label == "恢复密钥")
+        .expect("recovery key should decode into main section");
+    assert_eq!(rec_multi.field_type, FieldType::Multiline);
+    assert!(rec_multi.sensitive);
+    assert_eq!(rec_multi.purpose, Some(FieldPurpose::RecoveryCodes));
+    assert_eq!(rec_multi.value, "AAAA-1111\nBBBB-2222\nCCCC-3333");
+
+    let rec_single = main_sec
+        .fields
+        .iter()
+        .find(|f| f.label == "恢复代码")
+        .expect("recovery codes should decode into main section");
+    assert_eq!(rec_single.field_type, FieldType::Multiline);
+    assert!(rec_single.sensitive);
+    assert_eq!(rec_single.purpose, Some(FieldPurpose::RecoveryCodes));
+    assert_eq!(rec_single.value, "SINGLE-KEY-999");
+
     let custom_sec = decoded
         .payload
         .sections
@@ -3860,30 +3887,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
         .find(|s| s.title == "自定义字段")
         .expect("custom fields section must exist");
     let custom_labels: Vec<&str> = custom_sec.fields.iter().map(|f| f.label.as_str()).collect();
-    assert_eq!(
-        custom_labels,
-        vec!["恢复密钥", "恢复代码", "Recovery Hint", "安全备注"]
-    );
-
-    let rec_multi = custom_sec
-        .fields
-        .iter()
-        .find(|f| f.label == "恢复密钥")
-        .unwrap();
-    assert_eq!(rec_multi.field_type, FieldType::Multiline);
-    assert!(rec_multi.sensitive);
-    assert_eq!(rec_multi.purpose, Some(FieldPurpose::RecoveryCodes));
-    assert_eq!(rec_multi.value, "AAAA-1111\nBBBB-2222\nCCCC-3333");
-
-    let rec_single = custom_sec
-        .fields
-        .iter()
-        .find(|f| f.label == "恢复代码")
-        .unwrap();
-    assert_eq!(rec_single.field_type, FieldType::Multiline);
-    assert!(rec_single.sensitive);
-    assert_eq!(rec_single.purpose, Some(FieldPurpose::RecoveryCodes));
-    assert_eq!(rec_single.value, "SINGLE-KEY-999");
+    assert_eq!(custom_labels, vec!["Recovery Hint", "安全备注"]);
 
     let sec_note = custom_sec
         .fields
@@ -3894,7 +3898,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
     assert!(!sec_note.sensitive);
     assert_eq!(sec_note.value, "line1\nline2");
 
-    // 2. Re-save after editing 恢复密钥 -> no duplication, updated value persists
+    // 2. Re-save after editing 恢复密钥 -> no duplication, updated value persists in main section
     let mut second_sections = decoded.payload.sections.clone();
     for sec in &mut second_sections {
         for f in &mut sec.fields {
@@ -3931,15 +3935,16 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
     )
     .unwrap();
     let redecoded = cipher_to_item(&second_cipher, &usk).unwrap();
-    let re_custom = redecoded
-        .payload
-        .sections
-        .iter()
-        .find(|s| s.title == "自定义字段")
-        .unwrap();
-    assert_eq!(re_custom.fields.len(), 4);
     assert_eq!(
-        re_custom
+        redecoded.payload.sections[0]
+            .fields
+            .iter()
+            .filter(|f| f.label == "恢复密钥")
+            .count(),
+        1
+    );
+    assert_eq!(
+        redecoded.payload.sections[0]
             .fields
             .iter()
             .find(|f| f.label == "恢复密钥")
@@ -3947,6 +3952,13 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
             .value,
         "AAAA-1111\nDDDD-4444"
     );
+    let re_custom = redecoded
+        .payload
+        .sections
+        .iter()
+        .find(|s| s.title == "自定义字段")
+        .unwrap();
+    assert_eq!(re_custom.fields.len(), 2);
 
     // 3. Create new native Bitwarden Login with passkeys + recovery key in sections[0]
     let create_pk_draft = ItemDraft {
@@ -4011,12 +4023,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
     assert_eq!(created_pk_cipher.cipher_type, 1);
     let created_pk_item = cipher_to_item(&created_pk_cipher, &usk).unwrap();
     assert_eq!(created_pk_item.payload.passkeys.len(), 1);
-    let pk_rec = created_pk_item
-        .payload
-        .sections
-        .iter()
-        .find(|s| s.title == "自定义字段")
-        .unwrap()
+    let pk_rec = created_pk_item.payload.sections[0]
         .fields
         .iter()
         .find(|f| f.label == "恢复密钥")
@@ -4025,7 +4032,7 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
     assert_eq!(pk_rec.field_type, FieldType::Multiline);
     assert_eq!(pk_rec.purpose, Some(FieldPurpose::RecoveryCodes));
 
-    // 4. Native Card (cipher_type = 3) and Identity (cipher_type = 4) preserve recovery key & built-ins
+    // 4. Native Card (cipher_type = 3) and Identity (cipher_type = 4) preserve recovery key in main section & built-ins
     let bw_card = CipherDto {
         id: "c-bw-card-rec".to_string(),
         organization_id: None,
@@ -4084,14 +4091,10 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
     )
     .unwrap();
     let decoded_card = cipher_to_item(&next_card, &usk).unwrap();
-    let card_custom = decoded_card
-        .payload
-        .sections
+    assert!(decoded_card.payload.sections[0]
+        .fields
         .iter()
-        .find(|s| s.title == "自定义字段")
-        .unwrap();
-    assert_eq!(card_custom.fields.len(), 1);
-    assert_eq!(card_custom.fields[0].value, "CARD-REC-1\nCARD-REC-2");
+        .any(|f| f.label == "恢复密钥" && f.value == "CARD-REC-1\nCARD-REC-2"));
     assert!(decoded_card
         .payload
         .sections
@@ -4153,14 +4156,10 @@ fn native_bitwarden_preserves_recovery_multiline_and_custom_section_fields() {
     let (next_ident, _) =
         draft_to_cipher(&id_item.id, &id_draft, Some(&bw_ident), Some(&id_item), &usk).unwrap();
     let decoded_ident = cipher_to_item(&next_ident, &usk).unwrap();
-    let ident_custom = decoded_ident
-        .payload
-        .sections
+    assert!(decoded_ident.payload.sections[0]
+        .fields
         .iter()
-        .find(|s| s.title == "自定义字段")
-        .unwrap();
-    assert_eq!(ident_custom.fields.len(), 1);
-    assert_eq!(ident_custom.fields[0].value, "ID-REC-1\nID-REC-2");
+        .any(|f| f.label == "恢复密钥" && f.value == "ID-REC-1\nID-REC-2"));
     assert!(decoded_ident
         .payload
         .sections
@@ -5040,4 +5039,435 @@ async fn official_bitwarden_headers_new_device_otp_and_captcha_flow() {
     assert!(obs.lock().unwrap().sync_headers_ok);
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn cloud_native_login_item_update_and_sync_preserves_canonical_recovery_code_ids() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_req(sock: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut expected_len = 0usize;
+
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                expected_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(hend) = header_end {
+                if buf.len() >= hend + expected_len {
+                    break;
+                }
+            }
+        }
+
+        let raw = String::from_utf8_lossy(&buf).to_string();
+        let split_at = header_end.unwrap_or(raw.len());
+        (raw[..split_at].to_string(), raw[split_at..].to_string())
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let kdf = KdfConfig {
+        kdf: 0,
+        kdf_iterations: 5_000,
+        kdf_memory: None,
+        kdf_parallelism: None,
+    };
+    let mk = derive_master_key("RecoverySync#2026", "rec@example.com", &kdf).unwrap();
+    let smk = stretch_master_key(&mk).unwrap();
+    let usk = UserSymmetricKey::generate();
+    let protected_key = protect_user_symmetric_key(&usk, &smk).unwrap();
+    let (_, enc_priv) = keysmith_core::crypto::generate_rsa_keypair(&usk).unwrap();
+
+    let initial_cipher = serde_json::json!({
+        "id": "bw-login-1",
+        "type": 1,
+        "name": usk.encrypt_string("GitHub Recovery Test").unwrap(),
+        "favorite": false,
+        "reprompt": 0,
+        "login": {
+            "username": usk.encrypt_string("octocat").unwrap(),
+            "password": usk.encrypt_string("S3cure!Pass").unwrap(),
+            "uris": [],
+            "fido2Credentials": []
+        },
+        "fields": [],
+        "passwordHistory": [],
+        "attachments": [],
+        "revisionDate": "2026-11-30T10:00:00.000Z",
+        "creationDate": "2026-01-01T00:00:00.000Z"
+    });
+
+    let stored_cipher = Arc::new(Mutex::new(initial_cipher));
+    let srv_cipher = Arc::clone(&stored_cipher);
+    let srv_protected = protected_key.clone();
+    let srv_priv = enc_priv.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (head, body) = read_http_req(&mut sock).await;
+            let first_line = head.lines().next().unwrap_or("");
+
+            let (status, resp_body) = if first_line.starts_with("POST /identity/accounts/prelogin") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "kdf": 0, "kdfIterations": 5000 }).to_string(),
+                )
+            } else if first_line.starts_with("POST /identity/connect/token") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "access_token": "bw-rec-access",
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                        "refresh_token": "bw-rec-refresh",
+                        "PrivateKey": srv_priv,
+                        "Key": srv_protected
+                    })
+                    .to_string(),
+                )
+            } else if first_line.starts_with("GET /api/sync") {
+                let cipher_snapshot = srv_cipher.lock().unwrap().clone();
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "Profile": {
+                            "Id": "acc-rec-1",
+                            "Email": "rec@example.com",
+                            "Name": "Recovery User"
+                        },
+                        "Folders": [],
+                        "Collections": [],
+                        "Ciphers": [cipher_snapshot]
+                    })
+                    .to_string(),
+                )
+            } else if first_line.starts_with("PUT /api/ciphers/bw-login-1") {
+                let req_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let mut cur = srv_cipher.lock().unwrap();
+                cur["name"] = req_val["name"].clone();
+                cur["notes"] = req_val["notes"].clone();
+                cur["login"] = req_val["login"].clone();
+                cur["fields"] = req_val["fields"].clone();
+                cur["revisionDate"] = serde_json::json!("2026-11-30T10:05:00.000Z");
+                ("200 OK", cur.to_string())
+            } else if first_line.starts_with("GET /api/accounts/revision-date") {
+                (
+                    "200 OK",
+                    serde_json::json!("2026-11-30T10:05:00.000Z").to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let storage = Storage::open_in_memory().unwrap();
+    let core = AppCore::with_storage(
+        storage,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+
+    let session = core
+        .auth_login_full(&base_url, "rec@example.com", "RecoverySync#2026", None, None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(session.status, AuthStatus::Unlocked);
+
+    let before = core.item_get("bw-login-1").unwrap().unwrap();
+    let mut draft = before.to_draft();
+    draft.sections[0].fields.push(ItemField {
+        id: "tmp-ui-rec-1".to_string(),
+        label: "恢复代码".to_string(),
+        field_type: FieldType::Multiline,
+        value: "CODE-1111\nCODE-2222\nCODE-3333".to_string(),
+        sensitive: true,
+        copyable: true,
+        purpose: Some(FieldPurpose::RecoveryCodes),
+    });
+    draft.sections.push(ItemSection {
+        id: "sec-bw-fields-bw-login-1".to_string(),
+        title: "自定义字段".to_string(),
+        fields: vec![ItemField {
+            id: "tmp-ui-custom-1".to_string(),
+            label: "安全问题".to_string(),
+            field_type: FieldType::Text,
+            value: "First pet name".to_string(),
+            sensitive: false,
+            copyable: true,
+            purpose: None,
+        }],
+    });
+
+    let updated = core.item_update("bw-login-1", draft).await.unwrap();
+    let find_rec = |it: &keysmith_core::domain::ItemDetail| {
+        it.payload.sections.iter().find_map(|sec| {
+            sec.fields
+                .iter()
+                .find(|f| f.purpose == Some(FieldPurpose::RecoveryCodes))
+                .map(|f| (sec.id.clone(), sec.title.clone(), f.clone()))
+        })
+    };
+    let find_custom = |it: &keysmith_core::domain::ItemDetail| {
+        it.payload.sections.iter().find_map(|sec| {
+            sec.fields
+                .iter()
+                .find(|f| f.label == "安全问题")
+                .map(|f| (sec.id.clone(), sec.title.clone(), f.clone()))
+        })
+    };
+
+    let (sec_id_after_save, sec_title_after_save, rec_after_save) =
+        find_rec(&updated).expect("recovery code field must exist immediately after save");
+    assert_eq!(sec_id_after_save, "sec-main-bw-login-1");
+    assert_eq!(sec_title_after_save, "");
+    assert_eq!(rec_after_save.id, "f-bw-bw-login-1-0");
+    assert_eq!(rec_after_save.field_type, FieldType::Multiline);
+    assert!(rec_after_save.sensitive);
+    assert_eq!(rec_after_save.value, "CODE-1111\nCODE-2222\nCODE-3333");
+
+    let (custom_sec_id_save, custom_sec_title_save, custom_after_save) =
+        find_custom(&updated).expect("non-recovery custom field must exist immediately after save");
+    assert_eq!(custom_sec_id_save, "sec-bw-fields-bw-login-1");
+    assert_eq!(custom_sec_title_save, "自定义字段");
+    assert_eq!(custom_after_save.id, "f-bw-bw-login-1-1");
+    assert_eq!(custom_after_save.value, "First pet name");
+
+    // Simulate SignalR/auto-sync firing right after save while user stays on the detail pane
+    core.sync_now().await.unwrap();
+    let after_sync = core.item_get("bw-login-1").unwrap().unwrap();
+    let (sec_id_after_sync, _, rec_after_sync) =
+        find_rec(&after_sync).expect("recovery code field must remain after sync");
+    let (custom_sec_id_sync, _, custom_after_sync) =
+        find_custom(&after_sync).expect("custom field must remain after sync");
+
+    assert_eq!(sec_id_after_save, sec_id_after_sync);
+    assert_eq!(rec_after_save, rec_after_sync);
+    assert_eq!(custom_sec_id_save, custom_sec_id_sync);
+    assert_eq!(custom_after_save, custom_after_sync);
+    assert_eq!(updated.payload.sections, after_sync.payload.sections);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cloud_vault_export_keysmith_supports_independent_pw_keyfile_and_master_fallback() {
+    use keysmith_core::local_vault::crypto::generate_keepass_xml_v2_key_file;
+    use keysmith_core::local_vault::format::{
+        decode_ksl1_bytes, inspect_header_bytes, LocalVaultAuth,
+    };
+    use keysmith_core::local_vault::schema::LocalVaultDocument;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let kdf = KdfConfig {
+        kdf: 0,
+        kdf_iterations: 5_000,
+        kdf_memory: None,
+        kdf_parallelism: None,
+    };
+    let mk = derive_master_key("CloudExportMaster#2026", "ksexport@example.com", &kdf).unwrap();
+    let smk = stretch_master_key(&mk).unwrap();
+    let usk = UserSymmetricKey::generate();
+    let protected = protect_user_symmetric_key(&usk, &smk).unwrap();
+    let acc = make_test_account(
+        "acc-ks-export",
+        "ksexport@example.com",
+        "https://vault.example.com",
+        &kdf,
+        protected,
+    );
+    storage.upsert_account(&acc).unwrap();
+
+    let work_folder = FolderDto {
+        id: "folder-work".to_string(),
+        name: encode_vault_name("Work Vault", "briefcase", "#16A34A", &usk).unwrap(),
+        revision_date: Some("2026-11-30T10:00:00Z".to_string()),
+    };
+    storage
+        .replace_synced_vaults_clean(&acc.id, &[work_folder], &[])
+        .unwrap();
+
+    let (work_cipher, _) = draft_to_cipher(
+        "cipher-work-1",
+        &ItemDraft {
+            vault_id: "folder-work".to_string(),
+            title: "Production Root".to_string(),
+            category: ItemCategory::Login,
+            sections: vec![ItemSection {
+                id: "sec-main".to_string(),
+                title: String::new(),
+                fields: vec![
+                    ItemField {
+                        id: "f-u".to_string(),
+                        label: "用户名".to_string(),
+                        field_type: FieldType::Text,
+                        value: "root@prod".to_string(),
+                        sensitive: false,
+                        copyable: true,
+                        purpose: Some(FieldPurpose::Username),
+                    },
+                    ItemField {
+                        id: "f-rec".to_string(),
+                        label: "恢复代码".to_string(),
+                        field_type: FieldType::Multiline,
+                        value: "REC-ALPHA\nREC-BETA".to_string(),
+                        sensitive: true,
+                        copyable: true,
+                        purpose: Some(FieldPurpose::RecoveryCodes),
+                    },
+                ],
+            }],
+            ..Default::default()
+        },
+        None,
+        None,
+        &usk,
+    )
+    .unwrap();
+    let (personal_cipher, _) = draft_to_cipher(
+        "cipher-personal-1",
+        &ItemDraft {
+            vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+            title: "Personal Only".to_string(),
+            category: ItemCategory::SecureNote,
+            notes: "personal secret".to_string(),
+            ..Default::default()
+        },
+        None,
+        None,
+        &usk,
+    )
+    .unwrap();
+    storage
+        .replace_synced_ciphers_clean(&acc.id, &[work_cipher, personal_cipher])
+        .unwrap();
+
+    let core = AppCore::with_storage(
+        storage,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    core.session_unlock_password("CloudExportMaster#2026")
+        .await
+        .unwrap();
+
+    // 1. Export Work Vault only with independent password + key file
+    let (kf_xml, kf_hash) = generate_keepass_xml_v2_key_file();
+    let res_kf = core
+        .vault_export_with_options(
+            "keysmith",
+            "CloudExportMaster#2026",
+            Some("ExportCustom#2026"),
+            keysmith_core::session::VaultExportOptions {
+                vault_ids: Some(vec!["folder-work".to_string()]),
+                export_key_file_bytes_base64: Some(B64.encode(kf_xml.as_bytes())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res_kf.file_name.ends_with(".keysmith"));
+    let ksl1_bytes = B64.decode(&res_kf.content).unwrap();
+    let header = inspect_header_bytes(&ksl1_bytes).unwrap();
+    assert!(header.requires_key_file);
+
+    // Wrong password or missing key file fails
+    assert!(
+        decode_ksl1_bytes(
+            &ksl1_bytes,
+            LocalVaultAuth::Password {
+                master_password: "ExportCustom#2026",
+                key_file: None,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        decode_ksl1_bytes(
+            &ksl1_bytes,
+            LocalVaultAuth::Password {
+                master_password: "WrongExportPassword",
+                key_file: Some(&*kf_hash),
+            },
+        )
+        .is_err()
+    );
+
+    let decoded = decode_ksl1_bytes(
+        &ksl1_bytes,
+        LocalVaultAuth::Password {
+            master_password: "ExportCustom#2026",
+            key_file: Some(&*kf_hash),
+        },
+    )
+    .unwrap();
+    let doc = LocalVaultDocument::from_json_bytes(&decoded.body_json, None).unwrap();
+    assert_eq!(doc.name, "Work Vault");
+    assert_eq!(doc.items.len(), 1);
+    assert_eq!(doc.items[0].title, "Production Root");
+    assert_eq!(doc.items[0].vault_id, "folder-work");
+    let rec = doc.items[0]
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .find(|f| f.purpose == Some(FieldPurpose::RecoveryCodes))
+        .unwrap();
+    assert_eq!(rec.value, "REC-ALPHA\nREC-BETA");
+    assert_eq!(rec.field_type, FieldType::Multiline);
+
+    // 2. Blank export passphrase falls back to current master password across all vaults
+    let res_fallback = core
+        .vault_export_with_options(
+            "keysmith",
+            "CloudExportMaster#2026",
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let fallback_bytes = B64.decode(&res_fallback.content).unwrap();
+    let fallback_dec = decode_ksl1_bytes(
+        &fallback_bytes,
+        LocalVaultAuth::Password {
+            master_password: "CloudExportMaster#2026",
+            key_file: None,
+        },
+    )
+    .unwrap();
+    let fallback_doc = LocalVaultDocument::from_json_bytes(&fallback_dec.body_json, None).unwrap();
+    assert_eq!(fallback_doc.items.len(), 2);
 }

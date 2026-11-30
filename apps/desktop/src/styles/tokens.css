@@ -29,6 +29,7 @@
   --text-muted-light: #636369;
   --accent-primary-light: #007aff;
   --accent-hover-light: #0066d6;
+  --accent-soft-light: rgba(0, 122, 255, 0.12);
   --pw-letter-light: #111113;
   --pw-digit-light: #0066d6;
   --pw-symbol-light: #c2410c;
@@ -55,6 +56,7 @@
   --text-muted-dark: #9898a0;
   --accent-primary-dark: #0a84ff;
   --accent-hover-dark: #409cff;
+  --accent-soft-dark: rgba(10, 132, 255, 0.2);
   --pw-letter-dark: #f7f7f9;
   --pw-digit-dark: #60a5fa;
   --pw-symbol-dark: #ff8a65;
@@ -71,6 +73,7 @@
   --bg-detail: var(--bg-detail-light);
   --bg-card: var(--bg-card-light);
   --bg-elevated: var(--bg-elevated-light);
+  --bg-menu: var(--bg-elevated);
   --bg-input: var(--bg-input-light);
   --bg-hover: var(--bg-hover-light);
   --bg-selected: var(--bg-selected-light);
@@ -81,6 +84,7 @@
   --text-muted: var(--text-muted-light);
   --accent-primary: var(--accent-primary-light);
   --accent-hover: var(--accent-hover-light);
+  --accent-soft: var(--accent-soft-light);
   --pw-letter: var(--pw-letter-light);
   --pw-digit: var(--pw-digit-light);
   --pw-symbol: var(--pw-symbol-light);
@@ -108,6 +112,7 @@
     --text-muted: var(--text-muted-dark);
     --accent-primary: var(--accent-primary-dark);
     --accent-hover: var(--accent-hover-dark);
+    --accent-soft: var(--accent-soft-dark);
     --pw-letter: var(--pw-letter-dark);
     --pw-digit: var(--pw-digit-dark);
     --pw-symbol: var(--pw-symbol-dark);
@@ -135,6 +140,7 @@
     --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
     --accent-primary: light-dark(var(--accent-primary-light), var(--accent-primary-dark));
     --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
+    --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
     --pw-letter: light-dark(var(--pw-letter-light), var(--pw-letter-dark));
     --pw-digit: light-dark(var(--pw-digit-light), var(--pw-digit-dark));
     --pw-symbol: light-dark(var(--pw-symbol-light), var(--pw-symbol-dark));
@@ -155,6 +161,7 @@
   --bg-detail: var(--bg-detail-dark);
   --bg-card: var(--bg-card-dark);
   --bg-elevated: var(--bg-elevated-dark);
+  --bg-menu: var(--bg-elevated);
   --bg-input: var(--bg-input-dark);
   --bg-hover: var(--bg-hover-dark);
   --bg-selected: var(--bg-selected-dark);
@@ -165,6 +172,7 @@
   --text-muted: var(--text-muted-dark);
   --accent-primary: var(--accent-primary-dark);
   --accent-hover: var(--accent-hover-dark);
+  --accent-soft: var(--accent-soft-dark);
   --pw-letter: var(--pw-letter-dark);
   --pw-digit: var(--pw-digit-dark);
   --pw-symbol: var(--pw-symbol-dark);
@@ -183,6 +191,7 @@
   --bg-detail: var(--bg-detail-light);
   --bg-card: var(--bg-card-light);
   --bg-elevated: var(--bg-elevated-light);
+  --bg-menu: var(--bg-elevated);
   --bg-input: var(--bg-input-light);
   --bg-hover: var(--bg-hover-light);
   --bg-selected: var(--bg-selected-light);
@@ -193,6 +202,7 @@
   --text-muted: var(--text-muted-light);
   --accent-primary: var(--accent-primary-light);
   --accent-hover: var(--accent-hover-light);
+  --accent-soft: var(--accent-soft-light);
   --pw-letter: var(--pw-letter-light);
   --pw-digit: var(--pw-digit-light);
   --pw-symbol: var(--pw-symbol-light);
@@ -230,7 +240,8 @@ html.ks-glass-enabled:has(> head > meta[name="color-scheme"][content="light"]) {
   --bg-list: rgba(250, 250, 253, 0.56);
   --bg-detail: rgba(255, 255, 255, 0.72);
   --bg-card: rgba(255, 255, 255, 0.54);
-  --bg-elevated: rgba(255, 255, 255, 0.80);
+  --bg-elevated: rgba(255, 255, 255, 0.90);
+  --bg-menu: rgba(255, 255, 255, 0.96);
   --bg-input: rgba(255, 255, 255, 0.66);
   --border-subtle: rgba(0, 0, 0, 0.08);
   --border-strong: rgba(0, 0, 0, 0.15);
@@ -242,7 +253,8 @@ html.ks-glass-enabled:has(> head > meta[name="color-scheme"][content="light"]) {
     --bg-list: rgba(26, 26, 30, 0.72);
     --bg-detail: rgba(24, 24, 28, 0.84);
     --bg-card: rgba(42, 42, 48, 0.60);
-    --bg-elevated: rgba(28, 28, 33, 0.84);
+    --bg-elevated: rgba(28, 28, 33, 0.92);
+    --bg-menu: rgba(30, 30, 35, 0.96);
     --bg-input: rgba(20, 20, 24, 0.68);
     --border-subtle: rgba(255, 255, 255, 0.12);
     --border-strong: rgba(255, 255, 255, 0.20);
@@ -255,17 +267,33 @@ html.ks-glass-enabled:has(> head > meta[name="color-scheme"][content="dark"]) {
   --bg-list: rgba(26, 26, 30, 0.72);
   --bg-detail: rgba(24, 24, 28, 0.84);
   --bg-card: rgba(42, 42, 48, 0.60);
-  --bg-elevated: rgba(28, 28, 33, 0.84);
+  --bg-elevated: rgba(28, 28, 33, 0.92);
+  --bg-menu: rgba(30, 30, 35, 0.96);
   --bg-input: rgba(20, 20, 24, 0.68);
   --border-subtle: rgba(255, 255, 255, 0.12);
   --border-strong: rgba(255, 255, 255, 0.20);
 }
 
-html.ks-glass-enabled dialog.ks-dialog:not(.ks-dialog-dark),
-html.ks-glass-enabled [popover].ks-anchored-popover,
-html.ks-glass-enabled [popover].ks-anchored-popover-end {
+.ks-floating-menu {
+  background-color: var(--bg-menu);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.1);
+}
+
+html.ks-glass-enabled dialog.ks-dialog:not(.ks-dialog-dark) {
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
   backdrop-filter: blur(24px) saturate(180%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 18px 42px rgba(0, 0, 0, 0.22);
+}
+
+html.ks-glass-enabled .ks-floating-menu,
+html.ks-glass-enabled [popover].ks-anchored-popover,
+html.ks-glass-enabled [popover].ks-anchored-popover-end {
+  background-color: var(--bg-menu);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 18px 42px rgba(0, 0, 0, 0.28);
 }
 
 body {
@@ -575,7 +603,7 @@ textarea,
       min-width: anchor-size(width);
       max-height: 280px;
       overflow-y: auto;
-      background-color: var(--bg-elevated);
+      background-color: var(--bg-menu);
       color: var(--text-primary);
       border: 1px solid var(--border-strong);
       border-radius: 10px;
@@ -712,7 +740,7 @@ dialog.ks-dialog-dark[open]::backdrop {
 [popover].ks-anchored-popover,
 [popover].ks-anchored-popover-end {
   border: 1px solid var(--border-strong);
-  background-color: var(--bg-elevated);
+  background-color: var(--bg-menu);
   color: var(--text-primary);
   padding: 0;
   border-radius: 12px;

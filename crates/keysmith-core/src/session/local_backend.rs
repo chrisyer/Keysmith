@@ -2642,7 +2642,7 @@ impl LocalBackend {
             ));
         }
 
-        let (outer_header, km, vaults, items) = {
+        let (outer_header, km, vaults, items, doc_name, local_attachments) = {
             let guard = self.read_state()?;
             let unlocked = guard
                 .unlocked
@@ -2654,18 +2654,29 @@ impl LocalBackend {
                 local.km.clone(),
                 local.document.to_vaults_view(),
                 local.document.items.clone(),
+                local.document.name.clone(),
+                local.attachments.clone(),
             )
         };
 
         let pw_owned = master_password.to_string();
         let fmt = format.to_string();
-        let is_kdbx = fmt.trim().eq_ignore_ascii_case("kdbx");
+        let normalized_fmt = fmt.trim().to_ascii_lowercase();
+        let is_kdbx = normalized_fmt == "kdbx";
+        let is_keysmith = normalized_fmt == "keysmith" || normalized_fmt == "keysmith_vault";
         let pass_owned = if is_kdbx {
             match export_passphrase.filter(|s| !s.is_empty()) {
                 Some(p) => Some(p.to_string()),
                 None if export_key_file_bytes.as_deref().is_some_and(|b| !b.is_empty()) => None,
                 None => Some(master_password.to_string()),
             }
+        } else if is_keysmith {
+            Some(
+                export_passphrase
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(master_password)
+                    .to_string(),
+            )
         } else {
             export_passphrase
                 .map(|s| s.to_string())
@@ -2698,6 +2709,48 @@ impl LocalBackend {
                 km.as_bytes().as_slice(),
             )) {
                 return Err(CoreError::auth("主密码或密钥文件校验失败，无法导出"));
+            }
+            if is_keysmith {
+                let (filtered_vaults, filtered_items) = if let Some(ref ids) = vault_ids {
+                    let selected_set: HashSet<&str> = ids
+                        .iter()
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if selected_set.is_empty() {
+                        return Err(CoreError::Validation(
+                            "请至少选择一个要导出的文件夹/保险库".to_string(),
+                        ));
+                    }
+                    let fv: Vec<Vault> = vaults
+                        .iter()
+                        .filter(|v| selected_set.contains(v.id.as_str()))
+                        .cloned()
+                        .collect();
+                    if fv.is_empty() {
+                        return Err(CoreError::Validation(
+                            "未找到所选的文件夹/保险库".to_string(),
+                        ));
+                    }
+                    let fi: Vec<ItemDetail> = items
+                        .iter()
+                        .filter(|i| i.deleted_at.is_none() && selected_set.contains(i.vault_id.as_str()))
+                        .cloned()
+                        .collect();
+                    (fv, fi)
+                } else {
+                    (vaults, items)
+                };
+                let (fname, bytes) = crate::importers::export_items_to_keysmith_vault(
+                    &filtered_items,
+                    &filtered_vaults,
+                    pass_owned.as_deref().unwrap_or(pw_owned.as_str()),
+                    export_key_file_bytes.as_deref(),
+                    Some(&doc_name),
+                    &local_attachments,
+                )?;
+                return Ok((fname, B64.encode(bytes)));
             }
             let dummy_usk = UserSymmetricKey::generate();
             build_export_content_with_options(

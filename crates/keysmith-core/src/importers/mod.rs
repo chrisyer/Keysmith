@@ -21,6 +21,17 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 
+use crate::local_vault::crypto::{
+    derive_local_transformed_key, parse_key_file_bytes, DEFAULT_KDF_ITERATIONS,
+    DEFAULT_KDF_MEMORY_MIB, DEFAULT_KDF_PARALLELISM, LocalKdfParams,
+};
+use crate::local_vault::format::{encode_ksl1, CompressionAlgorithm, FORMAT_MINOR_V1_0};
+use crate::local_vault::schema::{
+    gc_unreferenced_attachments, now_utc_ms, vault_id_to_hex, LocalAttachmentRecord,
+    LocalVaultDocument, LocalVaultRecord,
+};
+use crate::local_vault::sync::to_format_attachments;
+
 pub use emergency_kit::{generate_emergency_kit_pdf, EmergencyKitInput};
 pub use kdbx::{
     export_items_to_kdbx, is_kdbx_bytes, parse_kdbx_bytes, KdbxExportReport, KdbxExportResult,
@@ -1290,8 +1301,134 @@ pub fn build_export_content_with_options(
             let res = export_items_to_kdbx(&owned_items, vaults, kdbx_pw, clean_kf)?;
             Ok((res.file_name, B64.encode(res.kdbx_bytes)))
         }
+        "keysmith" | "keysmith_vault" => {
+            let clean_kf = export_key_file_bytes.filter(|b| !b.is_empty());
+            let ks_pw = export_passphrase
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation("导出 .keysmith 保险库需要设置导出密码".to_string())
+                })?;
+            let owned_items: Vec<ItemDetail> = active_items.into_iter().cloned().collect();
+            let (file_name, bytes) =
+                export_items_to_keysmith_vault(&owned_items, vaults, ks_pw, clean_kf, None, &[])?;
+            Ok((file_name, B64.encode(bytes)))
+        }
         _ => Err(CoreError::Validation(format!("不支持的导出格式: {format}"))),
     }
+}
+
+/// Export items and vaults into a standalone KSL1 `.keysmith` encrypted vault container.
+pub fn export_items_to_keysmith_vault(
+    items: &[ItemDetail],
+    vaults: &[Vault],
+    export_password: &str,
+    export_key_file_bytes: Option<&[u8]>,
+    vault_name: Option<&str>,
+    attachments: &[LocalAttachmentRecord],
+) -> Result<(String, Vec<u8>), CoreError> {
+    if export_password.is_empty() {
+        return Err(CoreError::Validation(
+            "导出 .keysmith 保险库需要设置导出密码".to_string(),
+        ));
+    }
+
+    let kf_hash = if let Some(raw) = export_key_file_bytes.filter(|b| !b.is_empty()) {
+        Some(parse_key_file_bytes(raw)?)
+    } else {
+        None
+    };
+    let requires_key_file = kf_hash.is_some();
+
+    let mut vault_id = [0u8; 16];
+    OsRng.fill_bytes(&mut vault_id);
+    let vault_id_hex = vault_id_to_hex(&vault_id);
+    let now = now_utc_ms();
+
+    let resolved_name = vault_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if vaults.len() == 1 {
+                let single = vaults[0].name.trim();
+                if !single.is_empty() {
+                    return Some(single.to_string());
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| "Keysmith Vault".to_string());
+
+    let mut doc = LocalVaultDocument::new(vault_id_hex, resolved_name, now.clone());
+
+    if let Some(personal) = vaults.iter().find(|v| v.id == DEFAULT_PERSONAL_VAULT_ID) {
+        if let Some(first) = doc.vaults.first_mut() {
+            if !personal.name.trim().is_empty() {
+                first.name = personal.name.clone();
+            }
+            if !personal.icon.trim().is_empty() {
+                first.icon = personal.icon.clone();
+            }
+            if !personal.color.trim().is_empty() {
+                first.color = personal.color.clone();
+            }
+            first.travel_safe = personal.travel_safe;
+        }
+    }
+
+    let mut seen_vaults: HashSet<String> = HashSet::new();
+    seen_vaults.insert(DEFAULT_PERSONAL_VAULT_ID.to_string());
+    for v in vaults {
+        if seen_vaults.insert(v.id.clone()) {
+            let mut rec = LocalVaultRecord::from_vault(v, &now, &now);
+            rec.is_default = false;
+            doc.vaults.push(rec);
+        }
+    }
+
+    let available_att_ids: HashSet<&str> = attachments
+        .iter()
+        .map(|a| a.attachment_id.as_str())
+        .collect();
+
+    for it in items {
+        if it.deleted_at.is_some() {
+            continue;
+        }
+        let mut cloned = it.clone();
+        if !seen_vaults.contains(&cloned.vault_id) {
+            cloned.vault_id = DEFAULT_PERSONAL_VAULT_ID.to_string();
+        }
+        cloned.payload.attachments.retain(|att| available_att_ids.contains(att.id.as_str()));
+        for att in &mut cloned.payload.attachments {
+            att.has_local_data = true;
+        }
+        doc.items.push(cloned);
+    }
+
+    let kept_attachments = gc_unreferenced_attachments(&doc, attachments.to_vec());
+    let fmt_attachments = to_format_attachments(&kept_attachments);
+    let kdf_params = LocalKdfParams::new_random(
+        DEFAULT_KDF_ITERATIONS,
+        DEFAULT_KDF_MEMORY_MIB,
+        DEFAULT_KDF_PARALLELISM,
+    )?;
+    let km = derive_local_transformed_key(export_password, kf_hash.as_deref(), &kdf_params)?;
+    let body_json = zeroize::Zeroizing::new(doc.to_json_bytes()?);
+    let bytes = encode_ksl1(
+        vault_id,
+        FORMAT_MINOR_V1_0,
+        CompressionAlgorithm::Gzip,
+        requires_key_file,
+        &kdf_params,
+        &km,
+        &body_json,
+        &fmt_attachments,
+        &[],
+    )?;
+
+    let stamp = Utc::now().format("%Y%m%d-%H%M").to_string();
+    Ok((format!("keysmith-vault-{stamp}.keysmith"), bytes))
 }
 
 /// Helper for decrypting `keysmith_encrypted_json` in tests or future re-import.

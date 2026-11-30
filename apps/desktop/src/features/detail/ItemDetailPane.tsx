@@ -383,6 +383,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
   const setViewTag = useUiStore((s) => s.setViewTag);
 
   useEffect(() => {
+    setRevealedIds({});
     setRepromptPw('');
     setRepromptErr(null);
     setPreviewAtt(null);

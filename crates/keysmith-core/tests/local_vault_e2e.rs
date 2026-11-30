@@ -1912,3 +1912,120 @@ async fn local_vault_pin_unlock_keyfile_restart_lockout_and_credential_reset() {
         AuthStatus::Unlocked
     );
 }
+
+#[tokio::test]
+async fn e2e_local_vault_export_to_keysmith_file_preserves_subvaults_attachments_and_opens_cleanly() {
+    let sync_root = TempDir::new("local-export-ks-src");
+    let target_file = sync_root.path.join("SourceVault.keysmith");
+    let dev_a = DeviceNode::new("local-export-a", sync_root.path.as_path(), false);
+
+    dev_a
+        .core
+        .local_vault_create(LocalVaultCreateInput {
+            target_path: target_file.to_string_lossy().to_string(),
+            name: "Source Engineering Vault".to_string(),
+            master_password: "SrcMaster#2026".to_string(),
+            key_file_path: None,
+            generate_key_file_path: None,
+            kdf_iterations: Some(1),
+            kdf_memory_mib: Some(16),
+            kdf_parallelism: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let sub_vault = dev_a
+        .core
+        .vault_create("Infra", Some("#0D9488"), None)
+        .await
+        .unwrap();
+    let created_item = dev_a
+        .core
+        .item_create(ItemDraft {
+            id: None,
+            vault_id: sub_vault.id.clone(),
+            title: "Bastion Recovery".to_string(),
+            favorite: true,
+            category: ItemCategory::Login,
+            subtitle: None,
+            icon: None,
+            tags: vec!["ops".to_string()],
+            urls: vec![],
+            sections: vec![ItemSection {
+                id: "sec-main".to_string(),
+                title: String::new(),
+                fields: vec![ItemField {
+                    id: "f-rec".to_string(),
+                    label: "恢复代码".to_string(),
+                    field_type: FieldType::Multiline,
+                    value: "LINE-1\nLINE-2".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::RecoveryCodes),
+                }],
+            }],
+            passkeys: vec![],
+            notes: "SSH bastion notes".to_string(),
+            password_history: vec![],
+            watchtower: WatchtowerFlags::default(),
+            archived: false,
+            reprompt: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let att_payload = b"bastion-cert-pem-payload";
+    dev_a
+        .core
+        .attachment_upload(&created_item.id, "bastion.pem", &B64.encode(att_payload))
+        .await
+        .unwrap();
+
+    let exported = dev_a
+        .core
+        .vault_export_with_options(
+            "keysmith",
+            "SrcMaster#2026",
+            Some("ExportedLocal#2026"),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(exported.file_name.ends_with(".keysmith"));
+    let exported_bytes = B64.decode(&exported.content).unwrap();
+
+    let import_root = TempDir::new("local-export-ks-dst");
+    let exported_path = import_root.path.join(&exported.file_name);
+    fs::write(&exported_path, &exported_bytes).unwrap();
+
+    let dev_b = DeviceNode::new("local-export-b", import_root.path.as_path(), false);
+    let opened = dev_b
+        .core
+        .local_vault_open(LocalVaultOpenInput {
+            target_path: exported_path.to_string_lossy().to_string(),
+            master_password: "ExportedLocal#2026".to_string(),
+            key_file_path: None,
+            key_file_bytes_base64: None,
+            target_bookmark_base64: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(opened.status, AuthStatus::Unlocked);
+    assert_eq!(
+        opened.local.as_ref().unwrap().display_name,
+        "Source Engineering Vault"
+    );
+
+    let vaults_b = dev_b.core.vault_list().unwrap();
+    assert!(vaults_b.iter().any(|v| v.name == "Infra"));
+
+    let item_b = dev_b.core.item_get(&created_item.id).unwrap().unwrap();
+    assert_eq!(item_b.title, "Bastion Recovery");
+    assert_eq!(item_b.payload.attachments.len(), 1);
+    let dl = dev_b
+        .core
+        .attachment_download(&item_b.id, &item_b.payload.attachments[0].id)
+        .await
+        .unwrap();
+    assert_eq!(B64.decode(&dl.data_base64).unwrap(), att_payload);
+}

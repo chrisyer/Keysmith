@@ -323,7 +323,7 @@ export function Sidebar() {
               role="menu"
               onKeyDown={handleAccountMenuKeyDown}
               style={{ left: accountMenuPos.left, top: accountMenuPos.top }}
-              className="fixed z-[90] w-[264px] max-h-[calc(100dvh-24px)] overflow-y-auto ks-scroll rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[0_16px_40px_rgba(0,0,0,0.2),0_2px_8px_rgba(0,0,0,0.08)]"
+              className="ks-floating-menu fixed z-[90] w-[264px] max-h-[calc(100dvh-24px)] overflow-y-auto ks-scroll rounded-xl"
             >
               <div className="p-1.5 flex flex-col gap-0.5 text-xs">
                 <div className="px-2.5 py-1 text-[10px] font-semibold text-[var(--text-muted)]">
@@ -349,7 +349,9 @@ export function Sidebar() {
                           }
                         }
                       }}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer"
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer ${
+                        isActiveLocal ? 'bg-[var(--bg-selected)]/65' : 'hover:bg-[var(--bg-hover)]'
+                      }`}
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
@@ -363,7 +365,7 @@ export function Sidebar() {
                         </div>
                         <div
                           title={prof.targetPath}
-                          className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate mt-0.5"
+                          className="text-[10px] font-mono-tabular text-[var(--text-secondary)] truncate mt-0.5"
                         >
                           {prof.targetPath}
                         </div>
@@ -393,16 +395,18 @@ export function Sidebar() {
                           }
                         }
                       }}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer"
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer ${
+                        isActiveCloud ? 'bg-[var(--bg-selected)]/65' : 'hover:bg-[var(--bg-hover)]'
+                      }`}
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <Cloud size={11} className="text-[var(--text-muted)] shrink-0" />
+                          <Cloud size={11} className="text-[var(--text-secondary)] shrink-0" />
                           <span className="font-medium text-[var(--text-primary)] truncate">
                             {acct.email}
                           </span>
                         </div>
-                        <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                        <div className="text-[10px] text-[var(--text-secondary)] truncate mt-0.5">
                           {acct.serverUrl}
                         </div>
                       </div>

@@ -2181,7 +2181,7 @@ impl CloudBackend {
 
     pub async fn item_create(&self, draft: ItemDraft) -> Result<ItemDetail, CoreError> {
         let local_id = new_uuid();
-        let (mut account, mut cipher, mut item) = {
+        let (mut account, mut cipher, mut item, usk) = {
             let guard = self.read_state()?;
             guard.require_cloud()?;
             let acc = guard
@@ -2194,7 +2194,7 @@ impl CloudBackend {
                 .ok_or_else(|| CoreError::InvalidState("保险库已锁定".to_string()))?;
             let cloud = unlocked.backend.cloud()?;
             let (c, it) = draft_to_cipher(&local_id, &draft, None, None, &cloud.usk)?;
-            (acc, c, it)
+            (acc, c, it, cloud.usk.clone())
         };
 
         let mut dirty_op = Some("create");
@@ -2220,8 +2220,11 @@ impl CloudBackend {
             {
                 Ok(mut remote) => {
                     Self::preserve_local_fido2_if_stripped(&cipher, &mut remote);
-                    item.id = remote.id.clone();
                     cipher = remote;
+                    match cipher_to_item(&cipher, &usk) {
+                        Ok(decoded) => item = decoded,
+                        Err(_) => item.id = cipher.id.clone(),
+                    }
                     dirty_op = None;
                     synced_remotely = true;
                 }
@@ -2251,7 +2254,7 @@ impl CloudBackend {
     }
 
     pub async fn item_update(&self, id: &str, draft: ItemDraft) -> Result<ItemDetail, CoreError> {
-        let (mut account, mut cipher, item, was_offline_create, prev_revision_date) = {
+        let (mut account, mut cipher, mut item, was_offline_create, prev_revision_date, eff_usk) = {
             let guard = self.read_state()?;
             guard.require_cloud()?;
             let acc = guard
@@ -2285,7 +2288,7 @@ impl CloudBackend {
                 .as_deref()
                 == Some("create");
 
-            (acc, c, it, pending_create, prev_rev)
+            (acc, c, it, pending_create, prev_rev, eff_usk.clone())
         };
 
         let mut dirty_op = Some(if was_offline_create { "create" } else { "update" });
@@ -2320,6 +2323,9 @@ impl CloudBackend {
                 Ok(mut remote) => {
                     Self::preserve_local_fido2_if_stripped(&cipher, &mut remote);
                     cipher = remote;
+                    if let Ok(decoded) = cipher_to_item(&cipher, &eff_usk) {
+                        item = decoded;
+                    }
                     dirty_op = None;
                     synced_remotely = true;
                 }
@@ -4498,12 +4504,20 @@ impl CloudBackend {
             let smk = stretch_master_key(&mk)?;
             unprotect_user_symmetric_key(&protected, &smk)
                 .map_err(|_| CoreError::auth("主密码校验失败，无法导出"))?;
-            let kdbx_fallback = if fmt.trim().eq_ignore_ascii_case("kdbx") {
+            let normalized_fmt = fmt.trim().to_ascii_lowercase();
+            let effective_pass = if normalized_fmt == "kdbx" {
                 match pass_owned.as_deref().filter(|s| !s.is_empty()) {
                     Some(p) => Some(p),
                     None if export_key_file_bytes.as_deref().is_some_and(|b| !b.is_empty()) => None,
                     None => Some(pw_owned.as_str()),
                 }
+            } else if normalized_fmt == "keysmith" || normalized_fmt == "keysmith_vault" {
+                Some(
+                    pass_owned
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(pw_owned.as_str()),
+                )
             } else {
                 pass_owned.as_deref()
             };
@@ -4512,7 +4526,7 @@ impl CloudBackend {
                 &vaults,
                 &items,
                 &usk,
-                kdbx_fallback,
+                effective_pass,
                 export_key_file_bytes.as_deref(),
                 vault_ids.as_deref(),
             )

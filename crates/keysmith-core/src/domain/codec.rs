@@ -791,7 +791,7 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                 || value.contains('\r')
                 || is_recovery
                 || is_multiline_label(&effective_label);
-            custom.push(ItemField {
+            let item_field = ItemField {
                 id: format!("f-bw-{}-{idx}", cipher.id),
                 label: effective_label,
                 field_type: if is_multiline {
@@ -809,7 +809,12 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                 } else {
                     None
                 },
-            });
+            };
+            if is_recovery && sections.first().is_some_and(|s| s.title.is_empty()) {
+                sections[0].fields.push(item_field);
+            } else {
+                custom.push(item_field);
+            }
         }
         if !custom.is_empty() {
             sections.push(ItemSection {
@@ -1291,7 +1296,8 @@ pub fn draft_to_cipher(
                 })
                 .collect::<Result<Vec<_>, CoreError>>()?;
 
-            return Ok((next, item));
+            let canonical_item = cipher_to_item(&next, usk)?;
+            return Ok((next, canonical_item));
         }
     }
 
@@ -1373,7 +1379,8 @@ pub fn draft_to_cipher(
             deleted_date: None,
             extra: Default::default(),
         };
-        return Ok((cipher, item));
+        let canonical_item = cipher_to_item(&cipher, usk)?;
+        return Ok((cipher, canonical_item));
     }
 
     // Keysmith Schema v1 envelope

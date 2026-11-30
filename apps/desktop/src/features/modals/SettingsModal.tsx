@@ -208,7 +208,7 @@ export function SettingsModal() {
   const [importResult, setImportResult] = useState<ImportSummary | null>(null);
 
   const [exportStep, setExportStep] = useState<'config' | 'verify'>('config');
-  const [exportFormat, setExportFormat] = useState<ExtendedExportFormat>('kdbx');
+  const [exportFormat, setExportFormat] = useState<ExtendedExportFormat>('keysmith');
   const [selectedExportVaultIds, setSelectedExportVaultIds] = useState<Set<string>>(() => new Set());
   const [exportVaultSelectionTouched, setExportVaultSelectionTouched] = useState(false);
   const [exportMasterPw, setExportMasterPw] = useState('');
@@ -782,7 +782,9 @@ export function SettingsModal() {
       const result = await tauriClient.vaultExport(
         exportFormat,
         exportMasterPw,
-        exportFormat === 'keysmith_encrypted_json' || exportFormat === 'kdbx'
+        exportFormat === 'keysmith' ||
+        exportFormat === 'keysmith_encrypted_json' ||
+        exportFormat === 'kdbx'
           ? exportPassphrase || undefined
           : undefined,
         {
@@ -792,23 +794,33 @@ export function SettingsModal() {
           verifyKeyFileBytesBase64:
             localMode && local?.requiresKeyFile ? verifyKeyFile.bytesBase64 || undefined : undefined,
           exportKeyFilePath:
-            exportFormat === 'kdbx' ? exportKdbxKeyFile.path.trim() || undefined : undefined,
+            exportFormat === 'kdbx' || exportFormat === 'keysmith'
+              ? exportKdbxKeyFile.path.trim() || undefined
+              : undefined,
           exportKeyFileBytesBase64:
-            exportFormat === 'kdbx' ? exportKdbxKeyFile.bytesBase64 || undefined : undefined,
+            exportFormat === 'kdbx' || exportFormat === 'keysmith'
+              ? exportKdbxKeyFile.bytesBase64 || undefined
+              : undefined,
         },
       );
-      const isBinaryExport = exportFormat === 'kdbx';
+      const isBinaryExport = exportFormat === 'kdbx' || exportFormat === 'keysmith';
       const saved = await saveExportResult(result, {
         mimeType:
           exportFormat === 'csv'
             ? 'text/csv;charset=utf-8'
-            : exportFormat === 'kdbx'
+            : isBinaryExport
               ? 'application/octet-stream'
               : 'application/json;charset=utf-8',
         isBase64: isBinaryExport,
         title: dict.settings.exportBtn,
         extensions:
-          exportFormat === 'kdbx' ? ['kdbx'] : exportFormat === 'csv' ? ['csv'] : ['json'],
+          exportFormat === 'keysmith'
+            ? ['keysmith']
+            : exportFormat === 'kdbx'
+              ? ['kdbx']
+              : exportFormat === 'csv'
+                ? ['csv']
+                : ['json'],
       });
       if (!saved.saved) return;
       setExportStep('config');
@@ -2631,6 +2643,8 @@ export function SettingsModal() {
             {tab === 'import_export' && (() => {
               const formatLabel = (fmtId: ExtendedExportFormat): string => {
                 switch (fmtId) {
+                  case 'keysmith':
+                    return dict.settings.keysmithVaultFormat;
                   case 'kdbx':
                     return 'KeePass (.kdbx)';
                   case 'keysmith_encrypted_json':
@@ -3068,6 +3082,7 @@ export function SettingsModal() {
                         }}
                         className="ks-select w-full"
                       >
+                        <option value="keysmith">{dict.settings.keysmithVaultFormat}</option>
                         <option value="kdbx">KeePass (.kdbx)</option>
                         <option value="keysmith_encrypted_json">{dict.settings.encryptedJson}</option>
                         <option value="bitwarden_json">{dict.settings.bwJson}</option>
@@ -3159,16 +3174,20 @@ export function SettingsModal() {
                       </div>
                     </div>
 
-                    {exportFormat === 'keysmith_encrypted_json' || exportFormat === 'kdbx' ? (
+                    {exportFormat === 'keysmith' ||
+                    exportFormat === 'keysmith_encrypted_json' ||
+                    exportFormat === 'kdbx' ? (
                       <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2.5 text-xs">
                         <div className="flex flex-col gap-1">
                           <label
                             htmlFor="settings-export-passphrase"
                             className="font-medium text-[var(--text-secondary)]"
                           >
-                            {exportFormat === 'kdbx'
-                              ? dict.settings.exportKdbxPwLabel
-                              : dict.settings.optionalPassphrase}
+                            {exportFormat === 'keysmith'
+                              ? dict.settings.exportKeysmithPwLabel
+                              : exportFormat === 'kdbx'
+                                ? dict.settings.exportKdbxPwLabel
+                                : dict.settings.optionalPassphrase}
                           </label>
                           <div className="relative flex items-center">
                             <input
@@ -3184,9 +3203,11 @@ export function SettingsModal() {
                               autoCapitalize="off"
                               spellCheck={false}
                               placeholder={
-                                exportFormat === 'kdbx'
-                                  ? dict.settings.exportKdbxPwPlaceholder
-                                  : dict.settings.optionalPassphrase
+                                exportFormat === 'keysmith'
+                                  ? dict.settings.exportKeysmithPwPlaceholder
+                                  : exportFormat === 'kdbx'
+                                    ? dict.settings.exportKdbxPwPlaceholder
+                                    : dict.settings.optionalPassphrase
                               }
                               className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
                             />
@@ -3201,10 +3222,14 @@ export function SettingsModal() {
                           </div>
                         </div>
 
-                        {exportFormat === 'kdbx' && (
+                        {(exportFormat === 'keysmith' || exportFormat === 'kdbx') && (
                           <KeyFileInput
                             compact
-                            label={dict.settings.exportKdbxKeyFileLabel}
+                            label={
+                              exportFormat === 'keysmith'
+                                ? dict.settings.exportKeysmithKeyFileLabel
+                                : dict.settings.exportKdbxKeyFileLabel
+                            }
                             value={exportKdbxKeyFile}
                             onChange={(next) => {
                               setExportKdbxKeyFile(next);
