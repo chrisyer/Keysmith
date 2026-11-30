@@ -35,12 +35,13 @@ use crate::importers::{
     generate_emergency_kit_pdf, parse_import_payload_with_options, EmergencyKitInput,
 };
 use crate::protocol::{
-    validate_favicon_host, CipherDto, CollectionDto, FolderDto, OrganizationDto,
-    RegisterKeysRequest, RegisterRequest, SendDto, SendFileDto, VaultwardenClient,
+    two_factor_provider, validate_favicon_host, CipherDto, CollectionDto, FolderDto,
+    OrganizationDto, RegisterKeysRequest, RegisterRequest, SendDto, SendFileDto,
+    TwoFactorSubmission, VaultwardenClient,
 };
 use crate::storage::{
-    new_device_identifier, Storage, StoredAccount, StoredCipher, StoredGeneratorHistory,
-    StoredLocalAttachment, StoredSnapshot, StoredVault,
+    Storage, StoredAccount, StoredCipher, StoredGeneratorHistory, StoredLocalAttachment,
+    StoredSnapshot, StoredVault,
 };
 use crate::traits::BiometricKeyStore;
 
@@ -800,13 +801,35 @@ impl CloudBackend {
         two_factor_code: Option<&str>,
         allow_insecure_http: bool,
     ) -> Result<SessionState, CoreError> {
+        self.auth_login_full(
+            server_url,
+            email,
+            master_password,
+            two_factor_code,
+            None,
+            false,
+            allow_insecure_http,
+        )
+        .await
+    }
+
+    pub async fn auth_login_full(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password: &str,
+        two_factor_code: Option<&str>,
+        two_factor_provider: Option<u8>,
+        two_factor_remember: bool,
+        allow_insecure_http: bool,
+    ) -> Result<SessionState, CoreError> {
         let normalized_email = normalize_email(email);
         if normalized_email.is_empty() || master_password.is_empty() {
             return Err(CoreError::Validation("请输入邮箱与主密码".to_string()));
         }
         let clean_url =
             VaultwardenClient::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
-        let device_id = new_device_identifier();
+        let device_id = self.storage.get_or_create_device_identifier()?;
 
         let kdf = self
             .client
@@ -825,17 +848,67 @@ impl CloudBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("KDF 后台任务失败: {e}")))??;
 
-        let token = self
+        let trimmed_code = two_factor_code.map(str::trim).filter(|s| !s.is_empty());
+        let (submission, used_remembered_token) = if let Some(code) = trimmed_code {
+            (
+                Some(TwoFactorSubmission {
+                    provider: two_factor_provider.unwrap_or(two_factor_provider::AUTHENTICATOR),
+                    token: code.to_string(),
+                    remember: two_factor_remember,
+                }),
+                false,
+            )
+        } else if let Some(saved_tok) = self
+            .storage
+            .get_two_factor_token(&clean_url, &normalized_email)?
+        {
+            (
+                Some(TwoFactorSubmission {
+                    provider: two_factor_provider::REMEMBER,
+                    token: saved_tok,
+                    remember: false,
+                }),
+                true,
+            )
+        } else {
+            (None, false)
+        };
+
+        let token = match self
             .client
             .login_password_with_policy(
                 &clean_url,
                 &normalized_email,
                 &mph,
                 &device_id,
-                two_factor_code,
+                submission.as_ref(),
                 allow_insecure_http,
             )
-            .await?;
+            .await
+        {
+            Ok(t) => t,
+            Err(err) => {
+                if used_remembered_token
+                    && matches!(err, CoreError::Auth { two_factor_required: true, .. })
+                {
+                    let _ = self
+                        .storage
+                        .delete_two_factor_token(&clean_url, &normalized_email);
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(ref tf_tok) = token.two_factor_token {
+            let trimmed_tf = tf_tok.trim();
+            if !trimmed_tf.is_empty() {
+                let _ = self.storage.upsert_two_factor_token(
+                    &clean_url,
+                    &normalized_email,
+                    trimmed_tf,
+                );
+            }
+        }
 
         if allow_insecure_http && clean_url.starts_with("http://") {
             self.client.allow_insecure_origin(&clean_url);
@@ -1041,12 +1114,127 @@ impl CloudBackend {
         .await
     }
 
+    pub async fn auth_send_email_two_factor(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), CoreError> {
+        let normalized_email = normalize_email(email);
+        if normalized_email.is_empty() || master_password.is_empty() {
+            return Err(CoreError::Validation("请输入邮箱与主密码".to_string()));
+        }
+        let clean_url =
+            VaultwardenClient::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let device_id = self.storage.get_or_create_device_identifier()?;
+        let kdf = self
+            .client
+            .prelogin_with_policy(&clean_url, &normalized_email, allow_insecure_http)
+            .await?;
+        kdf.validate()?;
+
+        let pw_owned = master_password.to_string();
+        let email_owned = normalized_email.clone();
+        let mph = tokio::task::spawn_blocking(move || {
+            let mk = derive_master_key(&pw_owned, &email_owned, &kdf)?;
+            Ok::<_, CoreError>(derive_master_password_hash(&mk, &pw_owned))
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("KDF 后台任务失败: {e}")))??;
+
+        self.client
+            .send_email_two_factor_login(
+                &clean_url,
+                &normalized_email,
+                &mph,
+                &device_id,
+                allow_insecure_http,
+            )
+            .await
+    }
+
+    pub async fn auth_recover_two_factor(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password: &str,
+        recovery_code: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), CoreError> {
+        let normalized_email = normalize_email(email);
+        if normalized_email.is_empty() || master_password.is_empty() {
+            return Err(CoreError::Validation("请输入邮箱与主密码".to_string()));
+        }
+        if recovery_code.trim().is_empty() {
+            return Err(CoreError::Validation("请输入双重验证恢复码".to_string()));
+        }
+        let clean_url =
+            VaultwardenClient::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let kdf = self
+            .client
+            .prelogin_with_policy(&clean_url, &normalized_email, allow_insecure_http)
+            .await?;
+        kdf.validate()?;
+
+        let pw_owned = master_password.to_string();
+        let email_owned = normalized_email.clone();
+        let mph = tokio::task::spawn_blocking(move || {
+            let mk = derive_master_key(&pw_owned, &email_owned, &kdf)?;
+            Ok::<_, CoreError>(derive_master_password_hash(&mk, &pw_owned))
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("KDF 后台任务失败: {e}")))??;
+
+        self.client
+            .recover_two_factor(
+                &clean_url,
+                &normalized_email,
+                &mph,
+                recovery_code,
+                allow_insecure_http,
+            )
+            .await?;
+        let _ = self
+            .storage
+            .delete_two_factor_token(&clean_url, &normalized_email);
+        Ok(())
+    }
+
+    pub fn auth_two_factor_device_status(&self) -> Result<bool, CoreError> {
+        let guard = self.read_state()?;
+        if guard.mode != AccountMode::Cloud {
+            return Ok(false);
+        }
+        let Some(acc) = guard.account.as_ref() else {
+            return Ok(false);
+        };
+        self.storage
+            .has_two_factor_token(&acc.server_url, &acc.email)
+    }
+
+    pub fn auth_forget_two_factor_device(&self) -> Result<(), CoreError> {
+        let (server_url, email) = {
+            let guard = self.read_state()?;
+            guard.require_cloud()?;
+            let acc = guard
+                .account
+                .as_ref()
+                .ok_or_else(|| CoreError::InvalidState("请先登录云端账户".to_string()))?;
+            (acc.server_url.clone(), acc.email.clone())
+        };
+        self.storage.delete_two_factor_token(&server_url, &email)
+    }
+
     pub async fn auth_logout(&self, clear_local_cache: bool) -> Result<(), CoreError> {
         self.require_cloud()?;
-        let account_id = {
+        let account_info = {
             let mut guard = self.write_state()?;
             guard.require_cloud()?;
-            let id = guard.account.as_ref().map(|a| a.id.clone());
+            let info = guard
+                .account
+                .as_ref()
+                .map(|a| (a.id.clone(), a.server_url.clone(), a.email.clone()));
             guard.unlocked = None;
             guard.account = None;
             guard.local_info = None;
@@ -1059,10 +1247,10 @@ impl CloudBackend {
                 message: None,
                 signalr_connected: false,
             };
-            id
+            info
         };
 
-        if let Some(id) = account_id {
+        if let Some((id, server_url, email)) = account_info {
             let _ = self.biometric.delete_unlock_key(&id);
             let _ = self
                 .storage
@@ -1070,6 +1258,9 @@ impl CloudBackend {
             let _ = self
                 .storage
                 .delete_app_setting(&format!("allow_insecure_http:{id}"));
+            if clear_local_cache {
+                let _ = self.storage.delete_two_factor_token(&server_url, &email);
+            }
             self.storage.clear_account_data(&id, clear_local_cache)?;
         }
 

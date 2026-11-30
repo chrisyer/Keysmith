@@ -23,8 +23,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::commands::{
     apply_window_preferences, bump_sync_poke, destroy_floating_windows_and_wipe, emit_data_changed,
-    emit_session_state, set_main_window_compact, show_generator_window, show_main_window,
-    show_quick_access_window, toggle_quick_access_window, update_global_shortcut, AppState,
+    emit_session_state, emit_webauthn_callback_from_url, set_main_window_compact,
+    show_generator_window, show_main_window, show_quick_access_window, toggle_quick_access_window,
+    update_global_shortcut, AppState,
 };
 use crate::events::{
     SessionStateChangedPayload, UiOpenAboutPayload, UiOpenLocalVaultPayload,
@@ -1197,6 +1198,12 @@ pub fn run() {
             commands::auth_check_server,
             commands::auth_prelogin,
             commands::auth_login,
+            commands::auth_send_email_two_factor,
+            commands::auth_recover_two_factor,
+            commands::auth_two_factor_device_status,
+            commands::auth_forget_two_factor_device,
+            commands::auth_open_webauthn_window,
+            commands::auth_open_webauthn_external,
             commands::auth_register,
             commands::auth_logout,
             commands::account_list,
@@ -1327,6 +1334,11 @@ pub fn run() {
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             RunEvent::Opened { urls } => {
+                for u in &urls {
+                    if emit_webauthn_callback_from_url(app_handle, u) {
+                        return;
+                    }
+                }
                 if let Some(path) = urls
                     .into_iter()
                     .filter_map(|u| u.to_file_path().ok())

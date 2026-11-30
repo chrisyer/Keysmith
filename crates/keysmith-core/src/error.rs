@@ -23,6 +23,7 @@ pub enum CoreError {
         message: String,
         two_factor_required: bool,
         two_factor_providers: Vec<u8>,
+        two_factor_meta: Option<serde_json::Value>,
     },
 
     #[error("访问令牌已过期或未授权: {0}")]
@@ -50,14 +51,24 @@ impl CoreError {
             message: message.into(),
             two_factor_required: false,
             two_factor_providers: Vec::new(),
+            two_factor_meta: None,
         }
     }
 
     pub fn two_factor_required(message: impl Into<String>, providers: Vec<u8>) -> Self {
+        Self::two_factor_required_with_meta(message, providers, None)
+    }
+
+    pub fn two_factor_required_with_meta(
+        message: impl Into<String>,
+        providers: Vec<u8>,
+        meta: Option<serde_json::Value>,
+    ) -> Self {
         Self::Auth {
             message: message.into(),
             two_factor_required: true,
             two_factor_providers: providers,
+            two_factor_meta: meta,
         }
     }
 
@@ -90,6 +101,8 @@ struct SerializedError<'a> {
     message: String,
     two_factor_required: bool,
     two_factor_providers: &'a [u8],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    two_factor_meta: Option<&'a serde_json::Value>,
 }
 
 impl Serialize for CoreError {
@@ -97,19 +110,25 @@ impl Serialize for CoreError {
     where
         S: serde::Serializer,
     {
-        let (two_factor_required, two_factor_providers) = match self {
+        let (two_factor_required, two_factor_providers, two_factor_meta) = match self {
             Self::Auth {
                 two_factor_required,
                 two_factor_providers,
+                two_factor_meta,
                 ..
-            } => (*two_factor_required, two_factor_providers.as_slice()),
-            _ => (false, &[][..]),
+            } => (
+                *two_factor_required,
+                two_factor_providers.as_slice(),
+                two_factor_meta.as_ref(),
+            ),
+            _ => (false, &[][..], None),
         };
         SerializedError {
             code: self.code(),
             message: self.to_string(),
             two_factor_required,
             two_factor_providers,
+            two_factor_meta,
         }
         .serialize(serializer)
     }

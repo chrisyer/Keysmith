@@ -16,7 +16,7 @@ use keysmith_core::domain::{
 };
 use keysmith_core::error::CoreError;
 use keysmith_core::local_vault::schema::LocalItemHistoryEntry;
-use keysmith_core::protocol::check_github_latest_release;
+use keysmith_core::protocol::{check_github_latest_release, VaultwardenClient};
 use keysmith_core::session::VaultExportOptions;
 use keysmith_core::AppCore;
 use serde::Serialize;
@@ -28,7 +28,8 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::events::{
-    LargeTypePayload, SessionStateChangedPayload, SyncDataChangedPayload, UiFocusItemPayload,
+    AuthWebauthnCallbackPayload, LargeTypePayload, SessionStateChangedPayload,
+    SyncDataChangedPayload, UiFocusItemPayload, EVENT_AUTH_WEBAUTHN_CALLBACK,
     EVENT_LARGE_TYPE_UPDATED, EVENT_SESSION_STATE_CHANGED, EVENT_SYNC_DATA_CHANGED,
     EVENT_SYNC_STATUS, EVENT_UI_FOCUS_ITEM, EVENT_UI_SETTINGS_CHANGED, EVENT_UI_WINDOW_SHOWN,
 };
@@ -441,15 +442,19 @@ pub async fn auth_login(
     email: String,
     master_password: String,
     two_factor_code: Option<String>,
+    two_factor_provider: Option<u8>,
+    two_factor_remember: Option<bool>,
     allow_insecure_http: Option<bool>,
 ) -> Result<SessionState, CoreError> {
     let session = state
         .core
-        .auth_login_with_policy(
+        .auth_login_full(
             &server_url,
             &email,
             &master_password,
             two_factor_code.as_deref(),
+            two_factor_provider,
+            two_factor_remember.unwrap_or(false),
             allow_insecure_http.unwrap_or(false),
         )
         .await?;
@@ -459,6 +464,260 @@ pub async fn auth_login(
     apply_window_preferences(&app, &session);
     poke_signalr(&state);
     Ok(session)
+}
+
+#[tauri::command]
+pub async fn auth_send_email_two_factor(
+    state: State<'_, AppState>,
+    server_url: String,
+    email: String,
+    master_password: String,
+    allow_insecure_http: Option<bool>,
+) -> Result<(), CoreError> {
+    state
+        .core
+        .auth_send_email_two_factor(
+            &server_url,
+            &email,
+            &master_password,
+            allow_insecure_http.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn auth_recover_two_factor(
+    state: State<'_, AppState>,
+    server_url: String,
+    email: String,
+    master_password: String,
+    recovery_code: String,
+    allow_insecure_http: Option<bool>,
+) -> Result<(), CoreError> {
+    state
+        .core
+        .auth_recover_two_factor(
+            &server_url,
+            &email,
+            &master_password,
+            &recovery_code,
+            allow_insecure_http.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn auth_two_factor_device_status(state: State<'_, AppState>) -> Result<bool, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.auth_two_factor_device_status()).await?
+}
+
+#[tauri::command]
+pub async fn auth_forget_two_factor_device(state: State<'_, AppState>) -> Result<(), CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.auth_forget_two_factor_device()).await?
+}
+
+pub(crate) fn build_webauthn_connector_url(
+    server_url: &str,
+    challenge_json: &str,
+    header_text: &str,
+    btn_text: &str,
+    btn_return_text: &str,
+    allow_insecure_http: bool,
+) -> Result<String, CoreError> {
+    let base = VaultwardenClient::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+    let trimmed_challenge = challenge_json.trim();
+    if trimmed_challenge.is_empty() {
+        return Err(CoreError::Validation("缺少 WebAuthn 验证参数".to_string()));
+    }
+    let parsed_challenge: serde_json::Value = serde_json::from_str(trimmed_challenge)
+        .map_err(|e| CoreError::Validation(format!("无效的 WebAuthn JSON 参数: {e}")))?;
+    if !parsed_challenge.is_object() {
+        return Err(CoreError::Validation("WebAuthn 参数格式无效".to_string()));
+    }
+
+    let payload = serde_json::json!({
+        "data": trimmed_challenge,
+        "headerText": header_text,
+        "btnText": btn_text,
+        "btnReturnText": btn_return_text,
+        "mobile": true,
+        "callbackUri": "keysmith://webauthn-callback",
+    });
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    let encoded_b64 = B64.encode(payload.to_string().as_bytes());
+    let mut connector_url = Url::parse(&format!("{base}/webauthn-mobile-connector.html"))
+        .map_err(|e| CoreError::Validation(format!("无效的服务器 URL: {e}")))?;
+    connector_url
+        .query_pairs_mut()
+        .append_pair("v", "2")
+        .append_pair("data", &encoded_b64);
+    Ok(connector_url.to_string())
+}
+
+pub(crate) fn parse_webauthn_callback_url(url: &Url) -> Option<Result<String, String>> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "keysmith" && scheme != "bitwarden" {
+        return None;
+    }
+    let host_matches = url
+        .host_str()
+        .map(|h| h.eq_ignore_ascii_case("webauthn-callback"))
+        .unwrap_or(false);
+    let path_matches = url
+        .path()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case("/webauthn-callback");
+    if !host_matches && !path_matches {
+        return None;
+    }
+    for (k, v) in url.query_pairs() {
+        if k == "data" && !v.trim().is_empty() {
+            return Some(Ok(v.into_owned()));
+        }
+        if k == "error" && !v.trim().is_empty() {
+            return Some(Err(v.into_owned()));
+        }
+    }
+    Some(Err("WebAuthn 验证未返回凭据".to_string()))
+}
+
+pub fn emit_webauthn_callback_from_url(app: &AppHandle, url: &Url) -> bool {
+    let Some(res) = parse_webauthn_callback_url(url) else {
+        return false;
+    };
+    let payload = match res {
+        Ok(token) => AuthWebauthnCallbackPayload {
+            token: Some(token),
+            error: None,
+            cancelled: false,
+        },
+        Err(err) => AuthWebauthnCallbackPayload {
+            token: None,
+            error: Some(err),
+            cancelled: false,
+        },
+    };
+    let _ = app.emit_to("main", EVENT_AUTH_WEBAUTHN_CALLBACK, payload);
+    if let Some(win) = app.get_webview_window("webauthn-2fa") {
+        let _ = win.destroy();
+    }
+    show_main_window(app);
+    true
+}
+
+#[tauri::command]
+pub async fn auth_open_webauthn_window(
+    app: AppHandle,
+    server_url: String,
+    challenge_json: String,
+    header_text: String,
+    btn_text: String,
+    btn_return_text: String,
+    allow_insecure_http: Option<bool>,
+) -> Result<(), CoreError> {
+    let url_str = build_webauthn_connector_url(
+        &server_url,
+        &challenge_json,
+        &header_text,
+        &btn_text,
+        &btn_return_text,
+        allow_insecure_http.unwrap_or(false),
+    )?;
+    let parsed_url = Url::parse(&url_str)
+        .map_err(|e| CoreError::Validation(format!("构造 WebAuthn 连接页地址失败: {e}")))?;
+
+    if let Some(existing) = app.get_webview_window("webauthn-2fa") {
+        let _ = existing.destroy();
+    }
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let nav_completed = Arc::clone(&completed);
+    let nav_app = app.clone();
+
+    let win = WebviewWindowBuilder::new(&app, "webauthn-2fa", WebviewUrl::External(parsed_url))
+        .title("Keysmith WebAuthn")
+        .inner_size(520.0, 620.0)
+        .resizable(true)
+        .center()
+        .on_navigation(move |url| {
+            if let Some(res) = parse_webauthn_callback_url(url) {
+                if !nav_completed.swap(true, Ordering::SeqCst) {
+                    let payload = match res {
+                        Ok(token) => AuthWebauthnCallbackPayload {
+                            token: Some(token),
+                            error: None,
+                            cancelled: false,
+                        },
+                        Err(err) => AuthWebauthnCallbackPayload {
+                            token: None,
+                            error: Some(err),
+                            cancelled: false,
+                        },
+                    };
+                    let _ = nav_app.emit_to("main", EVENT_AUTH_WEBAUTHN_CALLBACK, payload);
+                    let app_close = nav_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(w) = app_close.get_webview_window("webauthn-2fa") {
+                            let _ = w.destroy();
+                        }
+                        show_main_window(&app_close);
+                    });
+                }
+                return false;
+            }
+            true
+        })
+        .build()
+        .map_err(|e| CoreError::Internal(format!("打开 WebAuthn 验证窗口失败: {e}")))?;
+
+    let evt_completed = completed;
+    let evt_app = app.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::Destroyed = event {
+            if !evt_completed.swap(true, Ordering::SeqCst) {
+                let _ = evt_app.emit_to(
+                    "main",
+                    EVENT_AUTH_WEBAUTHN_CALLBACK,
+                    AuthWebauthnCallbackPayload {
+                        token: None,
+                        error: None,
+                        cancelled: true,
+                    },
+                );
+                show_main_window(&evt_app);
+            }
+        }
+    });
+
+    activate_app_foreground(&app);
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn auth_open_webauthn_external(
+    app: AppHandle,
+    server_url: String,
+    challenge_json: String,
+    header_text: String,
+    btn_text: String,
+    btn_return_text: String,
+    allow_insecure_http: Option<bool>,
+) -> Result<(), CoreError> {
+    let url_str = build_webauthn_connector_url(
+        &server_url,
+        &challenge_json,
+        &header_text,
+        &btn_text,
+        &btn_return_text,
+        allow_insecure_http.unwrap_or(false),
+    )?;
+    app.opener()
+        .open_url(&url_str, None::<&str>)
+        .map_err(|e| CoreError::Internal(format!("无法拉起系统浏览器进行 WebAuthn 验证: {e}")))
 }
 
 #[tauri::command]
@@ -3147,5 +3406,60 @@ mod ssh_config_tests {
         assert!(write_export_file_bytes(bin_path.to_str().unwrap(), "%%%bad%%%", true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webauthn_connector_url_and_callback_parser_handle_bitwarden_protocol() {
+        let connector = build_webauthn_connector_url(
+            "https://vault.example.com/",
+            r#"{"challenge":"abc-123","rpId":"vault.example.com","allowCredentials":[]}"#,
+            "Security Key",
+            "Authenticate",
+            "Return to Keysmith",
+            false,
+        )
+        .unwrap();
+        let parsed = Url::parse(&connector).unwrap();
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("vault.example.com"));
+        assert_eq!(parsed.path(), "/webauthn-mobile-connector.html");
+        let params: std::collections::HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(params.get("v").map(String::as_str), Some("2"));
+        let raw_b64 = params.get("data").unwrap();
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&B64.decode(raw_b64).unwrap()).unwrap();
+        assert_eq!(decoded["mobile"], true);
+        assert_eq!(decoded["callbackUri"], "keysmith://webauthn-callback");
+        assert_eq!(decoded["btnText"], "Authenticate");
+        assert_eq!(decoded["btnReturnText"], "Return to Keysmith");
+
+        // Both keysmith:// and bitwarden:// callback URIs parse cleanly
+        let ok_ks = Url::parse(
+            "keysmith://webauthn-callback?data=%7B%22id%22%3A%22cred1%22%7D",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_webauthn_callback_url(&ok_ks),
+            Some(Ok(r#"{"id":"cred1"}"#.to_string()))
+        );
+
+        let ok_bw = Url::parse(
+            "bitwarden://webauthn-callback?data=%7B%22id%22%3A%22cred2%22%7D",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_webauthn_callback_url(&ok_bw),
+            Some(Ok(r#"{"id":"cred2"}"#.to_string()))
+        );
+
+        let err_cb = Url::parse("keysmith://webauthn-callback?error=User%20cancelled").unwrap();
+        assert_eq!(
+            parse_webauthn_callback_url(&err_cb),
+            Some(Err("User cancelled".to_string()))
+        );
+
+        let unrelated = Url::parse("https://vault.example.com/webauthn-mobile-connector.html").unwrap();
+        assert_eq!(parse_webauthn_callback_url(&unrelated), None);
     }
 }

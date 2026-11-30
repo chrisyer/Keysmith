@@ -163,16 +163,23 @@ export class KeysmithIpcError extends Error {
   code?: string;
   twoFactorRequired?: boolean;
   twoFactorProviders?: number[];
+  twoFactorMeta?: Record<string, unknown>;
 
   constructor(
     message: string,
-    extra?: { code?: string; twoFactorRequired?: boolean; twoFactorProviders?: number[] },
+    extra?: {
+      code?: string;
+      twoFactorRequired?: boolean;
+      twoFactorProviders?: number[];
+      twoFactorMeta?: Record<string, unknown>;
+    },
   ) {
     super(message);
     this.name = 'KeysmithIpcError';
     this.code = extra?.code;
     this.twoFactorRequired = extra?.twoFactorRequired;
     this.twoFactorProviders = extra?.twoFactorProviders;
+    this.twoFactorMeta = extra?.twoFactorMeta;
   }
 }
 
@@ -185,6 +192,12 @@ export type ServerCheckResult = {
 export type LargeTypePayload = {
   label: string;
   value: string;
+};
+
+export type AuthWebauthnCallbackPayload = {
+  token?: string | null;
+  error?: string | null;
+  cancelled?: boolean;
 };
 
 export type TauriEventMap = {
@@ -204,6 +217,7 @@ export type TauriEventMap = {
   'ui:sync_vault': unknown;
   'ui:window_shown': unknown;
   'ui:open_local_vault': { path: string };
+  'auth:webauthn_callback': AuthWebauthnCallbackPayload;
 };
 
 type EventListener<K extends keyof TauriEventMap> = (payload: TauriEventMap[K]) => void;
@@ -218,8 +232,41 @@ export interface KeysmithClient {
     email: string;
     masterPassword: string;
     twoFactorCode?: string;
+    twoFactorProvider?: number;
+    twoFactorRemember?: boolean;
     allowInsecureHttp?: boolean;
   }): Promise<SessionState>;
+  authSendEmailTwoFactor(params: {
+    serverUrl: string;
+    email: string;
+    masterPassword: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void>;
+  authRecoverTwoFactor(params: {
+    serverUrl: string;
+    email: string;
+    masterPassword: string;
+    recoveryCode: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void>;
+  authTwoFactorDeviceStatus(): Promise<boolean>;
+  authForgetTwoFactorDevice(): Promise<void>;
+  authOpenWebauthnWindow(params: {
+    serverUrl: string;
+    challengeJson: string;
+    headerText: string;
+    btnText: string;
+    btnReturnText: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void>;
+  authOpenWebauthnExternal(params: {
+    serverUrl: string;
+    challengeJson: string;
+    headerText: string;
+    btnText: string;
+    btnReturnText: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void>;
   authRegister(params: {
     serverUrl: string;
     email: string;
@@ -401,11 +448,13 @@ async function invokeCore<T>(cmd: string, args?: Record<string, unknown>): Promi
         message?: string;
         twoFactorRequired?: boolean;
         twoFactorProviders?: number[];
+        twoFactorMeta?: Record<string, unknown>;
       };
       throw new KeysmithIpcError(obj.message || 'Operation failed', {
         code: obj.code,
         twoFactorRequired: obj.twoFactorRequired,
         twoFactorProviders: obj.twoFactorProviders,
+        twoFactorMeta: obj.twoFactorMeta,
       });
     }
     throw new KeysmithIpcError(String(err));
@@ -451,6 +500,8 @@ class KeysmithTauriClient implements KeysmithClient {
     email: string;
     masterPassword: string;
     twoFactorCode?: string;
+    twoFactorProvider?: number;
+    twoFactorRemember?: boolean;
     allowInsecureHttp?: boolean;
   }): Promise<SessionState> {
     return invokeCore<SessionState>('auth_login', {
@@ -458,6 +509,82 @@ class KeysmithTauriClient implements KeysmithClient {
       email: params.email,
       masterPassword: params.masterPassword,
       twoFactorCode: params.twoFactorCode ?? null,
+      twoFactorProvider: params.twoFactorProvider ?? null,
+      twoFactorRemember: params.twoFactorRemember ?? false,
+      allowInsecureHttp: params.allowInsecureHttp ?? false,
+    });
+  }
+
+  authSendEmailTwoFactor(params: {
+    serverUrl: string;
+    email: string;
+    masterPassword: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void> {
+    return invokeCore<void>('auth_send_email_two_factor', {
+      serverUrl: params.serverUrl,
+      email: params.email,
+      masterPassword: params.masterPassword,
+      allowInsecureHttp: params.allowInsecureHttp ?? false,
+    });
+  }
+
+  authRecoverTwoFactor(params: {
+    serverUrl: string;
+    email: string;
+    masterPassword: string;
+    recoveryCode: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void> {
+    return invokeCore<void>('auth_recover_two_factor', {
+      serverUrl: params.serverUrl,
+      email: params.email,
+      masterPassword: params.masterPassword,
+      recoveryCode: params.recoveryCode,
+      allowInsecureHttp: params.allowInsecureHttp ?? false,
+    });
+  }
+
+  authTwoFactorDeviceStatus(): Promise<boolean> {
+    return invokeCore<boolean>('auth_two_factor_device_status');
+  }
+
+  authForgetTwoFactorDevice(): Promise<void> {
+    return invokeCore<void>('auth_forget_two_factor_device');
+  }
+
+  authOpenWebauthnWindow(params: {
+    serverUrl: string;
+    challengeJson: string;
+    headerText: string;
+    btnText: string;
+    btnReturnText: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void> {
+    return invokeCore<void>('auth_open_webauthn_window', {
+      serverUrl: params.serverUrl,
+      challengeJson: params.challengeJson,
+      headerText: params.headerText,
+      btnText: params.btnText,
+      btnReturnText: params.btnReturnText,
+      allowInsecureHttp: params.allowInsecureHttp ?? false,
+    });
+  }
+
+  authOpenWebauthnExternal(params: {
+    serverUrl: string;
+    challengeJson: string;
+    headerText: string;
+    btnText: string;
+    btnReturnText: string;
+    allowInsecureHttp?: boolean;
+  }): Promise<void> {
+    return invokeCore<void>('auth_open_webauthn_external', {
+      serverUrl: params.serverUrl,
+      challengeJson: params.challengeJson,
+      headerText: params.headerText,
+      btnText: params.btnText,
+      btnReturnText: params.btnReturnText,
       allowInsecureHttp: params.allowInsecureHttp ?? false,
     });
   }
@@ -1267,16 +1394,23 @@ class KeysmithPrototypeClient implements KeysmithClient {
     return { ok: valid, version: 'Vaultwarden 1.32.5 (Local)', disableUserRegistration: false };
   }
 
+  private demoRememberedTwoFactor = false;
+
   async authLogin(params: {
     serverUrl: string;
     email: string;
     masterPassword: string;
     twoFactorCode?: string;
+    twoFactorProvider?: number;
+    twoFactorRemember?: boolean;
     allowInsecureHttp?: boolean;
   }): Promise<SessionState> {
     await new Promise((r) => setTimeout(r, 320));
     if (!params.email.trim() || !params.masterPassword) {
       throw new Error('Please enter email and master password');
+    }
+    if (params.twoFactorRemember) {
+      this.demoRememberedTwoFactor = true;
     }
     this.demoMasterPassword = params.masterPassword;
     this.session = {
@@ -1289,6 +1423,31 @@ class KeysmithPrototypeClient implements KeysmithClient {
     };
     this.emit('session:state_changed', { status: 'Unlocked', reason: 'login' });
     return { ...this.session };
+  }
+
+  async authSendEmailTwoFactor(): Promise<void> {
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  async authRecoverTwoFactor(): Promise<void> {
+    await new Promise((r) => setTimeout(r, 240));
+    this.demoRememberedTwoFactor = false;
+  }
+
+  async authTwoFactorDeviceStatus(): Promise<boolean> {
+    return this.demoRememberedTwoFactor;
+  }
+
+  async authForgetTwoFactorDevice(): Promise<void> {
+    this.demoRememberedTwoFactor = false;
+  }
+
+  async authOpenWebauthnWindow(): Promise<void> {
+    throw new Error('WebAuthn connector requires desktop Tauri runtime');
+  }
+
+  async authOpenWebauthnExternal(): Promise<void> {
+    throw new Error('WebAuthn external browser requires desktop Tauri runtime');
   }
 
   async authRegister(params: {

@@ -4346,3 +4346,341 @@ fn derive_subtitle_never_exposes_plaintext_notes_on_secure_notes() {
     );
     assert!(!sub.contains("TOP_SECRET"));
 }
+
+#[tokio::test]
+async fn two_factor_providers_remember_device_email_yubikey_webauthn_and_recovery() {
+    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hend = pos + 4;
+                    header_end = Some(hend);
+                    let headers_str = String::from_utf8_lossy(&data[..hend]);
+                    for line in headers_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(hend) = header_end {
+                if data.len() >= hend + content_len {
+                    break;
+                }
+            }
+        }
+        let raw = String::from_utf8_lossy(&data).to_string();
+        let split_at = header_end.unwrap_or(raw.len());
+        (raw[..split_at].to_string(), raw[split_at..].to_string())
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let kdf = KdfConfig {
+        kdf: 0,
+        kdf_iterations: 5_000,
+        kdf_memory: None,
+        kdf_parallelism: None,
+    };
+    let mk = derive_master_key("TwoFactorPass#2026", "alice@example.com", &kdf).unwrap();
+    let smk = stretch_master_key(&mk).unwrap();
+    let usk = UserSymmetricKey::generate();
+    let protected_key = protect_user_symmetric_key(&usk, &smk).unwrap();
+    let (_, enc_priv) = keysmith_core::crypto::generate_rsa_keypair(&usk).unwrap();
+
+    #[derive(Clone, Debug)]
+    struct ServerLog {
+        device_ids: Vec<String>,
+        email_send_calls: usize,
+        recover_calls: usize,
+        recovered: bool,
+        reject_remember_token: bool,
+    }
+
+    let state = Arc::new(Mutex::new(ServerLog {
+        device_ids: Vec::new(),
+        email_send_calls: 0,
+        recover_calls: 0,
+        recovered: false,
+        reject_remember_token: false,
+    }));
+    let srv_state = Arc::clone(&state);
+    let srv_protected = protected_key.clone();
+    let srv_priv = enc_priv.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (head, body) = read_full_http_request(&mut sock).await;
+            let first_line = head.lines().next().unwrap_or("");
+
+            let (status, resp_body) = if first_line.starts_with("POST /identity/accounts/prelogin") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "kdf": 0,
+                        "kdfIterations": 5000
+                    })
+                    .to_string(),
+                )
+            } else if first_line.starts_with("POST /api/two-factor/send-email-login") {
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let mut g = srv_state.lock().unwrap();
+                g.email_send_calls += 1;
+                if let Some(d) = json.get("deviceIdentifier").and_then(|v| v.as_str()) {
+                    g.device_ids.push(d.to_string());
+                }
+                ("200 OK", "{}".to_string())
+            } else if first_line.starts_with("POST /api/accounts/recover-two-factor") {
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    json.get("recoveryCode").and_then(|v| v.as_str()),
+                    Some("RECOVER123456")
+                );
+                let mut g = srv_state.lock().unwrap();
+                g.recover_calls += 1;
+                g.recovered = true;
+                ("200 OK", "{}".to_string())
+            } else if first_line.starts_with("POST /identity/connect/token") {
+                let params: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+                    .into_owned()
+                    .collect();
+                if let Some(d) = params.get("deviceIdentifier") {
+                    srv_state.lock().unwrap().device_ids.push(d.clone());
+                }
+                let recovered = srv_state.lock().unwrap().recovered;
+                let reject_rem = srv_state.lock().unwrap().reject_remember_token;
+
+                let prov = params.get("twoFactorProvider").map(String::as_str);
+                let tok = params.get("twoFactorToken").map(String::as_str);
+                let rem = params.get("twoFactorRemember").map(String::as_str);
+
+                let allow_login = if recovered {
+                    true
+                } else {
+                    match (prov, tok) {
+                        (Some("0"), Some("654321")) => true,
+                        (Some("5"), Some("REM_TOKEN_ABC")) if !reject_rem => true,
+                        (Some("1"), Some("889900")) => true,
+                        (Some("3"), Some("ccccccyubikeyotp1234")) => true,
+                        (Some("7"), Some("{\"id\":\"webauthn-cred-1\"}")) => true,
+                        _ => false,
+                    }
+                };
+
+                if allow_login {
+                    let two_factor_token = if prov == Some("0") && rem == Some("1") {
+                        serde_json::json!("REM_TOKEN_ABC")
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "access_token": "acc-2fa-ok",
+                            "expires_in": 3600,
+                            "token_type": "Bearer",
+                            "refresh_token": "rt-2fa-ok",
+                            "TwoFactorToken": two_factor_token,
+                            "Key": srv_protected,
+                            "PrivateKey": srv_priv,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        serde_json::json!({
+                            "error": "invalid_grant",
+                            "error_description": "Two factor required.",
+                            "TwoFactorProviders": [0, 1, 3, 7],
+                            "TwoFactorProviders2": {
+                                "0": null,
+                                "1": { "Email": "a***@example.com" },
+                                "3": {},
+                                "7": {
+                                    "challenge": "chal-b64u",
+                                    "rpId": "vault.example.com",
+                                    "timeout": 60000,
+                                    "allowCredentials": [{ "type": "public-key", "id": "cred1" }]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else if first_line.starts_with("GET /api/sync") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "profile": {
+                            "id": "acc-alice-2fa",
+                            "email": "alice@example.com",
+                            "name": "Alice"
+                        },
+                        "folders": [],
+                        "collections": [],
+                        "ciphers": []
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let storage = Storage::open_in_memory().unwrap();
+    let core = AppCore::with_storage(
+        storage.clone(),
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+
+    // 1. Login without 2FA -> TWO_FACTOR_REQUIRED with providers & metadata (Email + WebAuthn)
+    let err = core
+        .auth_login_full(&base_url, "alice@example.com", "TwoFactorPass#2026", None, None, false, true)
+        .await
+        .unwrap_err();
+    match err {
+        keysmith_core::CoreError::Auth {
+            two_factor_required,
+            two_factor_providers,
+            two_factor_meta,
+            ..
+        } => {
+            assert!(two_factor_required);
+            assert_eq!(two_factor_providers, vec![0, 1, 3, 7]);
+            let meta = two_factor_meta.unwrap();
+            assert_eq!(meta["email"], "a***@example.com");
+            assert_eq!(meta["webauthn"]["rpId"], "vault.example.com");
+            assert_eq!(meta["webauthn"]["challenge"], "chal-b64u");
+        }
+        other => panic!("expected Auth error, got {other:?}"),
+    }
+
+    // 2. Login with TOTP + remember=true -> saves TwoFactorToken
+    core.auth_login_full(
+        &base_url,
+        "alice@example.com",
+        "TwoFactorPass#2026",
+        Some("654321"),
+        Some(0),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(core.auth_two_factor_device_status().unwrap());
+
+    // 3. Soft logout preserves TwoFactorToken; next login without 2FA auto-uses provider=5
+    core.auth_logout(false).await.unwrap();
+    core.auth_login_full(&base_url, "alice@example.com", "TwoFactorPass#2026", None, None, false, true)
+        .await
+        .unwrap();
+    assert!(core.auth_two_factor_device_status().unwrap());
+
+    // 4. Expired TwoFactorToken on server -> auto-purged locally and returns two_factor_required
+    core.auth_logout(false).await.unwrap();
+    state.lock().unwrap().reject_remember_token = true;
+    let err2 = core
+        .auth_login_full(&base_url, "alice@example.com", "TwoFactorPass#2026", None, None, false, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, keysmith_core::CoreError::Auth { two_factor_required: true, .. }));
+    assert!(storage.get_two_factor_token(&base_url, "alice@example.com").unwrap().is_none());
+
+    // 5. Email 2FA send + login with provider=1
+    core.auth_send_email_two_factor(&base_url, "alice@example.com", "TwoFactorPass#2026", true)
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().email_send_calls, 1);
+    core.auth_login_full(
+        &base_url,
+        "alice@example.com",
+        "TwoFactorPass#2026",
+        Some("889900"),
+        Some(1),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // 6. Forget device manually & clear-cache logout
+    core.auth_forget_two_factor_device().unwrap();
+    assert!(!core.auth_two_factor_device_status().unwrap());
+    core.auth_logout(true).await.unwrap();
+
+    // 7. YubiKey OTP (provider=3) and WebAuthn assertion token (provider=7)
+    core.auth_login_full(
+        &base_url,
+        "alice@example.com",
+        "TwoFactorPass#2026",
+        Some("ccccccyubikeyotp1234"),
+        Some(3),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    core.auth_logout(true).await.unwrap();
+
+    core.auth_login_full(
+        &base_url,
+        "alice@example.com",
+        "TwoFactorPass#2026",
+        Some(r#"{"id":"webauthn-cred-1"}"#),
+        Some(7),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    core.auth_logout(true).await.unwrap();
+
+    // 8. Recovery code disables 2FA -> subsequent login succeeds without code
+    core.auth_recover_two_factor(
+        &base_url,
+        "alice@example.com",
+        "TwoFactorPass#2026",
+        "RECOVER 123456",
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.lock().unwrap().recover_calls, 1);
+    core.auth_login_full(&base_url, "alice@example.com", "TwoFactorPass#2026", None, None, false, true)
+        .await
+        .unwrap();
+
+    // 9. Verify every request reused one identical stable device_identifier
+    let ids = state.lock().unwrap().device_ids.clone();
+    assert!(ids.len() >= 8);
+    assert!(ids.windows(2).all(|w| w[0] == w[1]), "device_identifier must stay constant: {ids:?}");
+
+    server_task.abort();
+}

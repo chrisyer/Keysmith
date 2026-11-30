@@ -33,6 +33,8 @@ interface SessionStore extends SessionState {
     email: string;
     masterPassword: string;
     twoFactorCode?: string;
+    twoFactorProvider?: number;
+    twoFactorRemember?: boolean;
     allowInsecureHttp?: boolean;
   }) => Promise<void>;
   register: (params: {

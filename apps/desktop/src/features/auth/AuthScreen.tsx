@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  ExternalLink,
   Eye,
   EyeOff,
   FileKey2,
@@ -16,6 +17,7 @@ import {
   HardDrive,
   KeyRound,
   Loader2,
+  Mail,
   Plus,
   Server,
   ShieldCheck,
@@ -169,6 +171,16 @@ export function AuthScreen() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [twoFactorVisible, setTwoFactorVisible] = useState(false);
   const [twoFactorCode, setTwoFactorCode] = useState('');
+  const [twoFactorProviders, setTwoFactorProviders] = useState<number[]>([0]);
+  const [twoFactorMeta, setTwoFactorMeta] = useState<Record<string, unknown> | null>(null);
+  const [selected2faProvider, setSelected2faProvider] = useState<number>(0);
+  const [twoFactorRemember, setTwoFactorRemember] = useState(false);
+  const [recoveryMode, setRecoveryMode] = useState(false);
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [emailCooldownSecs, setEmailCooldownSecs] = useState(0);
+  const [emailSending, setEmailSending] = useState(false);
+  const [emailSentOnce, setEmailSentOnce] = useState(false);
+  const [webauthnBusy, setWebauthnBusy] = useState(false);
   const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -377,6 +389,115 @@ export function AuthScreen() {
     }
   };
 
+  const handleSendEmailTwoFactor = useCallback(async () => {
+    if (emailSending || emailCooldownSecs > 0) return;
+    setError(null);
+    setEmailSending(true);
+    try {
+      await tauriClient.authSendEmailTwoFactor({
+        serverUrl,
+        email,
+        masterPassword,
+        allowInsecureHttp,
+      });
+      setEmailSentOnce(true);
+      setEmailCooldownSecs(60);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to send verification code');
+    } finally {
+      setEmailSending(false);
+    }
+  }, [allowInsecureHttp, email, emailCooldownSecs, emailSending, masterPassword, serverUrl]);
+
+  const handleOpenWebauthn = useCallback(
+    async (useExternal: boolean) => {
+      const challengeObj = twoFactorMeta?.webauthn;
+      if (!challengeObj || typeof challengeObj !== 'object') {
+        setError(dict.auth.twoFactorUnsupportedNotice);
+        return;
+      }
+      setError(null);
+      setWebauthnBusy(true);
+      const challengeJson = JSON.stringify(challengeObj);
+      const payload = {
+        serverUrl,
+        challengeJson,
+        headerText: dict.auth.twoFactorMethodWebauthn,
+        btnText: dict.auth.twoFactorWebauthnBtn,
+        btnReturnText: dict.auth.twoFactorWebauthnReturnBtn,
+        allowInsecureHttp,
+      };
+      try {
+        if (useExternal) {
+          await tauriClient.authOpenWebauthnExternal(payload);
+        } else {
+          await tauriClient.authOpenWebauthnWindow(payload);
+        }
+      } catch (err) {
+        setWebauthnBusy(false);
+        setError(err instanceof Error ? err.message : 'WebAuthn failed');
+      }
+    },
+    [allowInsecureHttp, dict.auth, serverUrl, twoFactorMeta],
+  );
+
+  useEffect(() => {
+    if (emailCooldownSecs <= 0) return;
+    const t = setInterval(() => {
+      setEmailCooldownSecs((s) => (s > 1 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [emailCooldownSecs]);
+
+  const latestCloudCredsRef = useRef({
+    serverUrl,
+    email,
+    masterPassword,
+    twoFactorRemember,
+    allowInsecureHttp,
+  });
+  latestCloudCredsRef.current = {
+    serverUrl,
+    email,
+    masterPassword,
+    twoFactorRemember,
+    allowInsecureHttp,
+  };
+
+  useEffect(() => {
+    const unsub = tauriClient.onEvent('auth:webauthn_callback', (payload) => {
+      setWebauthnBusy(false);
+      if (payload.cancelled) return;
+      if (payload.error) {
+        setError(payload.error);
+        return;
+      }
+      const token = payload.token?.trim();
+      if (!token) return;
+      const creds = latestCloudCredsRef.current;
+      if (!creds.serverUrl || !creds.email || !creds.masterPassword) return;
+      setLoading(true);
+      setError(null);
+      void login({
+        serverUrl: creds.serverUrl,
+        email: creds.email,
+        masterPassword: creds.masterPassword,
+        twoFactorCode: token,
+        twoFactorProvider: 7,
+        twoFactorRemember: creds.twoFactorRemember,
+        allowInsecureHttp: creds.allowInsecureHttp,
+      })
+        .then(() => refreshAll(getFilter()))
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : 'WebAuthn authentication failed');
+        })
+        .finally(() => {
+          setLoading(false);
+        });
+    });
+    return unsub;
+  }, [getFilter, login, refreshAll]);
+
   const handleCloudSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -394,18 +515,44 @@ export function AuthScreen() {
         return;
       }
     }
+    if (tab === 'login' && twoFactorVisible && !recoveryMode && selected2faProvider === 7) {
+      await handleOpenWebauthn(false);
+      return;
+    }
     setLoading(true);
     try {
       const cfg = await tauriClient.authPrelogin(serverUrl, email, allowInsecureHttp);
       setWeakKdfMessage(evaluateWeakKdf(cfg));
       if (tab === 'login') {
-        await login({
-          serverUrl,
-          email,
-          masterPassword,
-          twoFactorCode: twoFactorCode.trim() || undefined,
-          allowInsecureHttp,
-        });
+        if (twoFactorVisible && recoveryMode) {
+          await tauriClient.authRecoverTwoFactor({
+            serverUrl,
+            email,
+            masterPassword,
+            recoveryCode,
+            allowInsecureHttp,
+          });
+          setRecoveryMode(false);
+          setRecoveryCode('');
+          setTwoFactorCode('');
+          setTwoFactorVisible(false);
+          await login({
+            serverUrl,
+            email,
+            masterPassword,
+            allowInsecureHttp,
+          });
+        } else {
+          await login({
+            serverUrl,
+            email,
+            masterPassword,
+            twoFactorCode: twoFactorCode.trim() || undefined,
+            twoFactorProvider: twoFactorVisible ? selected2faProvider : undefined,
+            twoFactorRemember: twoFactorVisible ? twoFactorRemember : false,
+            allowInsecureHttp,
+          });
+        }
       } else {
         await register({
           serverUrl,
@@ -418,9 +565,33 @@ export function AuthScreen() {
       await refreshAll(getFilter());
     } catch (err) {
       if (err instanceof KeysmithIpcError && err.twoFactorRequired) {
+        const rawProviders = err.twoFactorProviders?.length ? err.twoFactorProviders : [0];
+        const uniqueProviders = Array.from(new Set(rawProviders));
+        const preferred =
+          [0, 7, 3, 1].find((p) => uniqueProviders.includes(p)) ?? uniqueProviders[0];
+        setTwoFactorProviders(uniqueProviders);
+        setTwoFactorMeta(err.twoFactorMeta ?? null);
+        setSelected2faProvider(preferred);
+        setRecoveryMode(false);
         setTwoFactorVisible(true);
+        setError(null);
+        if (uniqueProviders.length === 1 && preferred === 1 && inTauri) {
+          void tauriClient
+            .authSendEmailTwoFactor({
+              serverUrl,
+              email,
+              masterPassword,
+              allowInsecureHttp,
+            })
+            .then(() => {
+              setEmailSentOnce(true);
+              setEmailCooldownSecs(60);
+            })
+            .catch(() => {});
+        }
+      } else {
+        setError(err instanceof Error ? err.message : 'Authentication failed');
       }
-      setError(err instanceof Error ? err.message : 'Authentication failed');
     } finally {
       setLoading(false);
     }
@@ -1984,7 +2155,12 @@ export function AuthScreen() {
                   {tab === 'login' && !twoFactorVisible && (
                     <button
                       type="button"
-                      onClick={() => setTwoFactorVisible(true)}
+                      onClick={() => {
+                        setTwoFactorProviders([0, 3, 1]);
+                        setSelected2faProvider(0);
+                        setRecoveryMode(false);
+                        setTwoFactorVisible(true);
+                      }}
                       className="text-xs text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
                     >
                       {dict.auth.use2fa}
@@ -2049,26 +2225,208 @@ export function AuthScreen() {
                 )}
               </div>
 
-              {tab === 'login' && twoFactorVisible && (
-                <div>
-                  <label htmlFor="auth-2fa" className="block text-[13px] font-medium text-[var(--text-secondary)] mb-1">
-                    {dict.auth.twoFactorCode}
-                  </label>
-                  <div className="relative flex items-center">
-                    <KeyRound size={14} className="absolute left-3 text-[var(--text-muted)]" />
-                    <input
-                      id="auth-2fa"
-                      type="text"
-                      inputMode="numeric"
-                      value={twoFactorCode}
-                      onChange={(e) => setTwoFactorCode(e.target.value)}
-                      autoComplete="one-time-code"
-                      placeholder="123456"
-                      className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-                    />
+              {tab === 'login' && twoFactorVisible && (() => {
+                const providerLabel = (p: number) => {
+                  switch (p) {
+                    case 0:
+                      return dict.auth.twoFactorMethodTotp;
+                    case 1:
+                      return dict.auth.twoFactorMethodEmail;
+                    case 3:
+                      return dict.auth.twoFactorMethodYubikey;
+                    case 7:
+                      return dict.auth.twoFactorMethodWebauthn;
+                    case 2:
+                    case 6:
+                      return dict.auth.twoFactorMethodDuo;
+                    default:
+                      return `#${p}`;
+                  }
+                };
+                const maskedEmail =
+                  typeof twoFactorMeta?.email === 'string' ? twoFactorMeta.email : null;
+                const webauthnAvailable = Boolean(
+                  twoFactorMeta?.webauthn && typeof twoFactorMeta.webauthn === 'object',
+                );
+                const visibleMethods = twoFactorProviders.filter((p) =>
+                  [0, 1, 3, 7, 2, 6].includes(p),
+                );
+
+                return (
+                  <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        {recoveryMode
+                          ? dict.auth.twoFactorRecoveryCodeLabel
+                          : dict.auth.twoFactorCode}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoveryMode((v) => !v);
+                          setError(null);
+                        }}
+                        className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      >
+                        {recoveryMode
+                          ? dict.auth.twoFactorBackToCodeBtn
+                          : dict.auth.twoFactorUseRecoveryBtn}
+                      </button>
+                    </div>
+
+                    {!recoveryMode && visibleMethods.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {visibleMethods.map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => {
+                              setSelected2faProvider(p);
+                              setTwoFactorCode('');
+                              setError(null);
+                            }}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                              selected2faProvider === p
+                                ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/40'
+                                : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            {providerLabel(p)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {recoveryMode ? (
+                      <>
+                        <div className="relative flex items-center">
+                          <KeyRound size={14} className="absolute left-3 text-[var(--text-muted)]" />
+                          <input
+                            id="auth-2fa-recovery"
+                            type="text"
+                            required
+                            value={recoveryCode}
+                            onChange={(e) => setRecoveryCode(e.target.value)}
+                            autoComplete="off"
+                            spellCheck={false}
+                            placeholder={dict.auth.twoFactorRecoveryCodePlaceholder}
+                            className="w-full pl-9 pr-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                          />
+                        </div>
+                        <p className="text-[11px] text-[var(--status-warning)] leading-relaxed">
+                          {dict.auth.twoFactorRecoveryWarn}
+                        </p>
+                      </>
+                    ) : selected2faProvider === 7 ? (
+                      <div className="flex flex-col gap-2">
+                        <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                          {dict.auth.twoFactorWebauthnHint}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={webauthnBusy || loading || !webauthnAvailable}
+                          onClick={() => void handleOpenWebauthn(false)}
+                          className="w-full py-2 px-3 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-semibold text-[var(--text-primary)] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-55"
+                        >
+                          {webauthnBusy ? (
+                            <Loader2 size={14} className="animate-spin" />
+                          ) : (
+                            <Fingerprint size={14} className="text-[var(--accent-primary)]" />
+                          )}
+                          <span>
+                            {webauthnBusy
+                              ? dict.auth.twoFactorWebauthnBusy
+                              : dict.auth.twoFactorWebauthnBtn}
+                          </span>
+                        </button>
+                        {webauthnAvailable && (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => void handleOpenWebauthn(true)}
+                            className="inline-flex items-center justify-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
+                          >
+                            <ExternalLink size={11} />
+                            <span>{dict.auth.twoFactorWebauthnExternalBtn}</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : selected2faProvider === 2 || selected2faProvider === 6 ? (
+                      <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                        {dict.auth.twoFactorUnsupportedNotice}
+                      </p>
+                    ) : (
+                      <>
+                        {selected2faProvider === 1 && (
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-[var(--text-secondary)] flex items-center gap-1 min-w-0 truncate">
+                              <Mail size={12} className="shrink-0 text-[var(--accent-primary)]" />
+                              <span className="truncate">
+                                {emailSentOnce
+                                  ? dict.auth.twoFactorEmailSentHint
+                                  : maskedEmail
+                                    ? fmt(dict.auth.twoFactorEmailMaskedHint, { email: maskedEmail })
+                                    : dict.auth.twoFactorMethodEmail}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              disabled={emailSending || emailCooldownSecs > 0}
+                              onClick={() => void handleSendEmailTwoFactor()}
+                              className="px-2 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--accent-primary)] disabled:opacity-50 cursor-pointer shrink-0 whitespace-nowrap"
+                            >
+                              {emailCooldownSecs > 0
+                                ? fmt(dict.auth.twoFactorResendEmailBtn, { secs: emailCooldownSecs })
+                                : dict.auth.twoFactorSendEmailBtn}
+                            </button>
+                          </div>
+                        )}
+                        {selected2faProvider === 3 && (
+                          <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                            {dict.auth.twoFactorYubikeyHint}
+                          </p>
+                        )}
+                        <div className="relative flex items-center">
+                          <KeyRound size={14} className="absolute left-3 text-[var(--text-muted)]" />
+                          <input
+                            id="auth-2fa"
+                            type="text"
+                            inputMode={selected2faProvider === 3 ? 'text' : 'numeric'}
+                            value={twoFactorCode}
+                            onChange={(e) => setTwoFactorCode(e.target.value)}
+                            autoComplete="one-time-code"
+                            placeholder={
+                              selected2faProvider === 3
+                                ? dict.auth.twoFactorYubikeyPlaceholder
+                                : '123456'
+                            }
+                            className="w-full pl-9 pr-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {!recoveryMode && (
+                      <label className="flex items-start gap-2 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={twoFactorRemember}
+                          onChange={(e) => setTwoFactorRemember(e.target.checked)}
+                          className="ks-checkbox mt-0.5 shrink-0"
+                        />
+                        <span className="leading-snug">
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {dict.auth.twoFactorRememberLabel}
+                          </span>
+                          <span className="block text-[10.5px] text-[var(--text-muted)]">
+                            {dict.auth.twoFactorRememberHint}
+                          </span>
+                        </span>
+                      </label>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {tab === 'register' && (
                 <div>
@@ -2113,7 +2471,11 @@ export function AuthScreen() {
                   className="flex-1 py-2.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-[13.5px] font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {loading && <Loader2 size={15} className="animate-spin" />}
-                  {tab === 'login' ? dict.auth.signInBtn : dict.auth.registerBtn}
+                  {tab === 'login'
+                    ? twoFactorVisible && recoveryMode
+                      ? dict.auth.twoFactorRecoverAndSignInBtn
+                      : dict.auth.signInBtn
+                    : dict.auth.registerBtn}
                 </button>
               </div>
 

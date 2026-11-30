@@ -523,15 +523,78 @@ impl AppCore {
         two_factor_code: Option<&str>,
         allow_insecure_http: bool,
     ) -> Result<SessionState, CoreError> {
+        self.auth_login_full(
+            server_url,
+            email,
+            master_password,
+            two_factor_code,
+            None,
+            false,
+            allow_insecure_http,
+        )
+        .await
+    }
+
+    pub async fn auth_login_full(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password: &str,
+        two_factor_code: Option<&str>,
+        two_factor_provider: Option<u8>,
+        two_factor_remember: bool,
+        allow_insecure_http: bool,
+    ) -> Result<SessionState, CoreError> {
         self.cloud
-            .auth_login_with_policy(
+            .auth_login_full(
                 server_url,
                 email,
                 master_password,
                 two_factor_code,
+                two_factor_provider,
+                two_factor_remember,
                 allow_insecure_http,
             )
             .await
+    }
+
+    pub async fn auth_send_email_two_factor(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), CoreError> {
+        self.cloud
+            .auth_send_email_two_factor(server_url, email, master_password, allow_insecure_http)
+            .await
+    }
+
+    pub async fn auth_recover_two_factor(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password: &str,
+        recovery_code: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), CoreError> {
+        self.cloud
+            .auth_recover_two_factor(
+                server_url,
+                email,
+                master_password,
+                recovery_code,
+                allow_insecure_http,
+            )
+            .await
+    }
+
+    pub fn auth_two_factor_device_status(&self) -> Result<bool, CoreError> {
+        self.cloud.auth_two_factor_device_status()
+    }
+
+    pub fn auth_forget_two_factor_device(&self) -> Result<(), CoreError> {
+        self.cloud.auth_forget_two_factor_device()
     }
 
     pub async fn auth_register(

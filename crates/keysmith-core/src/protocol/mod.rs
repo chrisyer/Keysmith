@@ -64,6 +64,23 @@ impl From<PreloginResponse> for KdfConfig {
     }
 }
 
+pub mod two_factor_provider {
+    pub const AUTHENTICATOR: u8 = 0;
+    pub const EMAIL: u8 = 1;
+    pub const DUO: u8 = 2;
+    pub const YUBIKEY: u8 = 3;
+    pub const REMEMBER: u8 = 5;
+    pub const ORGANIZATION_DUO: u8 = 6;
+    pub const WEBAUTHN: u8 = 7;
+}
+
+#[derive(Debug, Clone)]
+pub struct TwoFactorSubmission {
+    pub provider: u8,
+    pub token: String,
+    pub remember: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
@@ -71,6 +88,8 @@ pub struct TokenResponse {
     pub token_type: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
+    #[serde(default, alias = "TwoFactorToken", alias = "twoFactorToken")]
+    pub two_factor_token: Option<String>,
     #[serde(default, alias = "Key", alias = "key")]
     pub key: Option<String>,
     #[serde(default, alias = "PrivateKey", alias = "privateKey")]
@@ -1276,14 +1295,14 @@ impl VaultwardenClient {
         email: &str,
         master_password_hash: &str,
         device_identifier: &str,
-        two_factor_code: Option<&str>,
+        two_factor: Option<&TwoFactorSubmission>,
     ) -> Result<TokenResponse, CoreError> {
         self.login_password_with_policy(
             server_url,
             email,
             master_password_hash,
             device_identifier,
-            two_factor_code,
+            two_factor,
             false,
         )
         .await
@@ -1295,7 +1314,7 @@ impl VaultwardenClient {
         email: &str,
         master_password_hash: &str,
         device_identifier: &str,
-        two_factor_code: Option<&str>,
+        two_factor: Option<&TwoFactorSubmission>,
         allow_insecure_http: bool,
     ) -> Result<TokenResponse, CoreError> {
         let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
@@ -1313,12 +1332,15 @@ impl VaultwardenClient {
             ("deviceName", "Keysmith".to_string()),
         ];
 
-        if let Some(code) = two_factor_code {
-            let clean = code.trim();
+        if let Some(tf) = two_factor {
+            let clean = tf.token.trim();
             if !clean.is_empty() {
-                form.push(("twoFactorProvider", "0".to_string()));
+                form.push(("twoFactorProvider", tf.provider.to_string()));
                 form.push(("twoFactorToken", clean.to_string()));
-                form.push(("twoFactorRemember", "0".to_string()));
+                form.push((
+                    "twoFactorRemember",
+                    if tf.remember { "1" } else { "0" }.to_string(),
+                ));
             }
         }
 
@@ -1340,6 +1362,7 @@ impl VaultwardenClient {
         if !status.is_success() {
             if let Ok(json) = serde_json::from_str::<Value>(&text) {
                 let providers = extract_two_factor_providers(&json);
+                let meta = extract_two_factor_meta(&json);
                 if !providers.is_empty()
                     || json
                         .get("error_description")
@@ -1347,9 +1370,10 @@ impl VaultwardenClient {
                         .map(|s| s.to_lowercase().contains("two factor"))
                         .unwrap_or(false)
                 {
-                    return Err(CoreError::two_factor_required(
-                        "需要双重验证（2FA），请输入验证码",
+                    return Err(CoreError::two_factor_required_with_meta(
+                        "需要双重验证（2FA），请完成验证",
                         providers,
+                        meta,
                     ));
                 }
                 let msg = json
@@ -1366,6 +1390,75 @@ impl VaultwardenClient {
 
         serde_json::from_str(&text)
             .map_err(|e| CoreError::Network(format!("解析 Token 响应失败: {e}")))
+    }
+
+    pub async fn send_email_two_factor_login(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password_hash: &str,
+        device_identifier: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), CoreError> {
+        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let normalized = normalize_email(email);
+        let resp = self
+            .http
+            .post(format!("{base}/api/two-factor/send-email-login"))
+            .json(&serde_json::json!({
+                "email": normalized,
+                "masterPasswordHash": master_password_hash,
+                "deviceIdentifier": device_identifier,
+            }))
+            .send()
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::map_http_status_err(
+                status,
+                "发送邮箱 2FA 验证码失败",
+                &text,
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn recover_two_factor(
+        &self,
+        server_url: &str,
+        email: &str,
+        master_password_hash: &str,
+        recovery_code: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), CoreError> {
+        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let normalized = normalize_email(email);
+        let clean_code: String = recovery_code.chars().filter(|c| !c.is_whitespace()).collect();
+        let resp = self
+            .http
+            .post(format!("{base}/api/accounts/recover-two-factor"))
+            .json(&serde_json::json!({
+                "email": normalized,
+                "masterPasswordHash": master_password_hash,
+                "recoveryCode": clean_code,
+            }))
+            .send()
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let summary = Self::summarize_http_error_body(&text);
+            let msg = if summary.is_empty() {
+                format!("恢复码验证失败 ({status})")
+            } else {
+                summary
+            };
+            return Err(CoreError::auth(msg));
+        }
+        Ok(())
     }
 
     pub async fn refresh_token(
@@ -2230,6 +2323,43 @@ fn extract_two_factor_providers(json: &Value) -> Vec<u8> {
         }
     }
     providers
+}
+
+fn extract_two_factor_meta(json: &Value) -> Option<Value> {
+    let providers2 = json
+        .get("TwoFactorProviders2")
+        .or_else(|| json.get("twoFactorProviders2"))
+        .and_then(|v| v.as_object())?;
+
+    let mut out = Map::new();
+
+    if let Some(email_obj) = providers2.get("1") {
+        let masked_email = email_obj
+            .get("Email")
+            .or_else(|| email_obj.get("email"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(email) = masked_email {
+            out.insert("email".to_string(), Value::String(email.to_string()));
+        }
+    }
+
+    if let Some(webauthn_val) = providers2.get("7") {
+        if !webauthn_val.is_null() {
+            out.insert("webauthn".to_string(), webauthn_val.clone());
+        }
+    }
+
+    if providers2.contains_key("2") || providers2.contains_key("6") {
+        out.insert("duoAvailable".to_string(), Value::Bool(true));
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
 }
 
 #[cfg(test)]

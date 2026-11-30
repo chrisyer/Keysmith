@@ -227,6 +227,8 @@ export function SettingsModal() {
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [confirmRemoveLocalId, setConfirmRemoveLocalId] = useState<string | null>(null);
   const [emergencyBusy, setEmergencyBusy] = useState(false);
+  const [twoFactorDeviceRemembered, setTwoFactorDeviceRemembered] = useState(false);
+  const [forgetting2faDevice, setForgetting2faDevice] = useState(false);
 
   const [maskedProvider, setMaskedProvider] = useState<MaskedEmailProvider>('catch_all');
   const [maskedDomain, setMaskedDomain] = useState('');
@@ -260,6 +262,25 @@ export function SettingsModal() {
       active = false;
     };
   }, [open, tab]);
+
+  useEffect(() => {
+    if (!open || tab !== 'sync' || localMode) {
+      if (!open || localMode) setTwoFactorDeviceRemembered(false);
+      return;
+    }
+    let active = true;
+    void tauriClient
+      .authTwoFactorDeviceStatus()
+      .then((remembered) => {
+        if (active) setTwoFactorDeviceRemembered(remembered);
+      })
+      .catch(() => {
+        if (active) setTwoFactorDeviceRemembered(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, tab, localMode, email, serverUrl]);
 
   useEffect(() => {
     setProfileNameDraft(displayName);
@@ -3598,6 +3619,46 @@ export function SettingsModal() {
                         </div>
                       ) : null}
                     </div>
+
+                    {twoFactorDeviceRemembered && (
+                      <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[var(--text-primary)]">
+                            {dict.settings.twoFactorRememberedTitle}
+                          </div>
+                          <div className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                            {dict.settings.twoFactorRememberedDesc}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={forgetting2faDevice}
+                          onClick={async () => {
+                            setForgetting2faDevice(true);
+                            try {
+                              await tauriClient.authForgetTwoFactorDevice();
+                              setTwoFactorDeviceRemembered(false);
+                              showToast({
+                                label: dict.settings.twoFactorRememberedTitle,
+                                text: dict.settings.twoFactorDeviceForgottenToast,
+                                kind: 'info',
+                              });
+                            } catch (err) {
+                              showToast({
+                                label: dict.settings.twoFactorRememberedTitle,
+                                text: err instanceof Error ? err.message : String(err),
+                                kind: 'warning',
+                              });
+                            } finally {
+                              setForgetting2faDevice(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] disabled:opacity-50 cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          {dict.settings.twoFactorForgetDeviceBtn}
+                        </button>
+                      </div>
+                    )}
 
                     <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3">
                       <div className="min-w-0">

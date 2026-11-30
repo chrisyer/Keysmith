@@ -16,6 +16,7 @@ pub const EVENT_UI_FOCUS_SEARCH: &str = "ui:focus_search";
 pub const EVENT_UI_SYNC_VAULT: &str = "ui:sync_vault";
 pub const EVENT_UI_WINDOW_SHOWN: &str = "ui:window_shown";
 pub const EVENT_UI_OPEN_LOCAL_VAULT: &str = "ui:open_local_vault";
+pub const EVENT_AUTH_WEBAUTHN_CALLBACK: &str = "auth:webauthn_callback";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,4 +71,12 @@ pub struct UiOpenAboutPayload {
 #[serde(rename_all = "camelCase")]
 pub struct UiOpenLocalVaultPayload {
     pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthWebauthnCallbackPayload {
+    pub token: Option<String>,
+    pub error: Option<String>,
+    pub cancelled: bool,
 }

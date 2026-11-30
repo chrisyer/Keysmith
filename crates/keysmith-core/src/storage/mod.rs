@@ -496,6 +496,14 @@ impl Storage {
                 auto_lock_minutes INTEGER,
                 clipboard_clear_seconds INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS two_factor_tokens (
+                server_url TEXT NOT NULL,
+                email TEXT NOT NULL,
+                token TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (server_url, email)
+            );
             "#,
         )
         .map_err(|e| CoreError::Storage(format!("执行数据库迁移失败: {e}")))?;
@@ -1513,6 +1521,123 @@ impl Storage {
             .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
         conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])
             .map_err(|e| CoreError::Storage(format!("删除应用设置失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn get_or_create_device_identifier(&self) -> Result<String, CoreError> {
+        let existing_setting = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+            let from_settings: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = 'device_identifier'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if let Some(id) = from_settings.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                return Ok(id);
+            }
+            let from_accounts: Option<String> = conn
+                .query_row(
+                    "SELECT device_identifier FROM accounts WHERE TRIM(device_identifier) != '' ORDER BY is_active DESC, rowid DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            from_accounts.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let device_id = existing_setting.unwrap_or_else(new_device_identifier);
+        self.set_app_setting("device_identifier", &device_id)?;
+        Ok(device_id)
+    }
+
+    fn normalize_two_factor_key(server_url: &str, email: &str) -> (String, String) {
+        let url = server_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let mail = email.trim().to_ascii_lowercase();
+        (url, mail)
+    }
+
+    pub fn get_two_factor_token(
+        &self,
+        server_url: &str,
+        email: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let (norm_url, norm_email) = Self::normalize_two_factor_key(server_url, email);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        let token: Option<String> = conn
+            .query_row(
+                "SELECT token FROM two_factor_tokens WHERE server_url = ?1 AND email = ?2",
+                params![norm_url, norm_email],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+
+    pub fn has_two_factor_token(
+        &self,
+        server_url: &str,
+        email: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self.get_two_factor_token(server_url, email)?.is_some())
+    }
+
+    pub fn upsert_two_factor_token(
+        &self,
+        server_url: &str,
+        email: &str,
+        token: &str,
+    ) -> Result<(), CoreError> {
+        let trimmed_tok = token.trim();
+        if trimmed_tok.is_empty() {
+            return Ok(());
+        }
+        let (norm_url, norm_email) = Self::normalize_two_factor_key(server_url, email);
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO two_factor_tokens (server_url, email, token, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(server_url, email) DO UPDATE SET
+                token = excluded.token,
+                updated_at = excluded.updated_at
+            "#,
+            params![norm_url, norm_email, trimmed_tok, now],
+        )
+        .map_err(|e| CoreError::Storage(format!("保存设备 2FA 令牌失败: {e}")))?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    pub fn delete_two_factor_token(
+        &self,
+        server_url: &str,
+        email: &str,
+    ) -> Result<(), CoreError> {
+        let (norm_url, norm_email) = Self::normalize_two_factor_key(server_url, email);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.execute(
+            "DELETE FROM two_factor_tokens WHERE server_url = ?1 AND email = ?2",
+            params![norm_url, norm_email],
+        )
+        .map_err(|e| CoreError::Storage(format!("删除设备 2FA 令牌失败: {e}")))?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(())
     }
 
