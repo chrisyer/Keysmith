@@ -62,15 +62,15 @@ pub fn build_hub_url_with_policy(
     connection_token: Option<&str>,
     allow_insecure_http: bool,
 ) -> Result<String, CoreError> {
-    let base = VaultwardenClient::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
-    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+    let ep = VaultwardenClient::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
+    let ws_base = if let Some(rest) = ep.notifications_url.strip_prefix("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
+    } else if let Some(rest) = ep.notifications_url.strip_prefix("http://") {
         format!("ws://{rest}")
     } else {
         return Err(CoreError::Validation("无效的服务器协议".to_string()));
     };
-    let mut url = format!("{ws_base}/notifications/hub");
+    let mut url = format!("{ws_base}/hub");
     if let Some(conn_tok) = connection_token.map(str::trim).filter(|s| !s.is_empty()) {
         let encoded_id: String =
             url::form_urlencoded::byte_serialize(conn_tok.as_bytes()).collect();
@@ -451,13 +451,13 @@ async fn negotiate_connection_token(
     access_token: &str,
     allow_insecure_http: bool,
 ) -> Result<Option<String>, CoreError> {
-    let base = VaultwardenClient::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+    let ep = VaultwardenClient::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let Ok(resp) = http
-        .post(format!("{base}/notifications/hub/negotiate?negotiateVersion=1"))
+        .post(format!("{}/hub/negotiate?negotiateVersion=1", ep.notifications_url))
         .bearer_auth(access_token)
         .send()
         .await
@@ -720,6 +720,23 @@ mod tests {
                 },
                 SignalREvent::Disconnected(Some("服务端主动关闭 SignalR 连接".to_string())),
             ]
+        );
+    }
+
+    #[test]
+    fn build_hub_url_handles_bitwarden_cloud_and_self_hosted() {
+        assert_eq!(
+            build_hub_url_with_policy("https://vault.bitwarden.com", "tok", Some("conn-1"), false)
+                .unwrap(),
+            "wss://notifications.bitwarden.com/hub?id=conn-1"
+        );
+        assert_eq!(
+            build_hub_url_with_policy("https://bitwarden.eu", "tok", None, false).unwrap(),
+            "wss://notifications.bitwarden.eu/hub"
+        );
+        assert_eq!(
+            build_hub_url_with_policy("https://vault.example.com/", "tok", None, false).unwrap(),
+            "wss://vault.example.com/notifications/hub"
         );
     }
 }

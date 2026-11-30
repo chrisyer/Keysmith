@@ -3,6 +3,7 @@ mod cloud_backend;
 mod local_backend;
 mod working_set;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -11,7 +12,10 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
-use crate::crypto::KdfConfig;
+use crate::crypto::{
+    unwrap_key_with_pin, validate_pin, wrap_key_with_pin, KdfConfig, PinEnvelope,
+    UserSymmetricKey, PIN_MAX_FAILED_ATTEMPTS,
+};
 use crate::domain::{
     AccountMode, AccountProfileResponse, AccountSummary, AppSettings, AppSettingsPatch,
     AttachmentDownloadResult, ExportResult, GeneratorHistoryEntry, GeneratorOptions,
@@ -25,16 +29,17 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::generator::{generate_masked_email, generate_secret};
+use crate::local_vault::crypto::LocalTransformedKey;
 use crate::local_vault::io::{LocalFileCoordinator, StdFileCoordinator};
 use crate::local_vault::schema::LocalItemHistoryEntry;
 use crate::protocol::VaultwardenClient;
 use crate::ssh::{ssh_generate_ed25519, ssh_sign_ed25519, ssh_sign_openssh, SshSignatureOutput};
-use crate::storage::{Storage, StoredAccount};
+use crate::storage::{Storage, StoredAccount, StoredPinUnlockRecord};
 use crate::totp::{compute_totp, parse_totp_qr_image};
 use crate::traits::{BiometricKeyStore, ClipboardManager};
 use crate::watchtower::check_hibp_breached_sha1_hashes;
 
-use backend::{CoreState, LocalSessionPrefs};
+use backend::{CoreState, EphemeralPinEntry, LocalSessionPrefs, PinSessionStatus, PinVaultKey};
 use cloud_backend::{build_session_state, default_unauthenticated_session_state, load_app_settings, CloudBackend};
 use local_backend::{
     build_local_session_state, build_locked_local_state_for_profile, LocalBackend,
@@ -338,7 +343,7 @@ impl AppCore {
             None
         };
 
-        let core_state = if let Some(prof) = restore_local_profile {
+        let mut core_state = if let Some(prof) = restore_local_profile {
             let (linfo, lprefs, lsync) = build_locked_local_state_for_profile(
                 &storage,
                 &local_app_data_dir,
@@ -356,6 +361,8 @@ impl AppCore {
                 sync_status: lsync,
                 last_activity: Instant::now(),
                 last_server_revision: None,
+                ephemeral_pins: HashMap::new(),
+                pin_status: PinSessionStatus::default(),
             }
         } else {
             CoreState {
@@ -375,8 +382,11 @@ impl AppCore {
                 },
                 last_activity: Instant::now(),
                 last_server_revision,
+                ephemeral_pins: HashMap::new(),
+                pin_status: PinSessionStatus::default(),
             }
         };
+        core_state.refresh_pin_status(&storage);
 
         let state = Arc::new(RwLock::new(core_state));
         let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -700,6 +710,210 @@ impl AppCore {
         self.cloud
             .session_unlock_biometric_with_reason(custom_reason)
             .await
+    }
+
+    pub async fn session_enable_pin(
+        &self,
+        pin: &str,
+        require_master_password_on_restart: bool,
+    ) -> Result<SessionState, CoreError> {
+        validate_pin(pin)?;
+        let (scope_key, vault_key) = {
+            let guard = self.read_state()?;
+            let unlocked = guard
+                .unlocked
+                .as_ref()
+                .ok_or_else(|| CoreError::InvalidState("请先解锁保险库后再设置 PIN 码".to_string()))?;
+            let scope_key = guard
+                .active_pin_scope_key()
+                .ok_or_else(|| CoreError::InvalidState("当前没有活跃的账户或本地库".to_string()))?;
+            let vault_key = match &unlocked.backend {
+                backend::BackendState::Cloud(c) => PinVaultKey::Cloud(c.usk.clone()),
+                backend::BackendState::Local(l) => PinVaultKey::Local(l.km.clone()),
+            };
+            (scope_key, vault_key)
+        };
+
+        let pin_owned = zeroize::Zeroizing::new(pin.to_string());
+        let (envelope, vault_encrypted_pin) = tokio::task::spawn_blocking(move || {
+            let raw_key = vault_key.raw_bytes();
+            let envelope = wrap_key_with_pin(&pin_owned, &raw_key)?;
+            let enc_pin = if require_master_password_on_restart {
+                Some(vault_key.encrypt_pin(&pin_owned)?)
+            } else {
+                None
+            };
+            Ok::<_, CoreError>((envelope, enc_pin))
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("设置 PIN 码任务失败: {e}")))??;
+
+        let persistent_envelope_json = if require_master_password_on_restart {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&envelope)
+                    .map_err(|e| CoreError::Internal(format!("序列化 PIN 封装失败: {e}")))?,
+            )
+        };
+
+        let record = StoredPinUnlockRecord {
+            scope_key: scope_key.clone(),
+            require_master_password_on_restart,
+            persistent_envelope_json,
+            vault_encrypted_pin,
+            failed_attempts: 0,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.storage.upsert_pin_unlock_record(&record)?;
+
+        {
+            let mut guard = self.write_state()?;
+            if guard.active_pin_scope_key().as_deref() != Some(scope_key.as_str()) {
+                return Err(CoreError::InvalidState("会话已切换，请重试".to_string()));
+            }
+            if require_master_password_on_restart {
+                guard.ephemeral_pins.insert(
+                    scope_key,
+                    EphemeralPinEntry {
+                        envelope,
+                        failed_attempts: 0,
+                    },
+                );
+            } else {
+                guard.ephemeral_pins.remove(&scope_key);
+            }
+            guard.refresh_pin_status(&self.storage);
+        }
+
+        Ok(self.session_get_state())
+    }
+
+    pub fn session_disable_pin(&self) -> Result<SessionState, CoreError> {
+        let mut guard = self.write_state()?;
+        if guard.unlocked.is_none() {
+            return Err(CoreError::InvalidState("请先解锁保险库后再停用 PIN 码".to_string()));
+        }
+        let scope_key = guard
+            .active_pin_scope_key()
+            .ok_or_else(|| CoreError::InvalidState("当前没有活跃的账户或本地库".to_string()))?;
+        self.storage.delete_pin_unlock_record(&scope_key)?;
+        guard.ephemeral_pins.remove(&scope_key);
+        guard.refresh_pin_status(&self.storage);
+        Ok(if guard.mode == AccountMode::Local {
+            build_local_session_state(&guard, self.biometric.is_available())
+        } else {
+            build_session_state(&guard, self.biometric.is_available())
+        })
+    }
+
+    pub async fn session_unlock_pin(&self, pin: &str) -> Result<SessionState, CoreError> {
+        if pin.is_empty() {
+            return Err(CoreError::Validation("请输入 PIN 码".to_string()));
+        }
+
+        enum UnlockTarget {
+            Cloud(StoredAccount),
+            Local(String),
+        }
+
+        let (scope_key, target, ephemeral_entry) = {
+            let guard = self.read_state()?;
+            let scope_key = guard
+                .active_pin_scope_key()
+                .ok_or_else(|| CoreError::InvalidState("当前没有可解锁的账户或本地库".to_string()))?;
+            let target = match guard.mode {
+                AccountMode::Cloud => {
+                    let acc = guard
+                        .account
+                        .clone()
+                        .ok_or_else(|| CoreError::InvalidState("本地无已保存账户，请先登录".to_string()))?;
+                    UnlockTarget::Cloud(acc)
+                }
+                AccountMode::Local => {
+                    let info = guard
+                        .local_info
+                        .as_ref()
+                        .ok_or_else(|| CoreError::InvalidState("没有活跃的本地库会话".to_string()))?;
+                    UnlockTarget::Local(info.vault_id.clone())
+                }
+            };
+            let ephem = guard.ephemeral_pins.get(&scope_key).cloned();
+            (scope_key, target, ephem)
+        };
+
+        let record = self
+            .storage
+            .get_pin_unlock_record(&scope_key)?
+            .ok_or_else(|| CoreError::auth("未启用 PIN 解锁"))?;
+
+        let (envelope, prior_attempts, is_ephemeral) = if record.require_master_password_on_restart {
+            let entry = ephemeral_entry.ok_or_else(|| {
+                CoreError::auth("应用重启后需先使用主密码解锁一次")
+            })?;
+            (entry.envelope, entry.failed_attempts, true)
+        } else {
+            let raw_json = record
+                .persistent_envelope_json
+                .as_deref()
+                .ok_or_else(|| CoreError::auth("PIN 凭据不可用，请使用主密码解锁"))?;
+            let env: PinEnvelope = serde_json::from_str(raw_json)
+                .map_err(|_| CoreError::auth("PIN 凭据已损坏，请使用主密码解锁"))?;
+            (env, record.failed_attempts, false)
+        };
+
+        let pin_owned = zeroize::Zeroizing::new(pin.to_string());
+        let unwrap_res = tokio::task::spawn_blocking(move || unwrap_key_with_pin(&pin_owned, &envelope))
+            .await
+            .map_err(|e| CoreError::Internal(format!("PIN 解锁任务失败: {e}")))?;
+
+        let raw_key = match unwrap_res {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let next_attempts = prior_attempts.saturating_add(1);
+                if next_attempts >= PIN_MAX_FAILED_ATTEMPTS {
+                    let _ = self.storage.delete_pin_unlock_record(&scope_key);
+                    if let Ok(mut guard) = self.write_state() {
+                        guard.ephemeral_pins.remove(&scope_key);
+                        guard.refresh_pin_status(&self.storage);
+                    }
+                    return Err(CoreError::auth(
+                        "PIN 错误次数过多（已达 5 次上限），已自动停用 PIN 解锁，请使用主密码解锁",
+                    ));
+                }
+                let _ = self.storage.set_pin_failed_attempts(&scope_key, next_attempts);
+                if is_ephemeral {
+                    if let Ok(mut guard) = self.write_state() {
+                        if let Some(entry) = guard.ephemeral_pins.get_mut(&scope_key) {
+                            entry.failed_attempts = next_attempts;
+                        }
+                        guard.refresh_pin_status(&self.storage);
+                    }
+                }
+                let remaining = PIN_MAX_FAILED_ATTEMPTS - next_attempts;
+                return Err(CoreError::auth(format!("PIN 不正确（剩余 {remaining} 次机会）")));
+            }
+        };
+
+        let _ = self.storage.set_pin_failed_attempts(&scope_key, 0);
+        if is_ephemeral {
+            if let Ok(mut guard) = self.write_state() {
+                if let Some(entry) = guard.ephemeral_pins.get_mut(&scope_key) {
+                    entry.failed_attempts = 0;
+                }
+            }
+        }
+
+        match target {
+            UnlockTarget::Cloud(acc) => {
+                let usk = UserSymmetricKey::from_bytes(&raw_key)?;
+                self.cloud.unlock_with_usk(acc, usk).await
+            }
+            UnlockTarget::Local(vault_id) => {
+                let km = LocalTransformedKey::from_bytes(&raw_key)?;
+                self.local.unlock_with_km(vault_id, km).await
+            }
+        }
     }
 
     /// Verify biometric / OS user presence unconditionally (fail-closed) when unlocked.

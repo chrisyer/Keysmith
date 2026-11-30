@@ -55,6 +55,9 @@ interface SessionStore extends SessionState {
     keyFile?: { keyFilePath?: string; keyFileBytesBase64?: string },
   ) => Promise<void>;
   unlockWithBiometric: () => Promise<void>;
+  enablePin: (pin: string, requireMasterPasswordOnRestart: boolean) => Promise<void>;
+  disablePin: () => Promise<void>;
+  unlockWithPin: (pin: string) => Promise<void>;
   refreshSessionState: () => Promise<void>;
   lock: (reason?: string) => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
@@ -93,6 +96,24 @@ function sanitizeUiForSessionMode(state: SessionState): void {
   }
 }
 
+let beforeUnlockCommitHook: ((next: SessionState) => Promise<void>) | null = null;
+
+export function setBeforeUnlockCommitHook(
+  fn: ((next: SessionState) => Promise<void>) | null,
+): void {
+  beforeUnlockCommitHook = fn;
+}
+
+async function runBeforeUnlockPreload(
+  next: SessionState,
+  prevStatus: AuthStatus,
+): Promise<void> {
+  sanitizeUiForSessionMode(next);
+  if (next.status === 'Unlocked' && prevStatus !== 'Unlocked' && beforeUnlockCommitHook) {
+    await beforeUnlockCommitHook(next).catch(() => {});
+  }
+}
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   initialized: false,
   initError: null,
@@ -123,6 +144,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   travelMode: false,
   trashAutoPurgeDays: 30,
   sshBiometricConfirm: true,
+  pinEnabled: false,
+  pinUnlockAvailable: false,
+  pinRequireMasterPasswordOnRestart: true,
 
   init: async () => {
     try {
@@ -148,6 +172,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ui.setShortcutsFromStorage(settings.customShortcuts);
       }
       sanitizeUiForSessionMode(state);
+      if (state.status === 'Unlocked' && beforeUnlockCommitHook) {
+        await beforeUnlockCommitHook(state).catch(() => {});
+      }
       set({
         ...normalizeSessionPatch(state),
         savedAccounts: accounts,
@@ -185,6 +212,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   login: async (params) => {
     const prevKey = sessionIdentityKey(get());
+    const prevStatus = get().status;
     const next = await tauriClient.authLogin(params);
     const [accounts, localProfiles, settings] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
@@ -194,7 +222,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (prevKey !== sessionIdentityKey(next)) {
       useUiStore.getState().resetVaultContext();
     }
-    sanitizeUiForSessionMode(next);
+    await runBeforeUnlockPreload(next, prevStatus);
     set({
       ...normalizeSessionPatch(next),
       savedAccounts: accounts,
@@ -207,6 +235,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   register: async (params) => {
     const prevKey = sessionIdentityKey(get());
+    const prevStatus = get().status;
     const next = await tauriClient.authRegister(params);
     const [accounts, localProfiles] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
@@ -215,7 +244,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (prevKey !== sessionIdentityKey(next)) {
       useUiStore.getState().resetVaultContext();
     }
-    sanitizeUiForSessionMode(next);
+    await runBeforeUnlockPreload(next, prevStatus);
     set({
       ...normalizeSessionPatch(next),
       savedAccounts: accounts,
@@ -227,6 +256,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   createLocalVault: async (input) => {
     const prevKey = sessionIdentityKey(get());
+    const prevStatus = get().status;
     const next = await tauriClient.localVaultCreate(input);
     const [accounts, localProfiles] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
@@ -235,7 +265,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (prevKey !== sessionIdentityKey(next)) {
       useUiStore.getState().resetVaultContext();
     }
-    sanitizeUiForSessionMode(next);
+    await runBeforeUnlockPreload(next, prevStatus);
     set({
       ...normalizeSessionPatch(next),
       savedAccounts: accounts,
@@ -248,6 +278,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   openLocalVault: async (input) => {
     const prevKey = sessionIdentityKey(get());
+    const prevStatus = get().status;
     const next = await tauriClient.localVaultOpen(input);
     const [accounts, localProfiles] = await Promise.all([
       tauriClient.accountList().catch(() => [] as AccountSummary[]),
@@ -256,7 +287,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (prevKey !== sessionIdentityKey(next)) {
       useUiStore.getState().resetVaultContext();
     }
-    sanitizeUiForSessionMode(next);
+    await runBeforeUnlockPreload(next, prevStatus);
     set({
       ...normalizeSessionPatch(next),
       savedAccounts: accounts,
@@ -330,6 +361,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   unlockWithPassword: async (masterPassword, keyFile) => {
     const state = get();
+    const prevStatus = state.status;
     if (
       isLocalMode(state) &&
       state.local?.targetPath &&
@@ -341,21 +373,44 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         keyFilePath: keyFile?.keyFilePath,
         keyFileBytesBase64: keyFile?.keyFileBytesBase64,
       });
-      sanitizeUiForSessionMode(next);
+      await runBeforeUnlockPreload(next, prevStatus);
       set({ ...normalizeSessionPatch(next), addingAccount: false });
       return;
     }
     const next = await tauriClient.sessionUnlockPassword(masterPassword);
-    sanitizeUiForSessionMode(next);
+    await runBeforeUnlockPreload(next, prevStatus);
     set({ ...normalizeSessionPatch(next), addingAccount: false });
   },
 
   unlockWithBiometric: async () => {
     const state = get();
+    const prevStatus = state.status;
     const next = isLocalMode(state)
       ? await tauriClient.localVaultUnlockBiometric(state.local?.vaultId)
       : await tauriClient.sessionUnlockBiometric();
+    await runBeforeUnlockPreload(next, prevStatus);
+    set({
+      ...normalizeSessionPatch(next),
+      addingAccount: false,
+    });
+  },
+
+  enablePin: async (pin, requireMasterPasswordOnRestart) => {
+    const next = await tauriClient.sessionEnablePin(pin, requireMasterPasswordOnRestart);
     sanitizeUiForSessionMode(next);
+    set({ ...normalizeSessionPatch(next) });
+  },
+
+  disablePin: async () => {
+    const next = await tauriClient.sessionDisablePin();
+    sanitizeUiForSessionMode(next);
+    set({ ...normalizeSessionPatch(next) });
+  },
+
+  unlockWithPin: async (pin) => {
+    const prevStatus = get().status;
+    const next = await tauriClient.sessionUnlockPin(pin);
+    await runBeforeUnlockPreload(next, prevStatus);
     set({
       ...normalizeSessionPatch(next),
       addingAccount: false,
@@ -364,11 +419,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   refreshSessionState: async () => {
     const prevKey = sessionIdentityKey(get());
+    const prevStatus = get().status;
     const next = await tauriClient.sessionGetState();
     if (prevKey !== sessionIdentityKey(next)) {
       useUiStore.getState().resetVaultContext();
     }
-    sanitizeUiForSessionMode(next);
+    await runBeforeUnlockPreload(next, prevStatus);
     set({ ...normalizeSessionPatch(next) });
   },
 

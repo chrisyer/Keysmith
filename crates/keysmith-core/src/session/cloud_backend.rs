@@ -46,8 +46,8 @@ use crate::storage::{
 use crate::traits::BiometricKeyStore;
 
 use super::backend::{
-    BackendState, BoxFuture, CloudState, CoreState, ItemOp, LocalSessionPrefs, UnlockedMemory,
-    VaultBackend,
+    rehydrate_ephemeral_pin_after_unlock, BackendState, BoxFuture, CloudState, CoreState, ItemOp,
+    LocalSessionPrefs, PinVaultKey, UnlockedMemory, VaultBackend,
 };
 use super::localized_biometric_reason;
 use super::working_set::WorkingSet;
@@ -157,6 +157,9 @@ pub(crate) fn build_session_state(guard: &CoreState, biometric_available: bool) 
                 travel_mode: false,
                 trash_auto_purge_days: 30,
                 ssh_biometric_confirm: false,
+                pin_enabled: guard.pin_status.enabled,
+                pin_unlock_available: guard.pin_status.unlock_available,
+                pin_require_master_password_on_restart: guard.pin_status.require_master_password_on_restart,
             };
         }
     }
@@ -206,6 +209,9 @@ pub(crate) fn build_session_state(guard: &CoreState, biometric_available: bool) 
             travel_mode: acc.travel_mode,
             trash_auto_purge_days: acc.trash_auto_purge_days,
             ssh_biometric_confirm: acc.ssh_biometric_confirm,
+            pin_enabled: guard.pin_status.enabled,
+            pin_unlock_available: guard.pin_status.unlock_available,
+            pin_require_master_password_on_restart: guard.pin_status.require_master_password_on_restart,
         },
         None => default_unauthenticated_session_state(),
     }
@@ -236,6 +242,9 @@ pub(crate) fn default_unauthenticated_session_state() -> SessionState {
         travel_mode: false,
         trash_auto_purge_days: 30,
         ssh_biometric_confirm: false,
+        pin_enabled: false,
+        pin_unlock_available: false,
+        pin_require_master_password_on_restart: true,
     }
 }
 
@@ -1030,6 +1039,7 @@ impl CloudBackend {
             message: None,
             signalr_connected: false,
         };
+        guard.refresh_pin_status(&self.storage);
         Ok(build_session_state(&guard, self.biometric.is_available()))
     }
 
@@ -1262,6 +1272,10 @@ impl CloudBackend {
                 let _ = self.storage.delete_two_factor_token(&server_url, &email);
             }
             self.storage.clear_account_data(&id, clear_local_cache)?;
+            if let Ok(mut guard) = self.write_state() {
+                guard.ephemeral_pins.remove(&format!("cloud:{id}"));
+                guard.refresh_pin_status(&self.storage);
+            }
         }
 
         // If another account remains saved locally, switch to it in Locked state
@@ -1280,6 +1294,7 @@ impl CloudBackend {
             guard.sync_status.pending_count = pending;
             guard.last_server_revision = next_rev;
             guard.account = Some(next_active);
+            guard.refresh_pin_status(&self.storage);
         }
         Ok(())
     }
@@ -1345,6 +1360,7 @@ impl CloudBackend {
             message: None,
             signalr_connected: false,
         };
+        guard.refresh_pin_status(&self.storage);
         Ok(build_session_state(&guard, self.biometric.is_available()))
     }
 
@@ -1608,17 +1624,68 @@ impl CloudBackend {
             let _ = self.biometric.save_unlock_key(&account.id, &*usk.to_bytes());
         }
 
+        let scope_key = format!("cloud:{}", account.id);
         let state = {
             let mut guard = self.write_state()?;
             guard.account = Some(account);
             guard.unlocked = Some(unlocked);
             guard.last_activity = Instant::now();
+            guard.refresh_pin_status(&self.storage);
             build_session_state(&guard, self.biometric.is_available())
         };
+        rehydrate_ephemeral_pin_after_unlock(
+            &self.storage,
+            &self.state,
+            &scope_key,
+            PinVaultKey::Cloud(usk),
+        )
+        .await;
         let _ = self.purge_expired_trash().await;
         self.maybe_create_scheduled_snapshot();
         // Return freshly read state after purge_expired_trash
         let _ = state;
+        let guard = self.read_state()?;
+        Ok(build_session_state(&guard, self.biometric.is_available()))
+    }
+
+    pub(crate) async fn unlock_with_usk(
+        &self,
+        account: StoredAccount,
+        usk: UserSymmetricKey,
+    ) -> Result<SessionState, CoreError> {
+        let storage = self.storage.clone();
+        let account_id = account.id.clone();
+        let server_url = account.server_url.clone();
+        let usk_for_load = usk.clone();
+        let unlocked = tokio::task::spawn_blocking(move || {
+            Self::load_unlocked_from_storage_sync(&storage, &account_id, &server_url, usk_for_load)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("Unlock task failed: {e}")))??;
+
+        let reloaded_acc = self
+            .storage
+            .load_account_by_id(&account.id)?
+            .unwrap_or(account);
+        self.sync_insecure_origin_policy(&reloaded_acc.id, &reloaded_acc.server_url);
+        let scope_key = format!("cloud:{}", reloaded_acc.id);
+
+        {
+            let mut guard = self.write_state()?;
+            guard.account = Some(reloaded_acc);
+            guard.unlocked = Some(unlocked);
+            guard.last_activity = Instant::now();
+            guard.refresh_pin_status(&self.storage);
+        }
+        rehydrate_ephemeral_pin_after_unlock(
+            &self.storage,
+            &self.state,
+            &scope_key,
+            PinVaultKey::Cloud(usk),
+        )
+        .await;
+        let _ = self.purge_expired_trash().await;
+        self.maybe_create_scheduled_snapshot();
         let guard = self.read_state()?;
         Ok(build_session_state(&guard, self.biometric.is_available()))
     }
@@ -1661,9 +1728,7 @@ impl CloudBackend {
         }
 
         let biometric = Arc::clone(&self.biometric);
-        let storage = self.storage.clone();
         let account_id = account.id.clone();
-        let server_url = account.server_url.clone();
         let prompt_lang = self
             .app_settings_get()
             .map(|s| s.language)
@@ -1673,30 +1738,14 @@ impl CloudBackend {
             None => localized_biometric_reason(&prompt_lang, "unlock").to_string(),
         };
 
-        let unlocked = tokio::task::spawn_blocking(move || {
+        let usk = tokio::task::spawn_blocking(move || {
             let key_bytes = biometric.load_unlock_key(&account_id, &prompt_reason)?;
-            let usk = UserSymmetricKey::from_bytes(&key_bytes)?;
-            Self::load_unlocked_from_storage_sync(&storage, &account_id, &server_url, usk)
+            UserSymmetricKey::from_bytes(&key_bytes)
         })
         .await
         .map_err(|e| CoreError::Internal(format!("Biometric unlock task failed: {e}")))??;
 
-        let reloaded_acc = self
-            .storage
-            .load_account_by_id(&account.id)?
-            .unwrap_or(account);
-        self.sync_insecure_origin_policy(&reloaded_acc.id, &reloaded_acc.server_url);
-
-        {
-            let mut guard = self.write_state()?;
-            guard.account = Some(reloaded_acc);
-            guard.unlocked = Some(unlocked);
-            guard.last_activity = Instant::now();
-        }
-        let _ = self.purge_expired_trash().await;
-        self.maybe_create_scheduled_snapshot();
-        let guard = self.read_state()?;
-        Ok(build_session_state(&guard, self.biometric.is_available()))
+        self.unlock_with_usk(account, usk).await
     }
 
     // --- Vaults ---
@@ -4208,9 +4257,8 @@ impl CloudBackend {
 
         let target = if let Some(base) = server_url {
             let allow_http = self.client.is_insecure_origin_allowed(&base);
-            if let Ok(norm) = VaultwardenClient::normalize_base_url_with_policy(&base, allow_http)
-            {
-                Some((format!("{norm}/icons/{clean_host}/icon.png"), true))
+            if let Ok(ep) = VaultwardenClient::resolve_endpoints_with_policy(&base, allow_http) {
+                Some((format!("{}/{clean_host}/icon.png", ep.icons_url), true))
             } else {
                 None
             }

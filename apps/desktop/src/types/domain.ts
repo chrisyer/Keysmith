@@ -385,6 +385,9 @@ export interface SessionState {
   travelMode?: boolean;
   trashAutoPurgeDays?: number;
   sshBiometricConfirm?: boolean;
+  pinEnabled?: boolean;
+  pinUnlockAvailable?: boolean;
+  pinRequireMasterPasswordOnRestart?: boolean;
 }
 
 export type SessionPreferencesPatch = Partial<

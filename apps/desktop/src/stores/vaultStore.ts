@@ -6,6 +6,7 @@ import {
   tauriClient,
 } from '../services/tauriClient';
 import type {
+  AccountMode,
   ItemDetail,
   ItemDraft,
   ItemFilter,
@@ -50,7 +51,7 @@ interface VaultStore {
   categoryCounts: Record<string, number>;
   tagCounts: Array<{ tag: string; count: number }>;
 
-  refreshAll: (filter: ItemFilter) => Promise<void>;
+  refreshAll: (filter: ItemFilter, overrideMode?: AccountMode) => Promise<void>;
   refreshItems: (filter: ItemFilter) => Promise<void>;
   selectItem: (id: string | null) => Promise<void>;
   createItem: (draft: ItemDraft, filter: ItemFilter) => Promise<ItemDetail>;
@@ -106,8 +107,8 @@ export const useVaultStore = create<VaultStore>((set, get) => ({
   categoryCounts: {},
   tagCounts: [],
 
-  refreshAll: async (filter) => {
-    const localMode = isLocalMode(useSessionStore.getState());
+  refreshAll: async (filter, overrideMode) => {
+    const localMode = isLocalMode(overrideMode ?? useSessionStore.getState());
     const [vaults, initialItems, stats, report, syncStatus, sends, conflictCopies] = await Promise.all([
       tauriClient.vaultList(),
       tauriClient.itemList(filter),

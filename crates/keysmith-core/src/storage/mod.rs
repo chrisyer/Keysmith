@@ -198,6 +198,16 @@ pub struct StoredSnapshot {
     pub payload_enc: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct StoredPinUnlockRecord {
+    pub scope_key: String,
+    pub require_master_password_on_restart: bool,
+    pub persistent_envelope_json: Option<String>,
+    pub vault_encrypted_pin: Option<String>,
+    pub failed_attempts: u8,
+    pub updated_at: String,
+}
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
@@ -504,6 +514,15 @@ impl Storage {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (server_url, email)
             );
+
+            CREATE TABLE IF NOT EXISTS pin_unlock_records (
+                scope_key TEXT PRIMARY KEY,
+                require_master_password_on_restart INTEGER NOT NULL DEFAULT 1,
+                persistent_envelope_json TEXT,
+                vault_encrypted_pin TEXT,
+                failed_attempts INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )
         .map_err(|e| CoreError::Storage(format!("执行数据库迁移失败: {e}")))?;
@@ -761,6 +780,12 @@ impl Storage {
         }
         conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let pin_scope = format!("cloud:{account_id}");
+        conn.execute(
+            "DELETE FROM pin_unlock_records WHERE scope_key = ?1",
+            params![pin_scope],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -771,12 +796,14 @@ impl Storage {
             .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
         if clear_cache {
             conn.execute_batch(
-                "DELETE FROM ciphers; DELETE FROM vaults; DELETE FROM organizations; DELETE FROM account_passkeys; DELETE FROM generator_history; DELETE FROM local_attachments; DELETE FROM sends; DELETE FROM accounts;",
+                "DELETE FROM ciphers; DELETE FROM vaults; DELETE FROM organizations; DELETE FROM account_passkeys; DELETE FROM generator_history; DELETE FROM local_attachments; DELETE FROM sends; DELETE FROM accounts; DELETE FROM pin_unlock_records WHERE scope_key LIKE 'cloud:%';",
             )
             .map_err(|e| CoreError::Storage(format!("清空本地缓存失败: {e}")))?;
         } else {
-            conn.execute_batch("DELETE FROM accounts;")
-                .map_err(|e| CoreError::Storage(format!("清除账户会话失败: {e}")))?;
+            conn.execute_batch(
+                "DELETE FROM accounts; DELETE FROM pin_unlock_records WHERE scope_key LIKE 'cloud:%';",
+            )
+            .map_err(|e| CoreError::Storage(format!("清除账户会话失败: {e}")))?;
         }
         Ok(())
     }
@@ -1920,6 +1947,100 @@ impl Storage {
             params![vault_id],
         )
         .map_err(|e| CoreError::Storage(format!("删除本地库配置失败: {e}")))?;
+        let pin_scope = format!("local:{}", vault_id.trim().to_ascii_lowercase());
+        conn.execute(
+            "DELETE FROM pin_unlock_records WHERE scope_key = ?1",
+            params![pin_scope],
+        )
+        .map_err(|e| CoreError::Storage(format!("删除本地库 PIN 配置失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn get_pin_unlock_record(
+        &self,
+        scope_key: &str,
+    ) -> Result<Option<StoredPinUnlockRecord>, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.query_row(
+            r#"
+            SELECT scope_key, require_master_password_on_restart, persistent_envelope_json,
+                   vault_encrypted_pin, failed_attempts, updated_at
+            FROM pin_unlock_records
+            WHERE scope_key = ?1
+            "#,
+            params![scope_key],
+            |row| {
+                Ok(StoredPinUnlockRecord {
+                    scope_key: row.get(0)?,
+                    require_master_password_on_restart: row.get::<_, i64>(1)? != 0,
+                    persistent_envelope_json: row.get(2)?,
+                    vault_encrypted_pin: row.get(3)?,
+                    failed_attempts: row.get::<_, i64>(4)?.clamp(0, 255) as u8,
+                    updated_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| CoreError::Storage(format!("读取 PIN 解锁记录失败: {e}")))
+    }
+
+    pub fn upsert_pin_unlock_record(&self, record: &StoredPinUnlockRecord) -> Result<(), CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO pin_unlock_records (
+                scope_key, require_master_password_on_restart, persistent_envelope_json,
+                vault_encrypted_pin, failed_attempts, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(scope_key) DO UPDATE SET
+                require_master_password_on_restart = excluded.require_master_password_on_restart,
+                persistent_envelope_json = excluded.persistent_envelope_json,
+                vault_encrypted_pin = excluded.vault_encrypted_pin,
+                failed_attempts = excluded.failed_attempts,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                record.scope_key,
+                if record.require_master_password_on_restart { 1i64 } else { 0i64 },
+                record.persistent_envelope_json,
+                record.vault_encrypted_pin,
+                record.failed_attempts as i64,
+                record.updated_at,
+            ],
+        )
+        .map_err(|e| CoreError::Storage(format!("保存 PIN 解锁记录失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn set_pin_failed_attempts(&self, scope_key: &str, failed_attempts: u8) -> Result<(), CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.execute(
+            "UPDATE pin_unlock_records SET failed_attempts = ?2 WHERE scope_key = ?1",
+            params![scope_key, failed_attempts as i64],
+        )
+        .map_err(|e| CoreError::Storage(format!("更新 PIN 失败次数失败: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_pin_unlock_record(&self, scope_key: &str) -> Result<(), CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("数据库锁已损坏".to_string()))?;
+        conn.execute(
+            "DELETE FROM pin_unlock_records WHERE scope_key = ?1",
+            params![scope_key],
+        )
+        .map_err(|e| CoreError::Storage(format!("删除 PIN 解锁记录失败: {e}")))?;
         Ok(())
     }
 

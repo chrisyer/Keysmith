@@ -615,12 +615,181 @@ pub fn encrypt_send_buffer(
 
 /// Build zero-knowledge Send share URL with the 16-byte seed strictly inside the URL fragment.
 pub fn build_send_share_url(server_url: &str, access_id: &str, seed: &[u8; 16]) -> String {
-    let base = server_url.trim().trim_end_matches('/');
+    let base = crate::protocol::VaultwardenClient::resolve_endpoints_with_policy(server_url, true)
+        .map(|ep| ep.web_vault_url)
+        .unwrap_or_else(|_| server_url.trim().trim_end_matches('/').to_string());
     let frag = URL_SAFE_NO_PAD.encode(seed);
     format!("{base}/#/send/{access_id}/{frag}")
+}
+
+pub const PIN_MIN_CHARS: usize = 4;
+pub const PIN_MAX_BYTES: usize = 128;
+pub const PIN_MAX_FAILED_ATTEMPTS: u8 = 5;
+pub const PIN_KDF_ITERATIONS: u32 = 3;
+pub const PIN_KDF_MEMORY_MIB: u32 = 64;
+pub const PIN_KDF_PARALLELISM: u32 = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinEnvelope {
+    pub version: u8,
+    pub salt_b64: String,
+    pub kdf_iterations: u32,
+    pub kdf_memory_mib: u32,
+    pub kdf_parallelism: u32,
+    pub protected_key: String,
+}
+
+pub fn validate_pin(pin: &str) -> Result<(), CoreError> {
+    if pin.trim().is_empty() {
+        return Err(CoreError::Validation("PIN 码不能为空或仅包含空格".to_string()));
+    }
+    if pin.chars().count() < PIN_MIN_CHARS {
+        return Err(CoreError::Validation(format!(
+            "PIN 码长度至少为 {PIN_MIN_CHARS} 位"
+        )));
+    }
+    if pin.len() > PIN_MAX_BYTES {
+        return Err(CoreError::Validation("PIN 码长度超出限制".to_string()));
+    }
+    Ok(())
+}
+
+fn derive_pin_enc_mac_keys(
+    pin: &str,
+    salt: &[u8; 16],
+    iterations: u32,
+    memory_mib: u32,
+    parallelism: u32,
+) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), CoreError> {
+    if iterations < MIN_ARGON2_ITERATIONS
+        || iterations > MAX_ARGON2_ITERATIONS
+        || memory_mib < MIN_ARGON2_MEMORY_MIB
+        || memory_mib > MAX_ARGON2_MEMORY_MIB
+        || parallelism < MIN_ARGON2_PARALLELISM
+        || parallelism > MAX_ARGON2_PARALLELISM
+    {
+        return Err(CoreError::Crypto("PIN KDF 参数超出安全范围".to_string()));
+    }
+    let params = Params::new(memory_mib * 1024, iterations, parallelism, Some(32))
+        .map_err(|e| CoreError::Crypto(format!("PIN Argon2id 参数无效: {e}")))?;
+    let mut derived = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(pin.as_bytes(), salt, &mut *derived)
+        .map_err(|e| CoreError::Crypto(format!("PIN Argon2id 派生失败: {e}")))?;
+
+    let hk = Hkdf::<Sha256>::from_prk(&*derived)
+        .map_err(|e| CoreError::Crypto(format!("PIN HKDF 初始化失败: {e}")))?;
+    let mut enc_key = Zeroizing::new([0u8; 32]);
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"keysmith-pin-enc", &mut *enc_key)
+        .map_err(|e| CoreError::Crypto(format!("PIN HKDF enc 扩展失败: {e}")))?;
+    hk.expand(b"keysmith-pin-mac", &mut *mac_key)
+        .map_err(|e| CoreError::Crypto(format!("PIN HKDF mac 扩展失败: {e}")))?;
+    Ok((enc_key, mac_key))
+}
+
+pub fn wrap_key_with_pin(pin: &str, key_bytes: &[u8]) -> Result<PinEnvelope, CoreError> {
+    validate_pin(pin)?;
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let (enc_key, mac_key) = derive_pin_enc_mac_keys(
+        pin,
+        &salt,
+        PIN_KDF_ITERATIONS,
+        PIN_KDF_MEMORY_MIB,
+        PIN_KDF_PARALLELISM,
+    )?;
+    let protected_key = encrypt_bytes(key_bytes, &enc_key, &mac_key)?;
+    Ok(PinEnvelope {
+        version: 1,
+        salt_b64: B64.encode(salt),
+        kdf_iterations: PIN_KDF_ITERATIONS,
+        kdf_memory_mib: PIN_KDF_MEMORY_MIB,
+        kdf_parallelism: PIN_KDF_PARALLELISM,
+        protected_key,
+    })
+}
+
+pub fn unwrap_key_with_pin(
+    pin: &str,
+    envelope: &PinEnvelope,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if envelope.version != 1 {
+        return Err(CoreError::Crypto("不支持的 PIN 封装版本".to_string()));
+    }
+    let salt_vec = B64
+        .decode(envelope.salt_b64.trim())
+        .map_err(|_| CoreError::Crypto("PIN 盐值格式无效".to_string()))?;
+    let salt: [u8; 16] = salt_vec
+        .try_into()
+        .map_err(|_| CoreError::Crypto("PIN 盐值长度无效".to_string()))?;
+    let (enc_key, mac_key) = derive_pin_enc_mac_keys(
+        pin,
+        &salt,
+        envelope.kdf_iterations,
+        envelope.kdf_memory_mib,
+        envelope.kdf_parallelism,
+    )?;
+    decrypt_bytes_authenticated(&envelope.protected_key, &enc_key, &mac_key)
+}
+
+fn derive_local_km_pin_keys(
+    km_bytes: &[u8; 32],
+) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), CoreError> {
+    let hk = Hkdf::<Sha256>::from_prk(km_bytes)
+        .map_err(|e| CoreError::Crypto(format!("本地 PIN HKDF 初始化失败: {e}")))?;
+    let mut enc_key = Zeroizing::new([0u8; 32]);
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"keysmith-local-pin-enc", &mut *enc_key)
+        .map_err(|e| CoreError::Crypto(format!("本地 PIN HKDF enc 扩展失败: {e}")))?;
+    hk.expand(b"keysmith-local-pin-mac", &mut *mac_key)
+        .map_err(|e| CoreError::Crypto(format!("本地 PIN HKDF mac 扩展失败: {e}")))?;
+    Ok((enc_key, mac_key))
+}
+
+pub fn encrypt_pin_with_local_km(pin: &str, km_bytes: &[u8; 32]) -> Result<String, CoreError> {
+    validate_pin(pin)?;
+    let (enc_key, mac_key) = derive_local_km_pin_keys(km_bytes)?;
+    encrypt_bytes(pin.as_bytes(), &enc_key, &mac_key)
+}
+
+pub fn decrypt_pin_with_local_km(
+    enc: &str,
+    km_bytes: &[u8; 32],
+) -> Result<Zeroizing<String>, CoreError> {
+    let (enc_key, mac_key) = derive_local_km_pin_keys(km_bytes)?;
+    decrypt_string_authenticated(enc, &enc_key, &mac_key)
 }
 
 /// Utility to wipe a String in-place before dropping.
 pub fn zeroize_string(s: &mut String) {
     s.zeroize();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_envelope_roundtrip_and_local_km_pin_encryption() {
+        assert!(validate_pin("123").is_err());
+        assert!(validate_pin("   ").is_err());
+        assert!(validate_pin("1234").is_ok());
+
+        let secret = vec![0x42u8; 64];
+        let env = wrap_key_with_pin("2580", &secret).unwrap();
+        assert_eq!(env.version, 1);
+        assert_eq!(unwrap_key_with_pin("2580", &env).unwrap().as_slice(), secret.as_slice());
+        assert!(unwrap_key_with_pin("0000", &env).is_err());
+
+        let km = [9u8; 32];
+        let enc_pin = encrypt_pin_with_local_km("8642", &km).unwrap();
+        assert_eq!(decrypt_pin_with_local_km(&enc_pin, &km).unwrap().as_str(), "8642");
+        let wrong_km = [8u8; 32];
+        assert!(decrypt_pin_with_local_km(&enc_pin, &wrong_km).is_err());
+
+        let send_url = build_send_share_url("https://api.bitwarden.eu", "acc123", &[1u8; 16]);
+        assert!(send_url.starts_with("https://vault.bitwarden.eu/#/send/acc123/"));
+    }
 }

@@ -48,7 +48,8 @@ use crate::storage::Storage;
 use crate::traits::BiometricKeyStore;
 
 use super::backend::{
-    BackendState, CoreState, LocalSessionPrefs, LocalState, UnlockedMemory,
+    rehydrate_ephemeral_pin_after_unlock, BackendState, CoreState, LocalSessionPrefs, LocalState,
+    PinVaultKey, UnlockedMemory,
 };
 use super::localized_biometric_reason;
 use super::working_set::WorkingSet;
@@ -99,6 +100,9 @@ pub(crate) fn build_local_session_state(
         travel_mode: prefs.travel_mode,
         trash_auto_purge_days: prefs.trash_auto_purge_days,
         ssh_biometric_confirm: prefs.ssh_biometric_confirm,
+        pin_enabled: guard.pin_status.enabled,
+        pin_unlock_available: guard.pin_status.unlock_available,
+        pin_require_master_password_on_restart: guard.pin_status.require_master_password_on_restart,
     }
 }
 
@@ -530,6 +534,7 @@ impl LocalBackend {
         guard.sync_status = sync_status;
         guard.last_activity = Instant::now();
         guard.last_server_revision = None;
+        guard.refresh_pin_status(&self.storage);
 
         Ok(build_local_session_state(
             &guard,
@@ -650,6 +655,25 @@ impl LocalBackend {
         inspect_local_vault_header(Path::new(trimmed), coord.as_ref())
     }
 
+    async fn finalize_bundle_activation(&self, bundle: LocalVaultBundle) -> Result<SessionState, CoreError> {
+        let scope_key = format!("local:{}", bundle.vault_id_hex);
+        let km = bundle.km.clone();
+        let _state = self.activate_bundle(bundle)?;
+        rehydrate_ephemeral_pin_after_unlock(
+            &self.storage,
+            &self.state,
+            &scope_key,
+            PinVaultKey::Local(km),
+        )
+        .await;
+        self.maybe_create_scheduled_snapshot();
+        let guard = self.read_state()?;
+        Ok(build_local_session_state(
+            &guard,
+            self.biometric.is_available(),
+        ))
+    }
+
     pub async fn create(&self, input: LocalVaultCreateInput) -> Result<SessionState, CoreError> {
         let _lock = self.sync_lock.lock().await;
         let (app_data_dir, coord) = {
@@ -675,9 +699,7 @@ impl LocalBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("创建本地库任务失败: {e}")))??;
 
-        let state = self.activate_bundle(bundle)?;
-        self.maybe_create_scheduled_snapshot();
-        Ok(state)
+        self.finalize_bundle_activation(bundle).await
     }
 
     pub async fn open(&self, input: LocalVaultOpenInput) -> Result<SessionState, CoreError> {
@@ -705,9 +727,7 @@ impl LocalBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("打开本地库任务失败: {e}")))??;
 
-        let state = self.activate_bundle(bundle)?;
-        self.maybe_create_scheduled_snapshot();
-        Ok(state)
+        self.finalize_bundle_activation(bundle).await
     }
 
     pub async fn session_unlock_password(
@@ -795,7 +815,15 @@ impl LocalBackend {
             .await
             .map_err(|e| CoreError::Internal(format!("生物识别解锁任务失败: {e}")))??;
         let km = LocalTransformedKey::from_bytes(&km_bytes)?;
+        self.unlock_with_km(target_vault_id, km).await
+    }
 
+    pub(crate) async fn unlock_with_km(
+        &self,
+        target_vault_id: String,
+        km: LocalTransformedKey,
+    ) -> Result<SessionState, CoreError> {
+        let normalized_id = target_vault_id.trim().to_ascii_lowercase();
         let _lock = self.sync_lock.lock().await;
         let (app_data_dir, coord) = {
             let guard = self.read_state()?;
@@ -806,6 +834,7 @@ impl LocalBackend {
         };
         let storage = self.storage.clone();
         let biometric_c = Arc::clone(&self.biometric);
+        let id_for_task = normalized_id.clone();
         let bundle = tokio::task::spawn_blocking(move || {
             let dev = default_device_label();
             let ctx = LocalSyncContext {
@@ -815,14 +844,12 @@ impl LocalBackend {
                 biometric: biometric_c.as_ref(),
                 device_label: &dev,
             };
-            unlock_local_vault_with_km(&ctx, &target_vault_id, km)
+            unlock_local_vault_with_km(&ctx, &id_for_task, km)
         })
         .await
-        .map_err(|e| CoreError::Internal(format!("生物识别打开本地库失败: {e}")))??;
+        .map_err(|e| CoreError::Internal(format!("解锁本地库失败: {e}")))??;
 
-        let state = self.activate_bundle(bundle)?;
-        self.maybe_create_scheduled_snapshot();
-        Ok(state)
+        self.finalize_bundle_activation(bundle).await
     }
 
     pub async fn change_credentials(
@@ -866,6 +893,7 @@ impl LocalBackend {
             )
         };
 
+        let pin_scope = format!("local:{}", vault_id_hex.trim().to_ascii_lowercase());
         let storage = self.storage.clone();
         let biometric = Arc::clone(&self.biometric);
         let (new_header, new_km, new_sha) = tokio::task::spawn_blocking(move || {
@@ -895,7 +923,10 @@ impl LocalBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("修改凭据任务失败: {e}")))??;
 
+        let _ = self.storage.delete_pin_unlock_record(&pin_scope);
+
         let mut guard = self.write_state()?;
+        guard.ephemeral_pins.remove(&pin_scope);
         let kdf_label = kdf_label_from_header(&new_header);
         guard.local_prefs.kdf_label = kdf_label;
         if let Some(unlocked) = &mut guard.unlocked {
@@ -913,6 +944,7 @@ impl LocalBackend {
         }
         guard.sync_status.pending_count = 0;
         guard.sync_status.state = SyncStateKind::Idle;
+        guard.refresh_pin_status(&self.storage);
         Ok(build_local_session_state(
             &guard,
             self.biometric.is_available(),
@@ -984,6 +1016,7 @@ impl LocalBackend {
             )
         };
 
+        let pin_scope = format!("local:{}", vault_id_hex.trim().to_ascii_lowercase());
         let storage = self.storage.clone();
         let biometric = Arc::clone(&self.biometric);
         let outcome = tokio::task::spawn_blocking(move || {
@@ -1023,8 +1056,17 @@ impl LocalBackend {
         .await
         .map_err(|e| CoreError::Internal(format!("本地同步任务失败: {e}")))??;
 
+        let km_rotated = outcome.new_km.is_some();
+        if km_rotated {
+            let _ = self.storage.delete_pin_unlock_record(&pin_scope);
+        }
+
         let result = outcome.sync_result.clone();
         let mut guard = self.write_state()?;
+        if km_rotated {
+            guard.ephemeral_pins.remove(&pin_scope);
+            guard.refresh_pin_status(&self.storage);
+        }
         let travel_mode = guard.local_prefs.travel_mode;
         if let Some(ref oh) = outcome.outer_header {
             guard.local_prefs.kdf_label = kdf_label_from_header(oh);
@@ -1439,6 +1481,7 @@ impl LocalBackend {
         guard.sync_status = sync_status;
         guard.last_activity = Instant::now();
         guard.last_server_revision = None;
+        guard.refresh_pin_status(&self.storage);
 
         Ok(build_local_session_state(
             &guard,
@@ -1473,6 +1516,7 @@ impl LocalBackend {
         let app_data_dir = {
             let mut guard = self.write_state()?;
             let dir = guard.local_app_data_dir.clone();
+            guard.ephemeral_pins.remove(&format!("local:{normalized}"));
             if guard.mode == AccountMode::Local
                 && guard
                     .local_info
@@ -1512,6 +1556,7 @@ impl LocalBackend {
                     };
                     let _ = self.storage.delete_app_setting("last_active_mode");
                 }
+                guard.refresh_pin_status(&self.storage);
             }
             dir
         };

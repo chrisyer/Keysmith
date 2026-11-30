@@ -880,6 +880,77 @@ pub async fn check_github_latest_release(
     })
 }
 
+pub const BITWARDEN_US_URL: &str = "https://vault.bitwarden.com";
+pub const BITWARDEN_EU_URL: &str = "https://vault.bitwarden.eu";
+pub const BITWARDEN_ICONS_URL: &str = "https://icons.bitwarden.net";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRegion {
+    BitwardenUs,
+    BitwardenEu,
+    SelfHosted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEndpoints {
+    pub region: ServerRegion,
+    pub base_url: String,
+    pub web_vault_url: String,
+    pub api_url: String,
+    pub identity_url: String,
+    pub notifications_url: String,
+    pub icons_url: String,
+}
+
+fn classify_official_bitwarden_cloud(parsed: &url::Url) -> Option<ServerRegion> {
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !matches!(parsed.port(), None | Some(443)) {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let path = parsed.path();
+    if !path.is_empty() && path != "/" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match host.as_str() {
+        "bitwarden.com"
+        | "vault.bitwarden.com"
+        | "api.bitwarden.com"
+        | "identity.bitwarden.com"
+        | "notifications.bitwarden.com" => Some(ServerRegion::BitwardenUs),
+        "bitwarden.eu"
+        | "vault.bitwarden.eu"
+        | "api.bitwarden.eu"
+        | "identity.bitwarden.eu"
+        | "notifications.bitwarden.eu" => Some(ServerRegion::BitwardenEu),
+        _ => None,
+    }
+}
+
+fn bitwarden_desktop_device_type() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "6"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "7"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "8"
+    }
+}
+
 #[derive(Clone)]
 pub struct VaultwardenClient {
     http: Client,
@@ -1083,7 +1154,11 @@ impl VaultwardenClient {
             .filter(|h| !h.trim().is_empty())
             .ok_or_else(|| CoreError::Validation("服务器地址缺少主机名".to_string()))?;
         match parsed.scheme() {
-            "https" => Ok(trimmed.to_string()),
+            "https" => match classify_official_bitwarden_cloud(&parsed) {
+                Some(ServerRegion::BitwardenUs) => Ok(BITWARDEN_US_URL.to_string()),
+                Some(ServerRegion::BitwardenEu) => Ok(BITWARDEN_EU_URL.to_string()),
+                _ => Ok(trimmed.to_string()),
+            },
             "http" => {
                 if is_loopback_host(host) || allow_insecure_http {
                     Ok(trimmed.to_string())
@@ -1100,8 +1175,58 @@ impl VaultwardenClient {
         }
     }
 
-    fn normalize_request_url(&self, server_url: &str) -> Result<String, CoreError> {
-        Self::normalize_base_url_with_policy(server_url, self.is_insecure_origin_allowed(server_url))
+    pub fn resolve_endpoints_with_policy(
+        server_url: &str,
+        allow_insecure_http: bool,
+    ) -> Result<ServerEndpoints, CoreError> {
+        let normalized = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let parsed = url::Url::parse(&normalized)
+            .map_err(|_| CoreError::Validation("服务器地址格式无效".to_string()))?;
+        match classify_official_bitwarden_cloud(&parsed) {
+            Some(ServerRegion::BitwardenUs) => Ok(ServerEndpoints {
+                region: ServerRegion::BitwardenUs,
+                base_url: BITWARDEN_US_URL.to_string(),
+                web_vault_url: BITWARDEN_US_URL.to_string(),
+                api_url: "https://api.bitwarden.com".to_string(),
+                identity_url: "https://identity.bitwarden.com".to_string(),
+                notifications_url: "https://notifications.bitwarden.com".to_string(),
+                icons_url: BITWARDEN_ICONS_URL.to_string(),
+            }),
+            Some(ServerRegion::BitwardenEu) => Ok(ServerEndpoints {
+                region: ServerRegion::BitwardenEu,
+                base_url: BITWARDEN_EU_URL.to_string(),
+                web_vault_url: BITWARDEN_EU_URL.to_string(),
+                api_url: "https://api.bitwarden.eu".to_string(),
+                identity_url: "https://identity.bitwarden.eu".to_string(),
+                notifications_url: "https://notifications.bitwarden.eu".to_string(),
+                icons_url: BITWARDEN_ICONS_URL.to_string(),
+            }),
+            _ => Ok(ServerEndpoints {
+                region: ServerRegion::SelfHosted,
+                web_vault_url: normalized.clone(),
+                api_url: format!("{normalized}/api"),
+                identity_url: format!("{normalized}/identity"),
+                notifications_url: format!("{normalized}/notifications"),
+                icons_url: format!("{normalized}/icons"),
+                base_url: normalized,
+            }),
+        }
+    }
+
+    fn resolve_request_endpoints(&self, server_url: &str) -> Result<ServerEndpoints, CoreError> {
+        Self::resolve_endpoints_with_policy(server_url, self.is_insecure_origin_allowed(server_url))
+    }
+
+    fn url_matches_any_origin(target_url: &str, allowed_urls: &[&str]) -> bool {
+        let Ok(parsed_target) = url::Url::parse(target_url) else {
+            return false;
+        };
+        let target_key = Self::origin_key(&parsed_target);
+        allowed_urls.iter().any(|u| {
+            url::Url::parse(u)
+                .map(|p| Self::origin_key(&p) == target_key)
+                .unwrap_or(false)
+        })
     }
 
     fn summarize_http_error_body(body: &str) -> String {
@@ -1225,10 +1350,10 @@ impl VaultwardenClient {
         server_url: &str,
         allow_insecure_http: bool,
     ) -> Result<(String, bool), CoreError> {
-        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let resp = self
             .http
-            .get(format!("{base}/api/config"))
+            .get(format!("{}/config", ep.api_url))
             .send()
             .await
             .map_err(|e| CoreError::Network(e.to_string()))?;
@@ -1248,8 +1373,13 @@ impl VaultwardenClient {
             .and_then(|s| s.disable_user_registration)
             .or(cfg.disable_user_registration)
             .unwrap_or(false);
+        let fallback_name = match ep.region {
+            ServerRegion::BitwardenUs => "Bitwarden Cloud (US)",
+            ServerRegion::BitwardenEu => "Bitwarden Cloud (EU)",
+            ServerRegion::SelfHosted => "Vaultwarden",
+        };
         Ok((
-            cfg.version.unwrap_or_else(|| "Vaultwarden".to_string()),
+            cfg.version.unwrap_or_else(|| fallback_name.to_string()),
             disable_reg,
         ))
     }
@@ -1264,11 +1394,11 @@ impl VaultwardenClient {
         email: &str,
         allow_insecure_http: bool,
     ) -> Result<KdfConfig, CoreError> {
-        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let email = normalize_email(email);
         let resp = self
             .http
-            .post(format!("{base}/identity/accounts/prelogin"))
+            .post(format!("{}/accounts/prelogin", ep.identity_url))
             .json(&serde_json::json!({ "email": email }))
             .send()
             .await
@@ -1317,7 +1447,7 @@ impl VaultwardenClient {
         two_factor: Option<&TwoFactorSubmission>,
         allow_insecure_http: bool,
     ) -> Result<TokenResponse, CoreError> {
-        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let normalized = normalize_email(email);
         let auth_email = URL_SAFE_NO_PAD.encode(normalized.as_bytes());
 
@@ -1327,7 +1457,7 @@ impl VaultwardenClient {
             ("password", master_password_hash.to_string()),
             ("scope", "api offline_access".to_string()),
             ("client_id", "desktop".to_string()),
-            ("deviceType", "6".to_string()),
+            ("deviceType", bitwarden_desktop_device_type().to_string()),
             ("deviceIdentifier", device_identifier.to_string()),
             ("deviceName", "Keysmith".to_string()),
         ];
@@ -1346,7 +1476,7 @@ impl VaultwardenClient {
 
         let resp = self
             .http
-            .post(format!("{base}/identity/connect/token"))
+            .post(format!("{}/connect/token", ep.identity_url))
             .header("Auth-Email", auth_email)
             .form(&form)
             .send()
@@ -1400,11 +1530,11 @@ impl VaultwardenClient {
         device_identifier: &str,
         allow_insecure_http: bool,
     ) -> Result<(), CoreError> {
-        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let normalized = normalize_email(email);
         let resp = self
             .http
-            .post(format!("{base}/api/two-factor/send-email-login"))
+            .post(format!("{}/two-factor/send-email-login", ep.api_url))
             .json(&serde_json::json!({
                 "email": normalized,
                 "masterPasswordHash": master_password_hash,
@@ -1433,12 +1563,12 @@ impl VaultwardenClient {
         recovery_code: &str,
         allow_insecure_http: bool,
     ) -> Result<(), CoreError> {
-        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let normalized = normalize_email(email);
         let clean_code: String = recovery_code.chars().filter(|c| !c.is_whitespace()).collect();
         let resp = self
             .http
-            .post(format!("{base}/api/accounts/recover-two-factor"))
+            .post(format!("{}/accounts/recover-two-factor", ep.api_url))
             .json(&serde_json::json!({
                 "email": normalized,
                 "masterPasswordHash": master_password_hash,
@@ -1466,7 +1596,7 @@ impl VaultwardenClient {
         server_url: &str,
         refresh_token: &str,
     ) -> Result<TokenResponse, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let form = [
             ("grant_type", "refresh_token"),
             ("client_id", "desktop"),
@@ -1474,7 +1604,7 @@ impl VaultwardenClient {
         ];
         let resp = self
             .http
-            .post(format!("{base}/identity/connect/token"))
+            .post(format!("{}/connect/token", ep.identity_url))
             .form(&form)
             .send()
             .await
@@ -1505,11 +1635,11 @@ impl VaultwardenClient {
         mut payload: RegisterRequest,
         allow_insecure_http: bool,
     ) -> Result<(), CoreError> {
-        let base = Self::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+        let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
 
         let verify_resp = self
             .http
-            .post(format!("{base}/identity/accounts/register/send-verification-email"))
+            .post(format!("{}/accounts/register/send-verification-email", ep.identity_url))
             .json(&serde_json::json!({
                 "email": payload.email,
                 "name": payload.name
@@ -1531,7 +1661,7 @@ impl VaultwardenClient {
                 if payload.token.is_some() {
                     let finish_resp = self
                         .http
-                        .post(format!("{base}/identity/accounts/register/finish"))
+                        .post(format!("{}/accounts/register/finish", ep.identity_url))
                         .json(&payload)
                         .send()
                         .await
@@ -1548,7 +1678,7 @@ impl VaultwardenClient {
 
         let resp = self
             .http
-            .post(format!("{base}/identity/accounts/register"))
+            .post(format!("{}/accounts/register", ep.identity_url))
             .json(&payload)
             .send()
             .await
@@ -1562,10 +1692,10 @@ impl VaultwardenClient {
     }
 
     pub async fn sync(&self, server_url: &str, access_token: &str) -> Result<SyncResponse, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .get(format!("{base}/api/sync?excludeDomains=true"))
+            .get(format!("{}/sync?excludeDomains=true", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1587,10 +1717,10 @@ impl VaultwardenClient {
         server_url: &str,
         access_token: &str,
     ) -> Result<String, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .get(format!("{base}/api/accounts/revision-date"))
+            .get(format!("{}/accounts/revision-date", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1612,10 +1742,10 @@ impl VaultwardenClient {
         access_token: &str,
         name_enc: &str,
     ) -> Result<FolderDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .post(format!("{base}/api/folders"))
+            .post(format!("{}/folders", ep.api_url))
             .bearer_auth(access_token)
             .json(&serde_json::json!({ "name": name_enc }))
             .send()
@@ -1638,10 +1768,10 @@ impl VaultwardenClient {
         id: &str,
         name_enc: &str,
     ) -> Result<FolderDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .put(format!("{base}/api/folders/{id}"))
+            .put(format!("{}/folders/{id}", ep.api_url))
             .bearer_auth(access_token)
             .json(&serde_json::json!({ "name": name_enc }))
             .send()
@@ -1663,10 +1793,10 @@ impl VaultwardenClient {
         access_token: &str,
         id: &str,
     ) -> Result<(), CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .delete(format!("{base}/api/folders/{id}"))
+            .delete(format!("{}/folders/{id}", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1686,11 +1816,11 @@ impl VaultwardenClient {
         cipher: &CipherDto,
         encrypted_for: &str,
     ) -> Result<CipherDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let payload = CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for));
         let resp = self
             .http
-            .post(format!("{base}/api/ciphers"))
+            .post(format!("{}/ciphers", ep.api_url))
             .bearer_auth(access_token)
             .json(&payload)
             .send()
@@ -1714,11 +1844,11 @@ impl VaultwardenClient {
         cipher: &CipherDto,
         encrypted_for: &str,
     ) -> Result<CipherDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let payload = CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for));
         let resp = self
             .http
-            .put(format!("{base}/api/ciphers/{id}"))
+            .put(format!("{}/ciphers/{id}", ep.api_url))
             .bearer_auth(access_token)
             .json(&payload)
             .send()
@@ -1743,14 +1873,14 @@ impl VaultwardenClient {
         collection_ids: &[String],
         encrypted_for: &str,
     ) -> Result<CipherDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let payload = CipherSharePayload {
             cipher: CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for)),
             collection_ids: collection_ids.to_vec(),
         };
         let resp = self
             .http
-            .put(format!("{base}/api/ciphers/{id}/share"))
+            .put(format!("{}/ciphers/{id}/share", ep.api_url))
             .bearer_auth(access_token)
             .json(&payload)
             .send()
@@ -1773,13 +1903,13 @@ impl VaultwardenClient {
         id: &str,
         collection_ids: &[String],
     ) -> Result<CipherDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let payload = CipherCollectionsPayload {
             collection_ids: collection_ids.to_vec(),
         };
         let resp = self
             .http
-            .put(format!("{base}/api/ciphers/{id}/collections"))
+            .put(format!("{}/ciphers/{id}/collections", ep.api_url))
             .bearer_auth(access_token)
             .json(&payload)
             .send()
@@ -1801,10 +1931,10 @@ impl VaultwardenClient {
         access_token: &str,
         id: &str,
     ) -> Result<(), CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .put(format!("{base}/api/ciphers/{id}/delete"))
+            .put(format!("{}/ciphers/{id}/delete", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1823,10 +1953,10 @@ impl VaultwardenClient {
         access_token: &str,
         id: &str,
     ) -> Result<CipherDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .put(format!("{base}/api/ciphers/{id}/restore"))
+            .put(format!("{}/ciphers/{id}/restore", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1847,10 +1977,10 @@ impl VaultwardenClient {
         access_token: &str,
         id: &str,
     ) -> Result<(), CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .delete(format!("{base}/api/ciphers/{id}"))
+            .delete(format!("{}/ciphers/{id}", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1872,7 +2002,7 @@ impl VaultwardenClient {
         key_enc: &str,
         encrypted_bytes: Vec<u8>,
     ) -> Result<CipherDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let part = multipart::Part::bytes(encrypted_bytes)
             .file_name(file_name_enc.to_string())
             .mime_str("application/octet-stream")
@@ -1883,7 +2013,7 @@ impl VaultwardenClient {
 
         let resp = self
             .http
-            .post(format!("{base}/api/ciphers/{cipher_id}/attachment"))
+            .post(format!("{}/ciphers/{cipher_id}/attachment", ep.api_url))
             .bearer_auth(access_token)
             .multipart(form)
             .send()
@@ -1906,11 +2036,12 @@ impl VaultwardenClient {
         cipher_id: &str,
         attachment_id: &str,
     ) -> Result<(), CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
             .delete(format!(
-                "{base}/api/ciphers/{cipher_id}/attachment/{attachment_id}"
+                "{}/ciphers/{cipher_id}/attachment/{attachment_id}",
+                ep.api_url
             ))
             .bearer_auth(access_token)
             .send()
@@ -1932,19 +2063,19 @@ impl VaultwardenClient {
         attachment_id: &str,
         direct_url: Option<&str>,
     ) -> Result<Vec<u8>, CoreError> {
+        let ep = self.resolve_request_endpoints(server_url)?;
         let target_url = if let Some(u) = direct_url {
             if u.starts_with("http://") || u.starts_with("https://") {
                 u.to_string()
             } else {
-                let base = self.normalize_request_url(server_url)?;
-                format!("{base}/{}", u.trim_start_matches('/'))
+                format!("{}/{}", ep.web_vault_url, u.trim_start_matches('/'))
             }
         } else {
-            let base = self.normalize_request_url(server_url)?;
             let meta_resp = self
                 .http
                 .get(format!(
-                    "{base}/api/ciphers/{cipher_id}/attachment/{attachment_id}"
+                    "{}/ciphers/{cipher_id}/attachment/{attachment_id}",
+                    ep.api_url
                 ))
                 .bearer_auth(access_token)
                 .send()
@@ -1965,14 +2096,15 @@ impl VaultwardenClient {
             if u.starts_with("http://") || u.starts_with("https://") {
                 u
             } else {
-                format!("{base}/{}", u.trim_start_matches('/'))
+                format!("{}/{}", ep.web_vault_url, u.trim_start_matches('/'))
             }
         };
 
-        let resp = self
-            .http
-            .get(&target_url)
-            .bearer_auth(access_token)
+        let mut req = self.http.get(&target_url);
+        if Self::url_matches_any_origin(&target_url, &[&ep.api_url, &ep.web_vault_url]) {
+            req = req.bearer_auth(access_token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| CoreError::Network(e.to_string()))?;
@@ -2059,10 +2191,10 @@ impl VaultwardenClient {
         server_url: &str,
         access_token: &str,
     ) -> Result<Vec<SendDto>, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .get(format!("{base}/api/sends"))
+            .get(format!("{}/sends", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -2092,10 +2224,10 @@ impl VaultwardenClient {
         access_token: &str,
         payload: &SendCreateUpdatePayload,
     ) -> Result<SendDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .post(format!("{base}/api/sends"))
+            .post(format!("{}/sends", ep.api_url))
             .bearer_auth(access_token)
             .json(payload)
             .send()
@@ -2119,11 +2251,11 @@ impl VaultwardenClient {
         encrypted_file_name: &str,
         encrypted_file_bytes: Vec<u8>,
     ) -> Result<SendDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         // 1. Try modern /api/sends/file/v2 two-step upload flow first
         let v2_resp = self
             .http
-            .post(format!("{base}/api/sends/file/v2"))
+            .post(format!("{}/sends/file/v2", ep.api_url))
             .bearer_auth(access_token)
             .json(payload)
             .send()
@@ -2147,8 +2279,14 @@ impl VaultwardenClient {
             let upload_url = if let Some(u) = v2.url.filter(|s| !s.trim().is_empty()) {
                 if u.starts_with("http://") || u.starts_with("https://") {
                     u
+                } else if ep.region == ServerRegion::SelfHosted {
+                    format!("{}/{}", ep.web_vault_url, u.trim_start_matches('/'))
                 } else {
-                    format!("{base}/{}", u.trim_start_matches('/'))
+                    format!(
+                        "{}/{}",
+                        ep.api_url,
+                        u.trim_start_matches('/').trim_start_matches("api/")
+                    )
                 }
             } else {
                 let file_id = send_dto
@@ -2157,22 +2295,31 @@ impl VaultwardenClient {
                     .and_then(|f| f.id.as_deref())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("file");
-                format!("{base}/api/sends/{}/file/{file_id}", send_dto.id)
+                format!("{}/sends/{}/file/{file_id}", ep.api_url, send_dto.id)
             };
 
-            let part = multipart::Part::bytes(encrypted_file_bytes)
-                .file_name(encrypted_file_name.to_string())
-                .mime_str("application/octet-stream")
-                .map_err(|e| CoreError::Network(e.to_string()))?;
-            let form = multipart::Form::new().part("data", part);
-            let up_resp = self
-                .http
-                .post(&upload_url)
-                .bearer_auth(access_token)
-                .multipart(form)
-                .send()
-                .await
-                .map_err(|e| CoreError::Network(e.to_string()))?;
+            let up_resp = if v2.file_upload_type == Some(1) {
+                self.http
+                    .put(&upload_url)
+                    .header("x-ms-blob-type", "BlockBlob")
+                    .body(encrypted_file_bytes)
+                    .send()
+                    .await
+                    .map_err(|e| CoreError::Network(e.to_string()))?
+            } else {
+                let part = multipart::Part::bytes(encrypted_file_bytes)
+                    .file_name(encrypted_file_name.to_string())
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| CoreError::Network(e.to_string()))?;
+                let form = multipart::Form::new().part("data", part);
+                self.http
+                    .post(&upload_url)
+                    .bearer_auth(access_token)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| CoreError::Network(e.to_string()))?
+            };
             let up_status = up_resp.status();
             if !up_status.is_success() {
                 let text = up_resp.text().await.unwrap_or_default();
@@ -2203,7 +2350,7 @@ impl VaultwardenClient {
             .part("data", part);
         let resp = self
             .http
-            .post(format!("{base}/api/sends/file"))
+            .post(format!("{}/sends/file", ep.api_url))
             .bearer_auth(access_token)
             .multipart(form)
             .send()
@@ -2226,10 +2373,10 @@ impl VaultwardenClient {
         id: &str,
         payload: &SendCreateUpdatePayload,
     ) -> Result<SendDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .put(format!("{base}/api/sends/{id}"))
+            .put(format!("{}/sends/{id}", ep.api_url))
             .bearer_auth(access_token)
             .json(payload)
             .send()
@@ -2251,10 +2398,10 @@ impl VaultwardenClient {
         access_token: &str,
         id: &str,
     ) -> Result<SendDto, CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .put(format!("{base}/api/sends/{id}/remove-password"))
+            .put(format!("{}/sends/{id}/remove-password", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -2275,10 +2422,10 @@ impl VaultwardenClient {
         access_token: &str,
         id: &str,
     ) -> Result<(), CoreError> {
-        let base = self.normalize_request_url(server_url)?;
+        let ep = self.resolve_request_endpoints(server_url)?;
         let resp = self
             .http
-            .delete(format!("{base}/api/sends/{id}"))
+            .delete(format!("{}/sends/{id}", ep.api_url))
             .bearer_auth(access_token)
             .send()
             .await
@@ -2421,5 +2568,57 @@ mod tests {
         let grad_pick = select_best_github_release(&graduated, true).unwrap();
         assert_eq!(grad_pick.tag_name, "v0.2.0");
         assert!(is_newer_semver("0.2.0-alpha.1", &grad_pick.tag_name));
+    }
+
+    #[test]
+    fn resolve_endpoints_supports_official_bitwarden_us_eu_and_self_hosted() {
+        for us_input in [
+            "https://vault.bitwarden.com",
+            "https://bitwarden.com/",
+            "https://api.bitwarden.com",
+            "https://identity.bitwarden.com",
+        ] {
+            let ep = VaultwardenClient::resolve_endpoints_with_policy(us_input, false).unwrap();
+            assert_eq!(ep.region, ServerRegion::BitwardenUs);
+            assert_eq!(ep.base_url, "https://vault.bitwarden.com");
+            assert_eq!(ep.web_vault_url, "https://vault.bitwarden.com");
+            assert_eq!(ep.api_url, "https://api.bitwarden.com");
+            assert_eq!(ep.identity_url, "https://identity.bitwarden.com");
+            assert_eq!(ep.notifications_url, "https://notifications.bitwarden.com");
+            assert_eq!(ep.icons_url, "https://icons.bitwarden.net");
+        }
+
+        for eu_input in [
+            "https://vault.bitwarden.eu",
+            "https://bitwarden.eu/",
+            "https://api.bitwarden.eu",
+            "https://identity.bitwarden.eu",
+        ] {
+            let ep = VaultwardenClient::resolve_endpoints_with_policy(eu_input, false).unwrap();
+            assert_eq!(ep.region, ServerRegion::BitwardenEu);
+            assert_eq!(ep.base_url, "https://vault.bitwarden.eu");
+            assert_eq!(ep.web_vault_url, "https://vault.bitwarden.eu");
+            assert_eq!(ep.api_url, "https://api.bitwarden.eu");
+            assert_eq!(ep.identity_url, "https://identity.bitwarden.eu");
+            assert_eq!(ep.notifications_url, "https://notifications.bitwarden.eu");
+            assert_eq!(ep.icons_url, "https://icons.bitwarden.net");
+        }
+
+        let sh = VaultwardenClient::resolve_endpoints_with_policy("https://vault.example.com/", false).unwrap();
+        assert_eq!(sh.region, ServerRegion::SelfHosted);
+        assert_eq!(sh.base_url, "https://vault.example.com");
+        assert_eq!(sh.api_url, "https://vault.example.com/api");
+        assert_eq!(sh.identity_url, "https://vault.example.com/identity");
+        assert_eq!(sh.notifications_url, "https://vault.example.com/notifications");
+        assert_eq!(sh.icons_url, "https://vault.example.com/icons");
+
+        let sub = VaultwardenClient::resolve_endpoints_with_policy("https://example.com/bw/", false).unwrap();
+        assert_eq!(sub.region, ServerRegion::SelfHosted);
+        assert_eq!(sub.api_url, "https://example.com/bw/api");
+
+        let custom_port =
+            VaultwardenClient::resolve_endpoints_with_policy("https://vault.bitwarden.com:8443", false).unwrap();
+        assert_eq!(custom_port.region, ServerRegion::SelfHosted);
+        assert_eq!(custom_port.api_url, "https://vault.bitwarden.com:8443/api");
     }
 }

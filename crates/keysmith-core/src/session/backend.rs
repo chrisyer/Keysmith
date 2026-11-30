@@ -2,12 +2,15 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::UserSymmetricKey;
+use crate::crypto::{
+    decrypt_pin_with_local_km, encrypt_pin_with_local_km, wrap_key_with_pin, PinEnvelope,
+    UserSymmetricKey,
+};
 use crate::domain::{
     AccountMode, ItemAttachment, ItemDetail, LocalSessionInfo, OrganizationInfo, SendItem,
     SyncStatus, Vault, DEFAULT_QUICK_ACCESS_SHORTCUT,
@@ -18,7 +21,7 @@ use crate::local_vault::format::{OuterHeader, UnknownAttachmentRecord};
 use crate::local_vault::io::LocalFileCoordinator;
 use crate::local_vault::schema::{LocalAttachmentRecord, LocalVaultDocument};
 use crate::protocol::{CipherDto, SendDto};
-use crate::storage::StoredAccount;
+use crate::storage::{Storage, StoredAccount};
 
 use super::working_set::WorkingSet;
 
@@ -245,6 +248,126 @@ pub(crate) struct UnlockedMemory {
     pub backend: BackendState,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PinSessionStatus {
+    pub enabled: bool,
+    pub unlock_available: bool,
+    pub require_master_password_on_restart: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct EphemeralPinEntry {
+    pub envelope: PinEnvelope,
+    pub failed_attempts: u8,
+}
+
+pub(crate) enum PinVaultKey {
+    Cloud(UserSymmetricKey),
+    Local(LocalTransformedKey),
+}
+
+impl PinVaultKey {
+    pub fn raw_bytes(&self) -> Zeroizing<Vec<u8>> {
+        match self {
+            Self::Cloud(usk) => Zeroizing::new(usk.to_bytes().to_vec()),
+            Self::Local(km) => Zeroizing::new(km.as_bytes().to_vec()),
+        }
+    }
+
+    pub fn encrypt_pin(&self, pin: &str) -> Result<String, CoreError> {
+        match self {
+            Self::Cloud(usk) => usk.encrypt_string(pin),
+            Self::Local(km) => encrypt_pin_with_local_km(pin, km.as_bytes()),
+        }
+    }
+
+    pub fn decrypt_pin(&self, enc: &str) -> Result<Zeroizing<String>, CoreError> {
+        match self {
+            Self::Cloud(usk) => usk.decrypt_string_authenticated(enc),
+            Self::Local(km) => decrypt_pin_with_local_km(enc, km.as_bytes()),
+        }
+    }
+}
+
+pub(crate) fn compute_pin_status(
+    storage: &Storage,
+    scope_key: Option<&str>,
+    ephemeral_pins: &HashMap<String, EphemeralPinEntry>,
+) -> PinSessionStatus {
+    let Some(key) = scope_key.filter(|s| !s.trim().is_empty()) else {
+        return PinSessionStatus::default();
+    };
+    let Ok(Some(row)) = storage.get_pin_unlock_record(key) else {
+        return PinSessionStatus::default();
+    };
+    let unlock_available = if row.require_master_password_on_restart {
+        ephemeral_pins.contains_key(key)
+    } else {
+        row.persistent_envelope_json
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
+    PinSessionStatus {
+        enabled: true,
+        unlock_available,
+        require_master_password_on_restart: row.require_master_password_on_restart,
+    }
+}
+
+pub(crate) async fn rehydrate_ephemeral_pin_after_unlock(
+    storage: &Storage,
+    state: &RwLock<CoreState>,
+    scope_key: &str,
+    vault_key: PinVaultKey,
+) {
+    let Ok(Some(row)) = storage.get_pin_unlock_record(scope_key) else {
+        return;
+    };
+    if row.failed_attempts > 0 {
+        let _ = storage.set_pin_failed_attempts(scope_key, 0);
+    }
+
+    let need_rehydrate = if row.require_master_password_on_restart {
+        let has_ephemeral = state
+            .read()
+            .map(|g| g.ephemeral_pins.contains_key(scope_key))
+            .unwrap_or(false);
+        !has_ephemeral
+    } else {
+        false
+    };
+
+    if need_rehydrate {
+        if let Some(enc_pin) = row.vault_encrypted_pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let enc_owned = enc_pin.to_string();
+            if let Ok(Ok(envelope)) = tokio::task::spawn_blocking(move || {
+                let pin = vault_key.decrypt_pin(&enc_owned)?;
+                let raw_key = vault_key.raw_bytes();
+                wrap_key_with_pin(&pin, &raw_key)
+            })
+            .await
+            {
+                if let Ok(mut guard) = state.write() {
+                    if guard.active_pin_scope_key().as_deref() == Some(scope_key) {
+                        guard.ephemeral_pins.insert(
+                            scope_key.to_string(),
+                            EphemeralPinEntry {
+                                envelope,
+                                failed_attempts: 0,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = state.write() {
+        guard.refresh_pin_status(storage);
+    }
+}
+
 pub(crate) struct CoreState {
     pub mode: AccountMode,
     pub account: Option<StoredAccount>,
@@ -256,6 +379,8 @@ pub(crate) struct CoreState {
     pub sync_status: SyncStatus,
     pub last_activity: Instant,
     pub last_server_revision: Option<String>,
+    pub ephemeral_pins: HashMap<String, EphemeralPinEntry>,
+    pub pin_status: PinSessionStatus,
 }
 
 impl CoreState {
@@ -266,5 +391,20 @@ impl CoreState {
             ));
         }
         Ok(())
+    }
+
+    pub fn active_pin_scope_key(&self) -> Option<String> {
+        match self.mode {
+            AccountMode::Cloud => self.account.as_ref().map(|a| format!("cloud:{}", a.id)),
+            AccountMode::Local => self
+                .local_info
+                .as_ref()
+                .map(|l| format!("local:{}", l.vault_id.trim().to_ascii_lowercase())),
+        }
+    }
+
+    pub fn refresh_pin_status(&mut self, storage: &Storage) {
+        let scope = self.active_pin_scope_key();
+        self.pin_status = compute_pin_status(storage, scope.as_deref(), &self.ephemeral_pins);
     }
 }

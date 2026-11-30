@@ -280,6 +280,9 @@ export interface KeysmithClient {
   sessionUpdatePreferences(patch: SessionPreferencesPatch): Promise<SessionState>;
   sessionUnlockPassword(masterPassword: string): Promise<SessionState>;
   sessionUnlockBiometric(): Promise<SessionState>;
+  sessionEnablePin(pin: string, requireMasterPasswordOnRestart: boolean): Promise<SessionState>;
+  sessionDisablePin(): Promise<SessionState>;
+  sessionUnlockPin(pin: string): Promise<SessionState>;
   sessionLock(reason?: string): Promise<void>;
   sessionTouchActivity(): Promise<void>;
 
@@ -436,7 +439,7 @@ export interface KeysmithClient {
   appQuit(): Promise<void>;
 }
 
-async function invokeCore<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+export async function invokeCore<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   try {
     return await invoke<T>(cmd, args);
   } catch (err) {
@@ -625,6 +628,18 @@ class KeysmithTauriClient implements KeysmithClient {
 
   sessionUnlockBiometric(): Promise<SessionState> {
     return invokeCore<SessionState>('session_unlock_biometric');
+  }
+
+  sessionEnablePin(pin: string, requireMasterPasswordOnRestart: boolean): Promise<SessionState> {
+    return invokeCore<SessionState>('session_enable_pin', { pin, requireMasterPasswordOnRestart });
+  }
+
+  sessionDisablePin(): Promise<SessionState> {
+    return invokeCore<SessionState>('session_disable_pin');
+  }
+
+  sessionUnlockPin(pin: string): Promise<SessionState> {
+    return invokeCore<SessionState>('session_unlock_pin', { pin });
   }
 
   sessionLock(reason = 'manual'): Promise<void> {
@@ -1321,7 +1336,28 @@ class KeysmithPrototypeClient implements KeysmithClient {
     travelMode: false,
     trashAutoPurgeDays: 30,
     sshBiometricConfirm: true,
+    pinEnabled: false,
+    pinUnlockAvailable: false,
+    pinRequireMasterPasswordOnRestart: true,
   };
+
+  private mockPins = new Map<
+    string,
+    { pin: string; requireMasterPasswordOnRestart: boolean; failedAttempts: number }
+  >();
+
+  private currentPinScope(): string {
+    const mode = this.session.mode ?? 'cloud';
+    const id = mode === 'local' ? (this.session.local?.vaultId ?? this.session.accountId) : this.session.accountId;
+    return `${mode}:${id}`;
+  }
+
+  private applyMockPinFields(): void {
+    const rec = this.mockPins.get(this.currentPinScope());
+    this.session.pinEnabled = Boolean(rec);
+    this.session.pinUnlockAvailable = Boolean(rec);
+    this.session.pinRequireMasterPasswordOnRestart = rec?.requireMasterPasswordOnRestart ?? true;
+  }
 
   private syncStatusState: SyncStatus = {
     state: 'idle',
@@ -1505,7 +1541,52 @@ class KeysmithPrototypeClient implements KeysmithClient {
   async sessionUnlockBiometric(): Promise<SessionState> {
     await new Promise((r) => setTimeout(r, 420));
     this.session = { ...this.session, status: 'Unlocked' };
+    this.applyMockPinFields();
     this.emit('session:state_changed', { status: 'Unlocked', reason: 'biometric' });
+    return { ...this.session };
+  }
+
+  async sessionEnablePin(
+    pin: string,
+    requireMasterPasswordOnRestart: boolean,
+  ): Promise<SessionState> {
+    if (pin.trim().length < 4) {
+      throw new Error('PIN must be at least 4 characters');
+    }
+    this.mockPins.set(this.currentPinScope(), {
+      pin,
+      requireMasterPasswordOnRestart,
+      failedAttempts: 0,
+    });
+    this.applyMockPinFields();
+    return { ...this.session };
+  }
+
+  async sessionDisablePin(): Promise<SessionState> {
+    this.mockPins.delete(this.currentPinScope());
+    this.applyMockPinFields();
+    return { ...this.session };
+  }
+
+  async sessionUnlockPin(pin: string): Promise<SessionState> {
+    const scope = this.currentPinScope();
+    const rec = this.mockPins.get(scope);
+    if (!rec) {
+      throw new Error('PIN unlock is not enabled');
+    }
+    if (pin !== rec.pin) {
+      rec.failedAttempts += 1;
+      if (rec.failedAttempts >= 5) {
+        this.mockPins.delete(scope);
+        this.applyMockPinFields();
+        throw new Error('Too many incorrect PIN attempts; PIN unlock has been disabled.');
+      }
+      throw new Error(`Incorrect PIN (${5 - rec.failedAttempts} attempts remaining)`);
+    }
+    rec.failedAttempts = 0;
+    this.session = { ...this.session, status: 'Unlocked' };
+    this.applyMockPinFields();
+    this.emit('session:state_changed', { status: 'Unlocked', reason: 'pin' });
     return { ...this.session };
   }
 
@@ -1563,6 +1644,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
       serverUrl: this.session.serverUrl || 'https://vault.example.com',
       status: 'Locked',
     };
+    this.applyMockPinFields();
     this.emit('session:state_changed', { status: 'Locked', reason: 'account_switch' });
     return structuredClone(this.session);
   }
@@ -2302,6 +2384,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
         readOnlyHigherMinor: false,
       },
     };
+    this.applyMockPinFields();
     this.emit('session:state_changed', { status: 'Locked', reason: 'local_switch' });
     return structuredClone(this.session);
   }

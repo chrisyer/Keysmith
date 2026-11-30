@@ -5,6 +5,7 @@ import {
   Check,
   Cloud,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
@@ -69,6 +70,7 @@ import {
 } from '../../utils/files';
 import { formatDateTime } from '../../utils/format';
 import { formatLocalVaultError } from '../../utils/localErrors';
+import { openExternalUrl } from '../../utils/opener';
 import {
   DEFAULT_GLOBAL_QUICK_ACCESS_SHORTCUT,
   DEFAULT_SHORTCUTS,
@@ -127,9 +129,15 @@ export function SettingsModal() {
   const travelMode = useSessionStore((s) => Boolean(s.travelMode));
   const trashAutoPurgeDays = useSessionStore((s) => s.trashAutoPurgeDays ?? 30);
   const sshBiometricConfirm = useSessionStore((s) => Boolean(s.sshBiometricConfirm));
+  const pinEnabled = useSessionStore((s) => Boolean(s.pinEnabled));
+  const pinRequireMasterPasswordOnRestart = useSessionStore(
+    (s) => s.pinRequireMasterPasswordOnRestart ?? true,
+  );
   const appSettings = useSessionStore((s) => s.appSettings);
 
   const updatePreferences = useSessionStore((s) => s.updatePreferences);
+  const enablePin = useSessionStore((s) => s.enablePin);
+  const disablePin = useSessionStore((s) => s.disablePin);
   const updateAppSettings = useSessionStore((s) => s.updateAppSettings);
   const refreshSessionState = useSessionStore((s) => s.refreshSessionState);
   const updateProfile = useSessionStore((s) => s.updateProfile);
@@ -229,6 +237,32 @@ export function SettingsModal() {
   const [emergencyBusy, setEmergencyBusy] = useState(false);
   const [twoFactorDeviceRemembered, setTwoFactorDeviceRemembered] = useState(false);
   const [forgetting2faDevice, setForgetting2faDevice] = useState(false);
+
+  const [pinSetupOpen, setPinSetupOpen] = useState(false);
+  const [pinDraft, setPinDraft] = useState('');
+  const [pinConfirmDraft, setPinConfirmDraft] = useState('');
+  const [pinShow, setPinShow] = useState(false);
+  const [pinRequireRestartDraft, setPinRequireRestartDraft] = useState(true);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPinSetupOpen(false);
+    setPinDraft('');
+    setPinConfirmDraft('');
+    setPinError(null);
+  }, [open, tab, mode, local?.vaultId, email, serverUrl]);
+
+  useEffect(() => {
+    if (!confirmLogout) return;
+    const raf = requestAnimationFrame(() => {
+      const el = contentScrollRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [confirmLogout]);
 
   const [maskedProvider, setMaskedProvider] = useState<MaskedEmailProvider>('catch_all');
   const [maskedDomain, setMaskedDomain] = useState('');
@@ -768,8 +802,8 @@ export function SettingsModal() {
       closedBy="any"
       className="rounded-xl w-[min(740px,94vw)] shadow-2xl"
     >
-      <div className="flex flex-col max-h-[85dvh]">
-        <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
+      <div className="flex flex-col h-[min(660px,calc(100dvh-48px))] max-h-[calc(100dvh-48px)] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between shrink-0">
           <h1 id="settings-title" className="text-base font-semibold text-[var(--text-primary)]">
             {dict.settings.title}
           </h1>
@@ -783,8 +817,8 @@ export function SettingsModal() {
           </button>
         </div>
 
-        <div className="flex flex-1 min-h-[420px] overflow-hidden">
-          <nav className="w-48 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 flex flex-col gap-0.5">
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <nav className="w-48 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 flex flex-col gap-0.5 overflow-y-auto ks-scroll">
             {(
               [
                 { id: 'appearance', label: dict.settings.tabs.appearance, icon: Palette },
@@ -816,7 +850,7 @@ export function SettingsModal() {
             })}
           </nav>
 
-          <div ref={contentScrollRef} className="flex-1 overflow-y-auto ks-scroll p-5">
+          <div ref={contentScrollRef} className="flex-1 min-h-0 overflow-y-auto ks-scroll p-5 pb-8">
             {tab === 'appearance' && (
               <div className="flex flex-col gap-5 text-[13px]">
                 <div>
@@ -1080,6 +1114,203 @@ export function SettingsModal() {
                     </div>
                   </div>
                 )}
+
+                {/* PIN Unlock */}
+                <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+                  <div className="flex items-center justify-between gap-4 p-3.5">
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--text-primary)]">{dict.settings.pinUnlock}</div>
+                      <div className="text-xs text-[var(--text-secondary)] mt-0.5">{dict.settings.pinUnlockDesc}</div>
+                      {pinEnabled && !pinSetupOpen && (
+                        <div className="text-[11px] text-[var(--accent-primary)] mt-1">
+                          {pinRequireMasterPasswordOnRestart
+                            ? dict.settings.pinStatusRestartMaster
+                            : dict.settings.pinStatusPersistent}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      {pinEnabled && !pinSetupOpen && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPinDraft('');
+                            setPinConfirmDraft('');
+                            setPinError(null);
+                            setPinRequireRestartDraft(pinRequireMasterPasswordOnRestart);
+                            setPinSetupOpen(true);
+                          }}
+                          className="px-2.5 py-1 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+                        >
+                          {dict.settings.pinChangeBtn}
+                        </button>
+                      )}
+                      <input
+                        type="checkbox"
+                        checked={pinEnabled || pinSetupOpen}
+                        disabled={pinBusy}
+                        onChange={async (e) => {
+                          const next = e.target.checked;
+                          if (next) {
+                            setPinDraft('');
+                            setPinConfirmDraft('');
+                            setPinError(null);
+                            setPinRequireRestartDraft(true);
+                            setPinSetupOpen(true);
+                            return;
+                          }
+                          if (pinSetupOpen && !pinEnabled) {
+                            setPinSetupOpen(false);
+                            setPinDraft('');
+                            setPinConfirmDraft('');
+                            setPinError(null);
+                            return;
+                          }
+                          setPinBusy(true);
+                          try {
+                            await disablePin();
+                            setPinSetupOpen(false);
+                            showToast({
+                              label: dict.settings.pinUnlock,
+                              text: dict.settings.pinDisabledToast,
+                              kind: 'info',
+                            });
+                          } catch (err) {
+                            showToast({
+                              label: dict.settings.pinUnlock,
+                              text: err instanceof Error ? err.message : String(err),
+                              kind: 'warning',
+                            });
+                          } finally {
+                            setPinBusy(false);
+                          }
+                        }}
+                        className="ks-checkbox shrink-0"
+                        aria-label={dict.settings.pinUnlock}
+                      />
+                    </div>
+                  </div>
+
+                  {pinSetupOpen && (
+                    <div className="px-3.5 pb-3.5 pt-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40 flex flex-col gap-2.5">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <label className="flex flex-col gap-1">
+                          <span className="text-xs font-medium text-[var(--text-secondary)]">
+                            {dict.settings.pinInputLabel}
+                          </span>
+                          <div className="relative flex items-center">
+                            <input
+                              type={pinShow ? 'text' : 'password'}
+                              value={pinDraft}
+                              onChange={(e) => {
+                                setPinDraft(e.target.value);
+                                setPinError(null);
+                              }}
+                              autoComplete="off"
+                              placeholder={dict.settings.pinInputPlaceholder}
+                              className="ks-input w-full pr-8 font-mono-tabular border-[var(--border-strong)]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setPinShow((v) => !v)}
+                              aria-label={pinShow ? dict.common.hide : dict.common.show}
+                              className="absolute right-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              {pinShow ? <EyeOff size={13} /> : <Eye size={13} />}
+                            </button>
+                          </div>
+                        </label>
+                        <label className="flex flex-col gap-1">
+                          <span className="text-xs font-medium text-[var(--text-secondary)]">
+                            {dict.settings.pinConfirmLabel}
+                          </span>
+                          <input
+                            type={pinShow ? 'text' : 'password'}
+                            value={pinConfirmDraft}
+                            onChange={(e) => {
+                              setPinConfirmDraft(e.target.value);
+                              setPinError(null);
+                            }}
+                            autoComplete="off"
+                            placeholder={dict.settings.pinConfirmPlaceholder}
+                            className="ks-input w-full font-mono-tabular border-[var(--border-strong)]"
+                          />
+                        </label>
+                      </div>
+
+                      <label className="flex items-start gap-2 cursor-pointer pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={pinRequireRestartDraft}
+                          onChange={(e) => setPinRequireRestartDraft(e.target.checked)}
+                          className="ks-checkbox mt-0.5 shrink-0"
+                        />
+                        <div className="text-xs">
+                          <div className="font-medium text-[var(--text-primary)]">
+                            {dict.settings.pinRequireMasterOnRestart}
+                          </div>
+                          <div className="text-[var(--text-muted)] mt-0.5 leading-snug">
+                            {dict.settings.pinRequireMasterOnRestartDesc}
+                          </div>
+                        </div>
+                      </label>
+
+                      {pinError && (
+                        <p className="text-xs text-[var(--status-danger)]">{pinError}</p>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={pinBusy}
+                          onClick={() => {
+                            setPinSetupOpen(false);
+                            setPinDraft('');
+                            setPinConfirmDraft('');
+                            setPinError(null);
+                          }}
+                          className="px-3 py-1.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-secondary)] cursor-pointer"
+                        >
+                          {dict.common.cancel}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pinBusy || !pinDraft || !pinConfirmDraft}
+                          onClick={async () => {
+                            if (pinDraft.trim().length < 4) {
+                              setPinError(dict.settings.pinTooShortError);
+                              return;
+                            }
+                            if (pinDraft !== pinConfirmDraft) {
+                              setPinError(dict.settings.pinMismatchError);
+                              return;
+                            }
+                            setPinBusy(true);
+                            setPinError(null);
+                            try {
+                              await enablePin(pinDraft, pinRequireRestartDraft);
+                              setPinSetupOpen(false);
+                              setPinDraft('');
+                              setPinConfirmDraft('');
+                              showToast({
+                                label: dict.settings.pinUnlock,
+                                text: dict.settings.pinEnabledToast,
+                                kind: 'info',
+                              });
+                            } catch (err) {
+                              setPinError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setPinBusy(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                        >
+                          {pinBusy ? dict.settings.pinSavingBtn : dict.settings.pinSaveBtn}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]">
                   <div>
@@ -3620,16 +3851,18 @@ export function SettingsModal() {
                       ) : null}
                     </div>
 
-                    {twoFactorDeviceRemembered && (
-                      <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="font-semibold text-[var(--text-primary)]">
-                            {dict.settings.twoFactorRememberedTitle}
-                          </div>
-                          <div className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
-                            {dict.settings.twoFactorRememberedDesc}
-                          </div>
+                    <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[var(--text-primary)]">
+                          {dict.settings.twoFactorRememberedTitle}
                         </div>
+                        <div className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                          {twoFactorDeviceRemembered
+                            ? dict.settings.twoFactorRememberedDesc
+                            : dict.settings.twoFactorNotRememberedDesc}
+                        </div>
+                      </div>
+                      {twoFactorDeviceRemembered ? (
                         <button
                           type="button"
                           disabled={forgetting2faDevice}
@@ -3657,8 +3890,19 @@ export function SettingsModal() {
                         >
                           {dict.settings.twoFactorForgetDeviceBtn}
                         </button>
-                      </div>
-                    )}
+                      ) : (
+                        serverUrl && (
+                          <button
+                            type="button"
+                            onClick={() => void openExternalUrl(serverUrl)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0 whitespace-nowrap"
+                          >
+                            <ExternalLink size={12} />
+                            {dict.settings.twoFactorManageWebVaultBtn}
+                          </button>
+                        )
+                      )}
+                    </div>
 
                     <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3">
                       <div className="min-w-0">

@@ -33,7 +33,7 @@ export function NewItemModal() {
       closedBy="any"
       className="rounded-xl w-[min(620px,92vw)] shadow-2xl"
     >
-      <div className="p-5 flex flex-col gap-3.5 max-h-[min(700px,calc(100dvh-48px))]">
+      <div className="p-5 flex flex-col gap-3.5 h-[min(680px,calc(100dvh-64px))] max-h-[calc(100dvh-64px)] overflow-hidden">
         <div className="flex items-center justify-between gap-3 shrink-0">
           <div>
             <h1 id="new-item-title" className="text-base font-semibold text-[var(--text-primary)]">
@@ -65,24 +65,26 @@ export function NewItemModal() {
           />
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 flex-1 min-h-0 overflow-y-auto ks-scroll pr-1 pb-1">
-          {filtered.map((tpl) => {
-            const label = dict.categories[tpl.category] ?? tpl.label;
-            return (
-              <button
-                key={tpl.category}
-                type="button"
-                onClick={() => {
-                  setFilter('');
-                  startCreatingDraft(tpl.category);
-                }}
-                className="p-3 rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-selected)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)]/40 flex items-center gap-3 text-left transition-colors cursor-pointer"
-              >
-                <ItemIconBadge category={tpl.category} title={label} size="md" />
-                <span className="text-[13.5px] font-medium text-[var(--text-primary)]">{label}</span>
-              </button>
-            );
-          })}
+        <div className="flex-1 min-h-0 overflow-y-auto ks-scroll pr-1 pb-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {filtered.map((tpl) => {
+              const label = dict.categories[tpl.category] ?? tpl.label;
+              return (
+                <button
+                  key={tpl.category}
+                  type="button"
+                  onClick={() => {
+                    setFilter('');
+                    startCreatingDraft(tpl.category);
+                  }}
+                  className="p-3 rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-selected)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)]/40 flex items-center gap-3 text-left transition-colors cursor-pointer"
+                >
+                  <ItemIconBadge category={tpl.category} title={label} size="md" />
+                  <span className="text-[13.5px] font-medium text-[var(--text-primary)]">{label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
     </ModalDialog>

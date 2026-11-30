@@ -744,6 +744,12 @@ pub struct SessionState {
     pub trash_auto_purge_days: u32,
     #[serde(default)]
     pub ssh_biometric_confirm: bool,
+    #[serde(default)]
+    pub pin_enabled: bool,
+    #[serde(default)]
+    pub pin_unlock_available: bool,
+    #[serde(default)]
+    pub pin_require_master_password_on_restart: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

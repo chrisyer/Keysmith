@@ -5,6 +5,7 @@ import {
   Fingerprint,
   Globe,
   HardDrive,
+  KeyRound,
   Loader2,
   Lock,
   LogOut,
@@ -27,7 +28,6 @@ import {
 } from '../../services/tauriClient';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
-import { useVaultStore } from '../../stores/vaultStore';
 import { formatLocalVaultError } from '../../utils/localErrors';
 
 export function LockScreen() {
@@ -43,24 +43,30 @@ export function LockScreen() {
   const displayName = useSessionStore((s) => s.displayName);
   const serverUrl = useSessionStore((s) => s.serverUrl);
   const biometricEnabled = useSessionStore((s) => s.biometricEnabled);
+  const pinEnabled = useSessionStore((s) => Boolean(s.pinEnabled));
+  const pinUnlockAvailable = useSessionStore((s) => Boolean(s.pinUnlockAvailable));
   const savedAccounts = useSessionStore((s) => s.savedAccounts);
   const localProfiles = useSessionStore((s) => s.localProfiles);
   const unlockWithPassword = useSessionStore((s) => s.unlockWithPassword);
+  const unlockWithPin = useSessionStore((s) => s.unlockWithPin);
   const unlockWithBiometric = useSessionStore((s) => s.unlockWithBiometric);
+  const refreshSessionState = useSessionStore((s) => s.refreshSessionState);
   const switchAccount = useSessionStore((s) => s.switchAccount);
   const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
   const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const logout = useSessionStore((s) => s.logout);
 
-  const getFilter = useUiStore((s) => s.getFilter);
   const setPendingLocalAuthTarget = useUiStore((s) => s.setPendingLocalAuthTarget);
-  const refreshAll = useVaultStore((s) => s.refreshAll);
 
   const localMode = isLocalMode(mode);
   const requiresKeyFile = Boolean(localMode && local?.requiresKeyFile);
 
   const [password, setPassword] = useState('');
+  const [pin, setPin] = useState('');
+  const [unlockMethod, setUnlockMethod] = useState<'pin' | 'password'>(() =>
+    pinUnlockAvailable ? 'pin' : 'password',
+  );
   const [useOptionalKeyFile, setUseOptionalKeyFile] = useState(requiresKeyFile);
   const [keyFile, setKeyFile] = useState<KeyFileSelection>({ path: '' });
   const [error, setError] = useState<string | null>(null);
@@ -77,8 +83,10 @@ export function LockScreen() {
   useEffect(() => {
     setUseOptionalKeyFile(requiresKeyFile);
     setKeyFile({ path: '' });
+    setPin('');
+    setUnlockMethod(pinUnlockAvailable ? 'pin' : 'password');
     setError(null);
-  }, [accountId, requiresKeyFile]);
+  }, [accountId, requiresKeyFile, pinUnlockAvailable]);
 
   useEffect(() => {
     void refreshSavedAccounts();
@@ -104,7 +112,6 @@ export function LockScreen() {
             }
           : undefined,
       );
-      await refreshAll(getFilter());
     } catch (err) {
       setPassword('');
       const code = extractLocalVaultErrorCode(err);
@@ -113,6 +120,23 @@ export function LockScreen() {
       }
       setError(localMode ? formatLocalVaultError(err, dict) : err instanceof Error ? err.message : 'Incorrect master password');
       triggerShake();
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
+  const handlePinUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pin) return;
+    setUnlocking(true);
+    setError(null);
+    try {
+      await unlockWithPin(pin);
+    } catch (err) {
+      setPin('');
+      setError(err instanceof Error ? err.message : 'Incorrect PIN');
+      triggerShake();
+      void refreshSessionState().catch(() => {});
     } finally {
       setUnlocking(false);
     }
@@ -129,7 +153,6 @@ export function LockScreen() {
       setError(null);
       try {
         await unlockWithBiometric();
-        await refreshAll(getFilter());
       } catch (err) {
         if (isAuto) {
           setError(dict.lock.biometricFailedFallback);
@@ -143,7 +166,7 @@ export function LockScreen() {
         setTouchScanning(false);
       }
     },
-    [dict, getFilter, localMode, refreshAll, unlockWithBiometric],
+    [dict, localMode, unlockWithBiometric],
   );
 
   useEffect(() => {
@@ -400,78 +423,149 @@ export function LockScreen() {
         {hasQuickUnlock && (
           <div className="w-full flex items-center gap-2.5 mt-4 mb-2">
             <div className="h-px flex-1 bg-[var(--border-subtle)]" />
-            <span className="text-xs text-[var(--text-muted)]">{dict.lock.orMasterPassword}</span>
+            <span className="text-xs text-[var(--text-muted)]">
+              {pinUnlockAvailable && unlockMethod === 'pin' ? dict.lock.orPin : dict.lock.orMasterPassword}
+            </span>
             <div className="h-px flex-1 bg-[var(--border-subtle)]" />
           </div>
         )}
 
-        {/* Master Password (+ Key File in Local Mode) */}
-        <form
-          onSubmit={(e) => void handlePasswordUnlock(e)}
-          className={`w-full ${hasQuickUnlock ? 'mt-1' : 'mt-5'} flex flex-col gap-2.5`}
-        >
-          <div className={`relative flex items-center ${shaking ? 'ks-shake' : ''}`}>
-            <input
-              ref={passwordInputRef}
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoFocus={!hasQuickUnlock}
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              placeholder={
-                inTauri
-                  ? dict.lock.unlockPlaceholder
-                  : fmt(dict.lock.demoUnlockPlaceholder, { pw: 'keysmith' })
-              }
-              aria-label={dict.auth.masterPassword}
-              className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13.5px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/20 focus:outline-none transition-colors"
-            />
-            <button
-              type="submit"
-              disabled={unlocking || !password}
-              aria-label={dict.lock.unlockBtn}
-              className="absolute right-1.5 p-1.5 rounded-md bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] disabled:opacity-40 text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors cursor-pointer"
-            >
-              {unlocking ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} />}
-            </button>
-          </div>
-
-          {localMode && (
-            <div className="w-full text-left flex flex-col gap-1.5">
-              {requiresKeyFile ? (
-                <div className="text-[11px] font-medium text-[var(--accent-primary)] flex items-center gap-1">
-                  <FileKey2 size={12} />
-                  {dict.localVault.keyFileRequiredPrompt}
-                </div>
-              ) : (
-                <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={useOptionalKeyFile}
-                    onChange={(e) => setUseOptionalKeyFile(e.target.checked)}
-                    className="ks-checkbox"
-                  />
-                  <span>{dict.localVault.useOptionalKeyFile}</span>
-                </label>
-              )}
-              {(requiresKeyFile || useOptionalKeyFile) && (
-                <KeyFileInput
-                  compact
-                  value={keyFile}
-                  onChange={setKeyFile}
-                  onHint={(m) => setError(m)}
-                />
-              )}
+        {/* PIN Unlock or Master Password (+ Key File in Local Mode) */}
+        {pinUnlockAvailable && unlockMethod === 'pin' ? (
+          <form
+            onSubmit={(e) => void handlePinUnlock(e)}
+            className={`w-full ${hasQuickUnlock ? 'mt-1' : 'mt-5'} flex flex-col gap-2.5`}
+          >
+            <div className={`relative flex items-center ${shaking ? 'ks-shake' : ''}`}>
+              <KeyRound size={15} className="absolute left-3 text-[var(--text-muted)] pointer-events-none" />
+              <input
+                ref={passwordInputRef}
+                type="password"
+                value={pin}
+                onChange={(e) => setPin(e.target.value)}
+                autoFocus={!hasQuickUnlock}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                placeholder={dict.lock.pinPlaceholder}
+                aria-label={dict.lock.pinLabel}
+                className="w-full h-11 pl-9 pr-11 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13.5px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/20 focus:outline-none transition-colors"
+              />
+              <button
+                type="submit"
+                disabled={unlocking || !pin}
+                aria-label={dict.lock.unlockBtn}
+                className="absolute right-1.5 p-1.5 rounded-md bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] disabled:opacity-40 text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors cursor-pointer"
+              >
+                {unlocking ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} />}
+              </button>
             </div>
-          )}
 
-          {error && (
-            <p className="text-xs text-[var(--status-danger)] text-left px-0.5 leading-snug">{error}</p>
-          )}
-        </form>
+            {error && (
+              <p className="text-xs text-[var(--status-danger)] text-left px-0.5 leading-snug">{error}</p>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setPin('');
+                setError(null);
+                setUnlockMethod('password');
+              }}
+              className="text-xs text-[var(--accent-primary)] hover:underline text-center pt-0.5 cursor-pointer"
+            >
+              {dict.lock.useMasterPasswordInstead}
+            </button>
+          </form>
+        ) : (
+          <form
+            onSubmit={(e) => void handlePasswordUnlock(e)}
+            className={`w-full ${hasQuickUnlock ? 'mt-1' : 'mt-5'} flex flex-col gap-2.5`}
+          >
+            <div className={`relative flex items-center ${shaking ? 'ks-shake' : ''}`}>
+              <input
+                ref={passwordInputRef}
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoFocus={!hasQuickUnlock}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                placeholder={
+                  inTauri
+                    ? dict.lock.unlockPlaceholder
+                    : fmt(dict.lock.demoUnlockPlaceholder, { pw: 'keysmith' })
+                }
+                aria-label={dict.auth.masterPassword}
+                className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13.5px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/20 focus:outline-none transition-colors"
+              />
+              <button
+                type="submit"
+                disabled={unlocking || !password}
+                aria-label={dict.lock.unlockBtn}
+                className="absolute right-1.5 p-1.5 rounded-md bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] disabled:opacity-40 text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors cursor-pointer"
+              >
+                {unlocking ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} />}
+              </button>
+            </div>
+
+            {localMode && (
+              <div className="w-full text-left flex flex-col gap-1.5">
+                {requiresKeyFile ? (
+                  <div className="text-[11px] font-medium text-[var(--accent-primary)] flex items-center gap-1">
+                    <FileKey2 size={12} />
+                    {dict.localVault.keyFileRequiredPrompt}
+                  </div>
+                ) : (
+                  <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={useOptionalKeyFile}
+                      onChange={(e) => setUseOptionalKeyFile(e.target.checked)}
+                      className="ks-checkbox"
+                    />
+                    <span>{dict.localVault.useOptionalKeyFile}</span>
+                  </label>
+                )}
+                {(requiresKeyFile || useOptionalKeyFile) && (
+                  <KeyFileInput
+                    compact
+                    value={keyFile}
+                    onChange={setKeyFile}
+                    onHint={(m) => setError(m)}
+                  />
+                )}
+              </div>
+            )}
+
+            {error && (
+              <p className="text-xs text-[var(--status-danger)] text-left px-0.5 leading-snug">{error}</p>
+            )}
+
+            {pinUnlockAvailable ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setPassword('');
+                  setError(null);
+                  setUnlockMethod('pin');
+                }}
+                className="text-xs text-[var(--accent-primary)] hover:underline text-center pt-0.5 cursor-pointer"
+              >
+                {dict.lock.usePinInstead}
+              </button>
+            ) : (
+              pinEnabled && (
+                <p className="text-[11px] text-[var(--text-muted)] text-center pt-0.5">
+                  {dict.lock.pinRestartNotice}
+                </p>
+              )
+            )}
+          </form>
+        )}
       </div>
 
       {/* Pinned Bottom Bar */}

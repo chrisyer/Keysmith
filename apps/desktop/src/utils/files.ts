@@ -1,5 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
-import { isCommandMissingError, isTauriRuntime } from '../services/tauriClient';
+import { invokeCore, isCommandMissingError, isTauriRuntime } from '../services/tauriClient';
 import type { ExportResult } from '../types/domain';
 
 const KDBX_MAGIC_PREFIX = [0x03, 0xd9, 0xa2, 0x9a];
@@ -83,16 +82,37 @@ export async function saveExportResult(
 
   if (isTauriRuntime()) {
     try {
-      const picked = await tryNativePickFilePath({
-        mode: 'save',
-        title: options?.title,
-        defaultName: res.fileName,
-        extensions,
-      });
+      let picked: string | null = null;
+      let missingNativeDialog = false;
+      try {
+        picked = await tryNativePickFilePath({
+          mode: 'save',
+          title: options?.title,
+          defaultName: res.fileName,
+          extensions,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('NO_NATIVE_FILE_DIALOG')) {
+          missingNativeDialog = true;
+        } else {
+          throw err;
+        }
+      }
+
+      if (missingNativeDialog) {
+        const writtenPath = await invokeCore<string>('save_export_file_to_downloads', {
+          fileName: res.fileName,
+          content: res.content,
+          isBase64,
+        });
+        return { saved: true, path: writtenPath };
+      }
+
       if (!picked) {
         return { saved: false };
       }
-      const writtenPath = await invoke<string>('save_export_file', {
+      const writtenPath = await invokeCore<string>('save_export_file', {
         path: picked,
         content: res.content,
         isBase64,
@@ -133,7 +153,7 @@ export async function tryNativePickFilePath(options: {
             title: options.title ?? null,
             extensions: options.extensions ?? null,
           };
-    const res = await invoke<string | null>(cmd, args);
+    const res = await invokeCore<string | null>(cmd, args);
     return res?.trim() || null;
   } catch (err) {
     if (isCommandMissingError(err)) {

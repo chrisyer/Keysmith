@@ -31,7 +31,7 @@ import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { getDictionary, resolveLocale, useI18n } from './i18n';
 import { isLocalMode, isTauriRuntime, tauriClient } from './services/tauriClient';
 import { createEmptyDraft } from './services/templates';
-import { useSessionStore } from './stores/sessionStore';
+import { setBeforeUnlockCommitHook, useSessionStore } from './stores/sessionStore';
 import { useUiStore } from './stores/uiStore';
 import { useVaultStore } from './stores/vaultStore';
 import { formatShortcutMac, isMacPlatform } from './utils/shortcuts';
@@ -131,6 +131,9 @@ function MainWorkspaceApp() {
   useEffect(() => {
     ensurePopoverPolyfill();
     const unsubPopoverAnchor = installAnchoredPopoverFallback();
+    setBeforeUnlockCommitHook(async (next) => {
+      await useVaultStore.getState().refreshAll(useUiStore.getState().getFilter(), next.mode);
+    });
     const openLocalPathInAuth = (path: string) => {
       const clean = path.trim();
       if (!clean) return;
@@ -148,9 +151,6 @@ function MainWorkspaceApp() {
             openLocalPathInAuth(pendingPath);
           }
         });
-      }
-      if (useSessionStore.getState().status === 'Unlocked') {
-        void refreshAll(useUiStore.getState().getFilter());
       }
     });
 
@@ -171,12 +171,17 @@ function MainWorkspaceApp() {
         void useSessionStore.getState().refreshSessionState();
         return;
       }
+      if (status === 'Unlocked' && useSessionStore.getState().status !== 'Unlocked') {
+        void useSessionStore.getState().refreshSessionState();
+        return;
+      }
       setAuthStatus(status);
       if (status !== 'Unlocked') {
         resetSensitiveUiOnLock();
         clearOnLock();
       } else if (
         reason === 'biometric' ||
+        reason === 'pin' ||
         reason === 'local_sync' ||
         reason === 'local_merge_conflicts' ||
         reason === 'local_apply_journal' ||
@@ -274,6 +279,7 @@ function MainWorkspaceApp() {
     });
 
     return () => {
+      setBeforeUnlockCommitHook(null);
       unsubPopoverAnchor();
       unsubTheme();
       unsubState();
@@ -593,6 +599,28 @@ export function App() {
   const windowKind = useMemo(() => {
     if (typeof window === 'undefined') return null;
     return new URLSearchParams(window.location.search).get('window');
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !isTauriRuntime()) return;
+    const onContextMenu = (e: MouseEvent) => {
+      if (import.meta.env.DEV && e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) {
+        e.preventDefault();
+        return;
+      }
+      if (target.closest('input, textarea, [contenteditable="true"]')) {
+        return;
+      }
+      if (target.closest('[data-selectable="true"]')) {
+        const sel = window.getSelection()?.toString().trim();
+        if (sel) return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener('contextmenu', onContextMenu);
+    return () => window.removeEventListener('contextmenu', onContextMenu);
   }, []);
 
   useEffect(() => {

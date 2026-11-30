@@ -1212,6 +1212,9 @@ pub fn run() {
             commands::session_update_preferences,
             commands::session_unlock_password,
             commands::session_unlock_biometric,
+            commands::session_enable_pin,
+            commands::session_disable_pin,
+            commands::session_unlock_pin,
             commands::session_lock,
             commands::session_touch_activity,
             commands::vault_list,
@@ -1319,6 +1322,7 @@ pub fn run() {
             commands::local_vault_pick_file,
             commands::local_vault_save_file,
             commands::save_export_file,
+            commands::save_export_file_to_downloads,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Keysmith Tauri application");

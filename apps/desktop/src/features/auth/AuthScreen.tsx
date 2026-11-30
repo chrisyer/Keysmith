@@ -62,6 +62,38 @@ import { formatLocalVaultError } from '../../utils/localErrors';
 type TopAuthMode = 'local' | 'cloud';
 type LocalAuthTab = 'open' | 'create';
 type KeyFileCreateMode = 'none' | 'existing' | 'generate';
+type ServerRegionPreset = 'us' | 'eu' | 'self_hosted';
+
+const BITWARDEN_US_URL = 'https://vault.bitwarden.com';
+const BITWARDEN_EU_URL = 'https://vault.bitwarden.eu';
+
+function detectServerPreset(rawUrl: string): ServerRegionPreset {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return 'self_hosted';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'bitwarden.com' ||
+      host === 'vault.bitwarden.com' ||
+      host === 'api.bitwarden.com' ||
+      host === 'identity.bitwarden.com'
+    ) {
+      return 'us';
+    }
+    if (
+      host === 'bitwarden.eu' ||
+      host === 'vault.bitwarden.eu' ||
+      host === 'api.bitwarden.eu' ||
+      host === 'identity.bitwarden.eu'
+    ) {
+      return 'eu';
+    }
+  } catch {
+    // ignore partial URLs while typing
+  }
+  return 'self_hosted';
+}
 
 function inferImportFormatFromName(fileName: string): ExtendedImportFormat | null {
   const lower = fileName.trim().toLowerCase();
@@ -154,10 +186,20 @@ export function AuthScreen() {
   });
 
   // Cloud state
+  const initialServerUrl = inTauri
+    ? appSettings.lastServerUrl ?? BITWARDEN_US_URL
+    : useDevPreviewDefaults
+      ? 'http://localhost:8080'
+      : BITWARDEN_US_URL;
   const [tab, setTab] = useState<'login' | 'register'>('login');
-  const [serverUrl, setServerUrl] = useState(
-    inTauri ? appSettings.lastServerUrl ?? '' : useDevPreviewDefaults ? 'http://localhost:8080' : '',
+  const [serverPreset, setServerPreset] = useState<ServerRegionPreset>(() =>
+    detectServerPreset(initialServerUrl),
   );
+  const [customServerUrl, setCustomServerUrl] = useState(() =>
+    detectServerPreset(initialServerUrl) === 'self_hosted' ? initialServerUrl : '',
+  );
+  const serverPresetTouchedRef = useRef(false);
+  const [serverUrl, setServerUrl] = useState(initialServerUrl);
   const [serverOk, setServerOk] = useState<'idle' | 'checking' | 'ok' | 'error'>(
     useDevPreviewDefaults ? 'ok' : 'idle',
   );
@@ -314,10 +356,16 @@ export function AuthScreen() {
   }, [pendingLocalAuthTarget, setPendingLocalAuthTarget, inspectOpenTarget]);
 
   useEffect(() => {
-    if (inTauri && !serverUrl && appSettings.lastServerUrl) {
-      setServerUrl(appSettings.lastServerUrl);
+    if (inTauri && !serverPresetTouchedRef.current && appSettings.lastServerUrl) {
+      const nextUrl = appSettings.lastServerUrl;
+      const nextPreset = detectServerPreset(nextUrl);
+      setServerUrl(nextUrl);
+      setServerPreset(nextPreset);
+      if (nextPreset === 'self_hosted') {
+        setCustomServerUrl(nextUrl);
+      }
     }
-  }, [inTauri, appSettings.lastServerUrl, serverUrl]);
+  }, [inTauri, appSettings.lastServerUrl]);
 
   useEffect(() => {
     if (!addingAccount) return;
@@ -2031,51 +2079,142 @@ export function AuthScreen() {
                 )}
               </div>
               <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label htmlFor="auth-server" className="text-[13px] font-medium text-[var(--text-secondary)]">
-                    {dict.auth.serverUrl}
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => void checkServer()}
-                    className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline cursor-pointer"
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        serverOk === 'ok'
-                          ? 'bg-[var(--status-success)]'
+                <div className="mb-2">
+                  <div className="text-[13px] font-medium text-[var(--text-secondary)] mb-1.5">
+                    {dict.auth.serverRegionLabel}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[11.5px] font-medium">
+                    {(
+                      [
+                        { id: 'us', label: dict.auth.regionUs },
+                        { id: 'eu', label: dict.auth.regionEu },
+                        { id: 'self_hosted', label: dict.auth.regionSelfHosted },
+                      ] as const
+                    ).map((opt) => {
+                      const active = serverPreset === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            serverPresetTouchedRef.current = true;
+                            setServerPreset(opt.id);
+                            setError(null);
+                            setWeakKdfMessage(null);
+                            setAllowInsecureHttp(false);
+                            setTwoFactorVisible(false);
+                            setTwoFactorCode('');
+                            setRecoveryMode(false);
+                            if (opt.id === 'us' || opt.id === 'eu') {
+                              const nextUrl = opt.id === 'us' ? BITWARDEN_US_URL : BITWARDEN_EU_URL;
+                              setServerUrl(nextUrl);
+                              setServerOk('idle');
+                              setServerVersion('');
+                              void checkServer(nextUrl, false);
+                            } else {
+                              setServerUrl(customServerUrl);
+                              setServerOk('idle');
+                              setServerVersion('');
+                            }
+                          }}
+                          className={`px-2 py-1.5 rounded-md truncate transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {serverPreset === 'self_hosted' ? (
+                  <>
+                    <div className="flex items-center justify-between mb-1">
+                      <label htmlFor="auth-server" className="text-[13px] font-medium text-[var(--text-secondary)]">
+                        {dict.auth.serverUrl}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void checkServer()}
+                        className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            serverOk === 'ok'
+                              ? 'bg-[var(--status-success)]'
+                              : serverOk === 'error'
+                                ? 'bg-[var(--status-danger)]'
+                                : 'bg-[var(--status-warning)]'
+                          }`}
+                        />
+                        {serverOk === 'checking'
+                          ? dict.auth.checkingServer
+                          : serverOk === 'ok'
+                            ? dict.auth.serverOk
+                            : serverOk === 'error'
+                              ? dict.auth.serverError
+                              : dict.auth.checkServer}
+                      </button>
+                    </div>
+                    <div className="relative flex items-center">
+                      <Server size={14} className="absolute left-3 text-[var(--text-muted)]" />
+                      <input
+                        id="auth-server"
+                        type="url"
+                        required
+                        value={serverUrl}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setServerUrl(val);
+                          setCustomServerUrl(val);
+                          setServerOk('idle');
+                          setAllowInsecureHttp(false);
+                          setWeakKdfMessage(null);
+                        }}
+                        onBlur={() => void checkServer()}
+                        placeholder="https://vault.example.com"
+                        className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] px-3 py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[12.5px] font-mono-tabular text-[var(--text-primary)] truncate">
+                        <Globe size={13} className="shrink-0 text-[var(--accent-primary)]" />
+                        <span className="truncate">{serverUrl}</span>
+                      </div>
+                      <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                        {dict.auth.regionOfficialHint}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void checkServer()}
+                      className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline cursor-pointer shrink-0"
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          serverOk === 'ok'
+                            ? 'bg-[var(--status-success)]'
+                            : serverOk === 'error'
+                              ? 'bg-[var(--status-danger)]'
+                              : 'bg-[var(--status-warning)]'
+                        }`}
+                      />
+                      {serverOk === 'checking'
+                        ? dict.auth.checkingServer
+                        : serverOk === 'ok'
+                          ? dict.auth.serverOk
                           : serverOk === 'error'
-                            ? 'bg-[var(--status-danger)]'
-                            : 'bg-[var(--status-warning)]'
-                      }`}
-                    />
-                    {serverOk === 'checking'
-                      ? dict.auth.checkingServer
-                      : serverOk === 'ok'
-                        ? dict.auth.serverOk
-                        : serverOk === 'error'
-                          ? dict.auth.serverError
-                          : dict.auth.checkServer}
-                  </button>
-                </div>
-                <div className="relative flex items-center">
-                  <Server size={14} className="absolute left-3 text-[var(--text-muted)]" />
-                  <input
-                    id="auth-server"
-                    type="url"
-                    required
-                    value={serverUrl}
-                    onChange={(e) => {
-                      setServerUrl(e.target.value);
-                      setServerOk('idle');
-                      setAllowInsecureHttp(false);
-                      setWeakKdfMessage(null);
-                    }}
-                    onBlur={() => void checkServer()}
-                    placeholder="https://vault.example.com"
-                    className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-                  />
-                </div>
+                            ? dict.auth.serverError
+                            : dict.auth.checkServer}
+                    </button>
+                  </div>
+                )}
                 {serverOk === 'ok' && serverVersion && (
                   <p className="mt-1 text-xs text-[var(--text-muted)] flex items-center gap-1">
                     <CheckCircle2 size={12} className="text-[var(--status-success)]" />

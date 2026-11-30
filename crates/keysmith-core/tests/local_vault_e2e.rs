@@ -1808,3 +1808,107 @@ async fn e2e_local_snapshots_scheduled_metadata_keep_count_and_path_traversal_gu
     }
     assert!(outside_secret.exists(), "outside file must never be touched");
 }
+
+#[tokio::test]
+async fn local_vault_pin_unlock_keyfile_restart_lockout_and_credential_reset() {
+    let sync_root = TempDir::new("local-pin-sync");
+    let target_file = sync_root.path.join("LocalPinVault.keysmith");
+    let key_file = sync_root.path.join("LocalPinVault.key.xml");
+    let dev = DeviceNode::new("local-pin-dev", sync_root.path.as_path(), false);
+
+    let created = dev
+        .core
+        .local_vault_create(LocalVaultCreateInput {
+            target_path: target_file.to_string_lossy().to_string(),
+            name: "Local PIN Vault".to_string(),
+            master_password: "LocalPinMaster#2026".to_string(),
+            key_file_path: None,
+            generate_key_file_path: Some(key_file.to_string_lossy().to_string()),
+            kdf_iterations: Some(1),
+            kdf_memory_mib: Some(16),
+            kdf_parallelism: Some(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.status, AuthStatus::Unlocked);
+    assert!(created.local.as_ref().unwrap().requires_key_file);
+
+    // Enable ephemeral PIN for key-file-protected local vault
+    let pin_on = dev.core.session_enable_pin("4321", true).await.unwrap();
+    assert!(pin_on.pin_enabled);
+    assert!(pin_on.pin_unlock_available);
+
+    dev.core.session_lock("manual").unwrap();
+    let unlocked_pin = dev.core.session_unlock_pin("4321").await.unwrap();
+    assert_eq!(unlocked_pin.status, AuthStatus::Unlocked);
+
+    // Simulated restart sharing the same app_data_dir SQLite DB
+    let restarted_storage = Storage::open(&dev.app_data_dir.join("keysmith.db")).unwrap();
+    let restarted_core = AppCore::with_storage(
+        restarted_storage,
+        Arc::clone(&dev.biometric) as Arc<dyn BiometricKeyStore>,
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    restarted_core.set_local_app_data_dir(dev.app_data_dir.clone());
+    restarted_core.set_local_file_coordinator(Arc::clone(&dev.coordinator) as Arc<dyn LocalFileCoordinator>);
+    let st_restarted = restarted_core.session_get_state();
+    assert_eq!(st_restarted.status, AuthStatus::Locked);
+    assert!(st_restarted.pin_enabled);
+    assert!(!st_restarted.pin_unlock_available);
+    assert!(restarted_core.session_unlock_pin("4321").await.is_err());
+
+    // Open with master password + keyfile rehydrates the ephemeral PIN
+    let st_opened = restarted_core
+        .local_vault_open(LocalVaultOpenInput {
+            target_path: target_file.to_string_lossy().to_string(),
+            master_password: "LocalPinMaster#2026".to_string(),
+            key_file_path: Some(key_file.to_string_lossy().to_string()),
+            key_file_bytes_base64: None,
+            target_bookmark_base64: None,
+        })
+        .await
+        .unwrap();
+    assert!(st_opened.pin_enabled);
+    assert!(st_opened.pin_unlock_available);
+
+    restarted_core.session_lock("idle").unwrap();
+    assert_eq!(
+        restarted_core.session_unlock_pin("4321").await.unwrap().status,
+        AuthStatus::Unlocked
+    );
+
+    // Changing local credentials rotates Km and clears existing PIN record
+    let rotated = restarted_core
+        .local_vault_change_credentials(LocalVaultChangeCredentialsInput {
+            old_master_password: "LocalPinMaster#2026".to_string(),
+            old_key_file_path: Some(key_file.to_string_lossy().to_string()),
+            new_master_password: "LocalPinMasterNew#2026".to_string(),
+            new_key_file_path: None,
+            kdf_iterations: Some(1),
+            kdf_memory_mib: Some(16),
+            kdf_parallelism: Some(1),
+        })
+        .await
+        .unwrap();
+    assert!(!rotated.pin_enabled);
+    assert!(!rotated.pin_unlock_available);
+
+    // Re-enable persistent PIN and verify 5-attempt lockout on local vault
+    restarted_core.session_enable_pin("7788", false).await.unwrap();
+    restarted_core.session_lock("manual").unwrap();
+    for _ in 0..4 {
+        assert!(restarted_core.session_unlock_pin("1111").await.is_err());
+        assert!(restarted_core.session_get_state().pin_enabled);
+    }
+    assert!(restarted_core.session_unlock_pin("1111").await.is_err());
+    assert!(!restarted_core.session_get_state().pin_enabled);
+    assert_eq!(
+        restarted_core
+            .session_unlock_password("LocalPinMasterNew#2026")
+            .await
+            .unwrap()
+            .status,
+        AuthStatus::Unlocked
+    );
+}

@@ -526,7 +526,7 @@ pub(crate) fn build_webauthn_connector_url(
     btn_return_text: &str,
     allow_insecure_http: bool,
 ) -> Result<String, CoreError> {
-    let base = VaultwardenClient::normalize_base_url_with_policy(server_url, allow_insecure_http)?;
+    let ep = VaultwardenClient::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
     let trimmed_challenge = challenge_json.trim();
     if trimmed_challenge.is_empty() {
         return Err(CoreError::Validation("缺少 WebAuthn 验证参数".to_string()));
@@ -547,8 +547,9 @@ pub(crate) fn build_webauthn_connector_url(
     });
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     let encoded_b64 = B64.encode(payload.to_string().as_bytes());
-    let mut connector_url = Url::parse(&format!("{base}/webauthn-mobile-connector.html"))
-        .map_err(|e| CoreError::Validation(format!("无效的服务器 URL: {e}")))?;
+    let mut connector_url =
+        Url::parse(&format!("{}/webauthn-mobile-connector.html", ep.web_vault_url))
+            .map_err(|e| CoreError::Validation(format!("无效的服务器 URL: {e}")))?;
     connector_url
         .query_pairs_mut()
         .append_pair("v", "2")
@@ -879,6 +880,45 @@ pub async fn session_unlock_biometric(
 ) -> Result<SessionState, CoreError> {
     let session = state.core.session_unlock_biometric().await?;
     emit_session_state(&app, &session, "biometric");
+    apply_window_preferences(&app, &session);
+    poke_signalr(&state);
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn session_enable_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+    require_master_password_on_restart: bool,
+) -> Result<SessionState, CoreError> {
+    let session = state
+        .core
+        .session_enable_pin(&pin, require_master_password_on_restart)
+        .await?;
+    emit_session_state(&app, &session, "pin_updated");
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn session_disable_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SessionState, CoreError> {
+    let core = Arc::clone(&state.core);
+    let session = run_blocking(move || core.session_disable_pin()).await??;
+    emit_session_state(&app, &session, "pin_updated");
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn session_unlock_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<SessionState, CoreError> {
+    let session = state.core.session_unlock_pin(&pin).await?;
+    emit_session_state(&app, &session, "pin");
     apply_window_preferences(&app, &session);
     poke_signalr(&state);
     Ok(session)
@@ -3052,6 +3092,94 @@ pub async fn save_export_file(
     run_blocking(move || write_export_file_bytes(&path, &content, is_base64)).await?
 }
 
+fn resolve_default_downloads_dir() -> Result<std::path::PathBuf, CoreError> {
+    if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR") {
+        let p = std::path::PathBuf::from(xdg);
+        if p.is_absolute() {
+            let _ = std::fs::create_dir_all(&p);
+            return Ok(p);
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| CoreError::Storage("无法确定用户下载目录".to_string()))?;
+    let downloads = home.join("Downloads");
+    if std::fs::create_dir_all(&downloads).is_ok() {
+        Ok(downloads)
+    } else {
+        Ok(home)
+    }
+}
+
+fn sanitize_export_filename(raw: &str) -> String {
+    let candidate = std::path::Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = candidate
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '\0' | ':') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "keysmith-export".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn write_export_file_to_downloads_in_dir(
+    dir: &std::path::Path,
+    file_name: &str,
+    content: &str,
+    is_base64: bool,
+) -> Result<String, CoreError> {
+    let clean_name = sanitize_export_filename(file_name);
+    let _ = std::fs::create_dir_all(dir);
+    let parsed_path = std::path::Path::new(&clean_name);
+    let stem = parsed_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("keysmith-export");
+    let ext = parsed_path.extension().and_then(|s| s.to_str());
+
+    let mut target = dir.join(&clean_name);
+    let mut suffix = 1usize;
+    while target.exists() && suffix < 10_000 {
+        let next_name = match ext {
+            Some(e) => format!("{stem}-{suffix}.{e}"),
+            None => format!("{stem}-{suffix}"),
+        };
+        target = dir.join(next_name);
+        suffix += 1;
+    }
+
+    let target_str = target.to_string_lossy().to_string();
+    write_export_file_bytes(&target_str, content, is_base64)
+}
+
+#[tauri::command]
+pub async fn save_export_file_to_downloads(
+    file_name: String,
+    content: String,
+    is_base64: bool,
+) -> Result<String, CoreError> {
+    run_blocking(move || {
+        let dir = resolve_default_downloads_dir()?;
+        write_export_file_to_downloads_in_dir(&dir, &file_name, &content, is_base64)
+    })
+    .await?
+}
+
 fn pick_native_file(
     title: Option<&str>,
     extensions: Option<&[String]>,
@@ -3125,29 +3253,23 @@ fn pick_native_file(
     #[cfg(target_os = "linux")]
     {
         let title_str = title.unwrap_or("Select File");
-        if let Ok(out) = std::process::Command::new("zenity")
-            .args(["--file-selection", &format!("--title={title_str}")])
-            .output()
-        {
-            if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if path.is_empty() { None } else { Some(path) });
+        for (cmd, args) in [
+            ("zenity", vec!["--file-selection".to_string(), format!("--title={title_str}")]),
+            ("kdialog", vec!["--getopenfilename".to_string(), ".".to_string(), "--title".to_string(), title_str.to_string()]),
+            ("yad", vec!["--file".to_string(), format!("--title={title_str}")]),
+            ("qarma", vec!["--file-selection".to_string(), format!("--title={title_str}")]),
+        ] {
+            if let Ok(out) = std::process::Command::new(cmd).args(&args).output() {
+                if out.status.success() {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok(if path.is_empty() { None } else { Some(path) });
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        if let Ok(out) = std::process::Command::new("kdialog")
-            .args(["--getopenfilename", ".", "--title", title_str])
-            .output()
-        {
-            if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if path.is_empty() { None } else { Some(path) });
-            }
-            return Ok(None);
         }
         let _ = extensions;
         Err(CoreError::Validation(
-            "未检测到系统文件选择器 (zenity 或 kdialog)，请直接输入路径".to_string(),
+            "NO_NATIVE_FILE_DIALOG: 未检测到系统文件选择器 (zenity / kdialog / yad)，请直接输入路径".to_string(),
         ))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -3232,36 +3354,55 @@ fn save_native_file(
         };
         let title_str = title.unwrap_or("Save File");
         let filename_arg = default_name.unwrap_or("vault.keysmith");
-        if let Ok(out) = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                &format!("--title={title_str}"),
-                &format!("--filename={filename_arg}"),
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                append_ext(&mut path);
-                return Ok(if path.is_empty() { None } else { Some(path) });
+        for (cmd, args) in [
+            (
+                "zenity",
+                vec![
+                    "--file-selection".to_string(),
+                    "--save".to_string(),
+                    format!("--title={title_str}"),
+                    format!("--filename={filename_arg}"),
+                ],
+            ),
+            (
+                "kdialog",
+                vec![
+                    "--getsavefilename".to_string(),
+                    filename_arg.to_string(),
+                    "--title".to_string(),
+                    title_str.to_string(),
+                ],
+            ),
+            (
+                "yad",
+                vec![
+                    "--file".to_string(),
+                    "--save".to_string(),
+                    format!("--title={title_str}"),
+                    format!("--filename={filename_arg}"),
+                ],
+            ),
+            (
+                "qarma",
+                vec![
+                    "--file-selection".to_string(),
+                    "--save".to_string(),
+                    format!("--title={title_str}"),
+                    format!("--filename={filename_arg}"),
+                ],
+            ),
+        ] {
+            if let Ok(out) = std::process::Command::new(cmd).args(&args).output() {
+                if out.status.success() {
+                    let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    append_ext(&mut path);
+                    return Ok(if path.is_empty() { None } else { Some(path) });
+                }
+                return Ok(None);
             }
-            return Ok(None);
         }
-        if let Ok(out) = std::process::Command::new("kdialog")
-            .args(["--getsavefilename", filename_arg, "--title", title_str])
-            .output()
-        {
-            if out.status.success() {
-                let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                append_ext(&mut path);
-                return Ok(if path.is_empty() { None } else { Some(path) });
-            }
-            return Ok(None);
-        }
-        Err(CoreError::Validation(
-            "未检测到系统保存文件选择器 (zenity / kdialog)，请安装后重试".to_string(),
+        Err(CoreError::NotFound(
+            "NO_NATIVE_FILE_DIALOG: 未检测到系统保存文件选择器 (zenity / kdialog / yad)".to_string(),
         ))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -3461,5 +3602,45 @@ mod ssh_config_tests {
 
         let unrelated = Url::parse("https://vault.example.com/webauthn-mobile-connector.html").unwrap();
         assert_eq!(parse_webauthn_callback_url(&unrelated), None);
+
+        // Official Bitwarden Cloud domains normalize to vault.bitwarden.{com,eu} for WebAuthn
+        let bw_us = build_webauthn_connector_url(
+            "https://bitwarden.com",
+            r#"{"challenge":"us"}"#,
+            "Key",
+            "Auth",
+            "Back",
+            false,
+        )
+        .unwrap();
+        assert!(bw_us.starts_with("https://vault.bitwarden.com/webauthn-mobile-connector.html?"));
+
+        let bw_eu = build_webauthn_connector_url(
+            "https://api.bitwarden.eu",
+            r#"{"challenge":"eu"}"#,
+            "Key",
+            "Auth",
+            "Back",
+            false,
+        )
+        .unwrap();
+        assert!(bw_eu.starts_with("https://vault.bitwarden.eu/webauthn-mobile-connector.html?"));
+    }
+
+    #[test]
+    fn write_export_file_to_downloads_sanitizes_and_avoids_collisions() {
+        let dir = std::env::temp_dir().join(format!("keysmith_dl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = write_export_file_to_downloads_in_dir(&dir, "../../kit.pdf", "hello", false).unwrap();
+        assert_eq!(std::path::Path::new(&p1).file_name().unwrap(), "kit.pdf");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "hello");
+
+        let p2 = write_export_file_to_downloads_in_dir(&dir, "kit.pdf", "world", false).unwrap();
+        assert_eq!(std::path::Path::new(&p2).file_name().unwrap(), "kit-1.pdf");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "world");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

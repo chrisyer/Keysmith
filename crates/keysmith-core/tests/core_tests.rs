@@ -4684,3 +4684,130 @@ async fn two_factor_providers_remember_device_email_yubikey_webauthn_and_recover
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn cloud_pin_unlock_restart_policy_and_5_attempt_lockout() {
+    let tmp_dir = std::env::temp_dir().join(format!("keysmith_pin_cloud_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("keysmith.db");
+
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let kdf = KdfConfig {
+            kdf: 0,
+            kdf_iterations: 5_000,
+            kdf_memory: None,
+            kdf_parallelism: None,
+        };
+        let mk = derive_master_key("PinMasterPass#2026!", "pincloud@example.com", &kdf).unwrap();
+        let smk = stretch_master_key(&mk).unwrap();
+        let usk = UserSymmetricKey::generate();
+        let acc = StoredAccount::default_prefs(
+            "acc-pin-cloud".to_string(),
+            "https://vault.bitwarden.com".to_string(),
+            "pincloud@example.com".to_string(),
+            "Pin Cloud".to_string(),
+            kdf.kdf,
+            kdf.kdf_iterations,
+            kdf.kdf_memory,
+            kdf.kdf_parallelism,
+            protect_user_symmetric_key(&usk, &smk).unwrap(),
+            "dev-pin-cloud".to_string(),
+        );
+        storage.upsert_account(&acc).unwrap();
+    }
+
+    // Session 1: unlock with password, enable ephemeral PIN (require_master_password_on_restart = true)
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let core = AppCore::with_storage(
+            storage,
+            Arc::new(MockBiometricStore::default()),
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+        core.session_unlock_password("PinMasterPass#2026!").await.unwrap();
+        let enabled_state = core.session_enable_pin("2468", true).await.unwrap();
+        assert!(enabled_state.pin_enabled);
+        assert!(enabled_state.pin_unlock_available);
+        assert!(enabled_state.pin_require_master_password_on_restart);
+
+        core.session_lock("manual").unwrap();
+        let locked = core.session_get_state();
+        assert_eq!(locked.status, AuthStatus::Locked);
+        assert!(locked.pin_unlock_available);
+
+        let unlocked = core.session_unlock_pin("2468").await.unwrap();
+        assert_eq!(unlocked.status, AuthStatus::Unlocked);
+    }
+
+    // Simulated restart: fresh AppCore with same SQLite DB -> ephemeral PIN requires 1 master pw unlock
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let core = AppCore::with_storage(
+            storage,
+            Arc::new(MockBiometricStore::default()),
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+        let restarted = core.session_get_state();
+        assert_eq!(restarted.status, AuthStatus::Locked);
+        assert!(restarted.pin_enabled);
+        assert!(!restarted.pin_unlock_available);
+        assert!(core.session_unlock_pin("2468").await.is_err());
+
+        // Master password unlock automatically rehydrates the ephemeral PIN
+        let unlocked = core.session_unlock_password("PinMasterPass#2026!").await.unwrap();
+        assert_eq!(unlocked.status, AuthStatus::Unlocked);
+        assert!(unlocked.pin_enabled);
+        assert!(unlocked.pin_unlock_available);
+
+        core.session_lock("idle").unwrap();
+        assert_eq!(core.session_unlock_pin("2468").await.unwrap().status, AuthStatus::Unlocked);
+
+        // Switch to persistent PIN (require_master_password_on_restart = false)
+        let persistent = core.session_enable_pin("9753", false).await.unwrap();
+        assert!(persistent.pin_enabled);
+        assert!(persistent.pin_unlock_available);
+        assert!(!persistent.pin_require_master_password_on_restart);
+    }
+
+    // Simulated restart with persistent PIN -> unlocks directly without master password, then test 5-attempt lockout
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let core = AppCore::with_storage(
+            storage,
+            Arc::new(MockBiometricStore::default()),
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+        let restarted = core.session_get_state();
+        assert!(restarted.pin_enabled);
+        assert!(restarted.pin_unlock_available);
+        assert!(!restarted.pin_require_master_password_on_restart);
+        assert_eq!(core.session_unlock_pin("9753").await.unwrap().status, AuthStatus::Unlocked);
+
+        core.session_lock("manual").unwrap();
+        for _ in 0..4 {
+            assert!(core.session_unlock_pin("0000").await.is_err());
+            assert!(core.session_get_state().pin_enabled);
+        }
+        // 5th wrong attempt wipes PIN record automatically
+        assert!(core.session_unlock_pin("0000").await.is_err());
+        let after_lockout = core.session_get_state();
+        assert!(!after_lockout.pin_enabled);
+        assert!(!after_lockout.pin_unlock_available);
+        assert!(core.session_unlock_pin("9753").await.is_err());
+
+        // Master password still unlocks normally
+        assert_eq!(
+            core.session_unlock_password("PinMasterPass#2026!")
+                .await
+                .unwrap()
+                .status,
+            AuthStatus::Unlocked
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
