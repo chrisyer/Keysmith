@@ -42,7 +42,7 @@ function getExtensionVersionLabel() {
   } catch {
     // Ignore runtime manifest errors in non-extension contexts
   }
-  return 'v0.2.0-alpha.5';
+  return 'v0.2.0-alpha.6';
 }
 
 const currentListEl = document.getElementById('current-list');

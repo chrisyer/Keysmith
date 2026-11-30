@@ -14,12 +14,12 @@ const I18N = {
       copied: '已复制 ✓',
     },
     hero: {
-      badge: 'v0.2.0-alpha.5 · 开源 MPL-2.0 · Rust + Tauri v2 原生构建',
+      badge: 'v0.2.0-alpha.6 · 开源 MPL-2.0 · Rust + Tauri v2 原生构建',
       titleLead: '把你的秘密，牢牢锁在',
       titleAccent: '本地离线库与私有云里',
       subtitle:
         'Keysmith 是一款本地优先、端到端零知识加密的跨平台密码与通行密钥管理器。既支持完全离线的 .keysmith 加密本地库（可配合 iCloud / Dropbox / Syncthing 网盘同步与冲突合并）及 KeePass .kdbx 双向互通，也完整兼容自托管 Vaultwarden / Bitwarden 实时同步，并原生内置 OpenSSH Agent、屏幕二维码秒扫 2FA 与 Manifest V3 浏览器插件。',
-      ctaDownload: '立即下载 v0.2.0-alpha.5',
+      ctaDownload: '立即下载 v0.2.0-alpha.6',
       ctaReleases: '查看全部发行版 →',
       platMac: 'macOS 13+',
       platWin: 'Windows 10/11',
@@ -139,9 +139,9 @@ const I18N = {
       eyebrow: '全平台路线图',
       title: '已登陆 macOS / Windows / Linux 与主流浏览器，即将覆盖 Android 与 iOS',
       desc: '核心加密、.keysmith 本地库引擎、.kdbx 互通、Vaultwarden 协议与 Passkey 逻辑均封装在跨平台的 Rust `keysmith-core` 中，所有终端共享同一套高安全审计底座。',
-      statusReady: '预览版 · v0.2.0-alpha.5',
-      statusLinux: '预览版 · v0.2.0-alpha.5',
-      statusExt: '预览版 · v0.2.0-alpha.5',
+      statusReady: '预览版 · v0.2.0-alpha.6',
+      statusLinux: '预览版 · v0.2.0-alpha.6',
+      statusExt: '预览版 · v0.2.0-alpha.6',
       statusPlanned: '即将推出',
       macDesc:
         '支持 Apple Silicon (arm64) 与 Intel (x64)。支持按需开启的原生 Touch ID 解锁、Liquid Glass 毛玻璃、.keysmith 文件双击关联、屏幕二维码秒扫、全局快捷访问及 Homebrew Cask（稳定版）。',
@@ -164,21 +164,21 @@ const I18N = {
     inst: {
       eyebrow: '快速上手',
       title: '选择适合你的安装方式',
-      desc: 'v0.2.0-alpha.5 预览版已就绪（新增离线 .keysmith 本地库与 KeePass .kdbx 选择性导入导出），提供 macOS / Windows / Linux 安装包、Homebrew Cask（含 keysmith@alpha 通道）、CLI 工具与同步版本的浏览器扩展。',
-      p0Title: 'macOS Homebrew Cask（v0.2.0-alpha.5 · 支持一键升级）',
+      desc: 'v0.2.0-alpha.6 预览版已就绪（新增离线 .keysmith 本地库与 KeePass .kdbx 选择性导入导出），提供 macOS / Windows / Linux 安装包、Homebrew Cask（含 keysmith@alpha 通道）、CLI 工具与同步版本的浏览器扩展。',
+      p0Title: 'macOS Homebrew Cask（v0.2.0-alpha.6 · 支持一键升级）',
       p0Desc:
-        '主 Cask（chrisyer/keysmith/keysmith）与预发布专用通道（chrisyer/keysmith/keysmith@alpha）均已更新至 v0.2.0-alpha.5；安装请务必携带完整 tap 前缀 chrisyer/keysmith/，避免与 Homebrew 官方源同名应用冲突。',
-      p1Title: 'macOS / Linux 一键安装脚本（v0.2.0-alpha.5）',
+        '主 Cask（chrisyer/keysmith/keysmith）与预发布专用通道（chrisyer/keysmith/keysmith@alpha）均已更新至 v0.2.0-alpha.6；安装请务必携带完整 tap 前缀 chrisyer/keysmith/，避免与 Homebrew 官方源同名应用冲突。',
+      p1Title: 'macOS / Linux 一键安装脚本（v0.2.0-alpha.6）',
       p1Desc:
-        '自动识别 macOS (Apple Silicon / Intel) 与 Linux (x64 AppImage)，强制严格 SHA-256 校验安装；因 v0.2.0-alpha.5 属于预览版，命令中显式指定 KEYSMITH_VERSION=0.2.0-alpha.5。',
+        '自动识别 macOS (Apple Silicon / Intel) 与 Linux (x64 AppImage)，强制严格 SHA-256 校验安装；因 v0.2.0-alpha.6 属于预览版，命令中显式指定 KEYSMITH_VERSION=0.2.0-alpha.6。',
       p2Title: 'Windows 10 / 11 (x64) 安装包',
       p2Desc:
-        '前往 GitHub Releases 下载 Keysmith_0.2.0-alpha.5_x64-setup.exe (NSIS) 双击安装即可（MSI 安装包随正式稳定版提供）。启动后会自动配置浏览器的 NativeMessagingHosts 注册表。',
+        '前往 GitHub Releases 下载 Keysmith_0.2.0-alpha.6_x64-setup.exe (NSIS) 双击安装即可（MSI 安装包随正式稳定版提供）。启动后会自动配置浏览器的 NativeMessagingHosts 注册表。',
       p3Title: 'Keysmith CLI (ks) 与 OpenSSH Agent',
       p3Desc: '可从 Release 下载预编译二进制包，或使用 Cargo 从源码构建 ks 与 keysmith-ssh-agent。',
-      p4Title: '浏览器扩展安装（v0.2.0-alpha.5 · Chrome / Edge / Arc / Brave / Firefox）',
+      p4Title: '浏览器扩展安装（v0.2.0-alpha.6 · Chrome / Edge / Arc / Brave / Firefox）',
       p4Desc:
-        '扩展版本号现与桌面端完全同步（v0.2.0-alpha.5），在本地 .keysmith 与 Vaultwarden 云模式下均可完整使用。桌面端启动时会自动解压并注册 Native Messaging；开启浏览器开发者模式后点击「加载已解压的扩展程序」选中设置页打开的目录即可（固定扩展 ID：ianpdijhflnmmhbmjdhiombdghhpfkmg）。',
+        '扩展版本号现与桌面端完全同步（v0.2.0-alpha.6），在本地 .keysmith 与 Vaultwarden 云模式下均可完整使用。桌面端启动时会自动解压并注册 Native Messaging；开启浏览器开发者模式后点击「加载已解压的扩展程序」选中设置页打开的目录即可（固定扩展 ID：ianpdijhflnmmhbmjdhiombdghhpfkmg）。',
     },
     footer: {
       copy: '独立开源的本地加密库与 Vaultwarden 零知识客户端（MPL-2.0）',
@@ -199,12 +199,12 @@ const I18N = {
       copied: 'Copied ✓',
     },
     hero: {
-      badge: 'v0.2.0-alpha.5 · Open Source MPL-2.0 · Rust + Tauri v2 Native',
+      badge: 'v0.2.0-alpha.6 · Open Source MPL-2.0 · Rust + Tauri v2 Native',
       titleLead: 'Keep every secret locked on',
       titleAccent: 'local offline vaults & your private cloud',
       subtitle:
         'Keysmith is a local-first, zero-knowledge password, Passkey, and OpenSSH Agent manager powered by Rust and Tauri v2. Create standalone encrypted .keysmith local vaults (with cloud-drive sync & conflict merge) alongside KeePass .kdbx interoperability and full Vaultwarden / Bitwarden real-time sync.',
-      ctaDownload: 'Download v0.2.0-alpha.5',
+      ctaDownload: 'Download v0.2.0-alpha.6',
       ctaReleases: 'All Releases →',
       platMac: 'macOS 13+',
       platWin: 'Windows 10/11',
@@ -324,9 +324,9 @@ const I18N = {
       eyebrow: 'Cross-Platform Roadmap',
       title: 'macOS, Windows, Linux & Browser Ready—Android & iOS Next',
       desc: 'All cryptography, .keysmith local vault engine, .kdbx interop, Vaultwarden sync, TOTP, and Passkey logic live inside the shared Rust keysmith-core crate.',
-      statusReady: 'Preview · v0.2.0-alpha.5',
-      statusLinux: 'Preview · v0.2.0-alpha.5',
-      statusExt: 'Preview · v0.2.0-alpha.5',
+      statusReady: 'Preview · v0.2.0-alpha.6',
+      statusLinux: 'Preview · v0.2.0-alpha.6',
+      statusExt: 'Preview · v0.2.0-alpha.6',
       statusPlanned: 'Planned / Coming Soon',
       macDesc:
         'Native Universal support for Apple Silicon (arm64) & Intel (x64). Touch ID unlock, Liquid Glass UI, .keysmith double-click file association, screen QR scanning, Quick Access, and Homebrew Cask (stable channel).',
@@ -349,21 +349,21 @@ const I18N = {
     inst: {
       eyebrow: 'Get Started',
       title: 'Choose your preferred installation method',
-      desc: 'v0.2.0-alpha.5 preview is live (introducing Offline .keysmith Local Vaults & KeePass .kdbx selective import/export) with macOS, Windows & Linux installers, Homebrew Casks (including keysmith@alpha), CLI binaries, and synchronized MV3 browser extensions.',
-      p0Title: 'macOS Homebrew Cask (v0.2.0-alpha.5 · Easy Upgrades)',
+      desc: 'v0.2.0-alpha.6 preview is live (introducing Offline .keysmith Local Vaults & KeePass .kdbx selective import/export) with macOS, Windows & Linux installers, Homebrew Casks (including keysmith@alpha), CLI binaries, and synchronized MV3 browser extensions.',
+      p0Title: 'macOS Homebrew Cask (v0.2.0-alpha.6 · Easy Upgrades)',
       p0Desc:
-        'Both chrisyer/keysmith/keysmith and the dedicated prerelease channel chrisyer/keysmith/keysmith@alpha are updated to v0.2.0-alpha.5. Always include the full chrisyer/keysmith/ tap prefix to avoid colliding with Homebrew’s official keysmith cask.',
-      p1Title: 'macOS & Linux One-Line Installer (v0.2.0-alpha.5)',
+        'Both chrisyer/keysmith/keysmith and the dedicated prerelease channel chrisyer/keysmith/keysmith@alpha are updated to v0.2.0-alpha.6. Always include the full chrisyer/keysmith/ tap prefix to avoid colliding with Homebrew’s official keysmith cask.',
+      p1Title: 'macOS & Linux One-Line Installer (v0.2.0-alpha.6)',
       p1Desc:
-        'Detects macOS (Apple Silicon / Intel) or Linux (x64 AppImage) and installs with strict SHA-256 verification. Passes KEYSMITH_VERSION=0.2.0-alpha.5 so the preview release is installed cleanly.',
+        'Detects macOS (Apple Silicon / Intel) or Linux (x64 AppImage) and installs with strict SHA-256 verification. Passes KEYSMITH_VERSION=0.2.0-alpha.6 so the preview release is installed cleanly.',
       p2Title: 'Windows 10 / 11 (x64) Installers',
       p2Desc:
-        'Download Keysmith_0.2.0-alpha.5_x64-setup.exe (NSIS) from GitHub Releases (.msi packages ship on stable releases). NativeMessagingHosts registry keys are configured automatically on first run.',
+        'Download Keysmith_0.2.0-alpha.6_x64-setup.exe (NSIS) from GitHub Releases (.msi packages ship on stable releases). NativeMessagingHosts registry keys are configured automatically on first run.',
       p3Title: 'Keysmith CLI (ks) & OpenSSH Agent',
       p3Desc: 'Grab prebuilt binaries from GitHub Releases or compile ks and keysmith-ssh-agent from source via Cargo.',
-      p4Title: 'Browser Extension (v0.2.0-alpha.5 · Chrome / Edge / Arc / Brave / Firefox)',
+      p4Title: 'Browser Extension (v0.2.0-alpha.6 · Chrome / Edge / Arc / Brave / Firefox)',
       p4Desc:
-        'Extension versioning is now synchronized with Keysmith Desktop (v0.2.0-alpha.5) and works in both Local .keysmith Vault and Vaultwarden Cloud modes. Keysmith auto-unpacks the extension and registers Native Messaging on launch (Fixed ID: ianpdijhflnmmhbmjdhiombdghhpfkmg).',
+        'Extension versioning is now synchronized with Keysmith Desktop (v0.2.0-alpha.6) and works in both Local .keysmith Vault and Vaultwarden Cloud modes. Keysmith auto-unpacks the extension and registers Native Messaging on launch (Fixed ID: ianpdijhflnmmhbmjdhiombdghhpfkmg).',
     },
     footer: {
       copy: 'Independent open-source Local Vault & Vaultwarden zero-knowledge client (MPL-2.0)',
