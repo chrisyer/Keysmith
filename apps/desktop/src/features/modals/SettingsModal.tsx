@@ -1,8 +1,11 @@
 import {
   AlertTriangle,
   ArrowDownToLine,
+  ArrowLeft,
   ArrowUpFromLine,
   Check,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Copy,
   ExternalLink,
@@ -18,6 +21,7 @@ import {
   Info,
   Keyboard,
   KeyRound,
+  Loader2,
   LogOut,
   Mail,
   Monitor,
@@ -186,10 +190,13 @@ export function SettingsModal() {
   const [recordingTarget, setRecordingTarget] = useState<'global' | ShortcutActionId | null>(null);
   const [shortcutFeedback, setShortcutFeedback] = useState<string | null>(null);
 
+  const [ioMode, setIoMode] = useState<'import' | 'export'>('import');
+  const [importDragActive, setImportDragActive] = useState(false);
   const [importFormat, setImportFormat] = useState<ExtendedImportFormat>('kdbx');
   const [importTargetVaultId, setImportTargetVaultId] = useState('');
   const [importFile, setImportFile] = useState<File | null>(null);
   const importFileInputRef = useRef<HTMLInputElement>(null);
+  const importPassphraseRef = useRef<HTMLInputElement>(null);
   const [importPassphrase, setImportPassphrase] = useState('');
   const [importPassphraseShow, setImportPassphraseShow] = useState(false);
   const [importKdbxKeyFile, setImportKdbxKeyFile] = useState<KeyFileSelection>({ path: '' });
@@ -200,11 +207,13 @@ export function SettingsModal() {
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<ImportSummary | null>(null);
 
+  const [exportStep, setExportStep] = useState<'config' | 'verify'>('config');
   const [exportFormat, setExportFormat] = useState<ExtendedExportFormat>('kdbx');
   const [selectedExportVaultIds, setSelectedExportVaultIds] = useState<Set<string>>(() => new Set());
   const [exportVaultSelectionTouched, setExportVaultSelectionTouched] = useState(false);
   const [exportMasterPw, setExportMasterPw] = useState('');
   const [exportMasterPwShow, setExportMasterPwShow] = useState(false);
+  const exportMasterPwRef = useRef<HTMLInputElement>(null);
   const [verifyKeyFile, setVerifyKeyFile] = useState<KeyFileSelection>({ path: '' });
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [exportPassphraseShow, setExportPassphraseShow] = useState(false);
@@ -217,6 +226,8 @@ export function SettingsModal() {
   const [localTargetBusy, setLocalTargetBusy] = useState(false);
   const [copiedLocalTarget, setCopiedLocalTarget] = useState(false);
   const [changeCredsOpen, setChangeCredsOpen] = useState(false);
+  const [changeCredsShowPw, setChangeCredsShowPw] = useState(false);
+  const [changeCredsAdvancedKdfOpen, setChangeCredsAdvancedKdfOpen] = useState(false);
   const [oldMasterPw, setOldMasterPw] = useState('');
   const [oldKeyFile, setOldKeyFile] = useState<KeyFileSelection>({ path: '' });
   const [newMasterPw, setNewMasterPw] = useState('');
@@ -327,12 +338,35 @@ export function SettingsModal() {
   useEffect(() => {
     if (open && pendingImportFormat) {
       setTab('import_export');
+      setIoMode('import');
       setImportFormat(pendingImportFormat);
       setPendingImportFormat(null);
     }
   }, [open, pendingImportFormat, setPendingImportFormat]);
 
+  useEffect(() => {
+    if (
+      open &&
+      tab === 'import_export' &&
+      ioMode === 'import' &&
+      importFile &&
+      !importPreview &&
+      (importFormat === 'kdbx' || importFormat === 'keysmith_encrypted_json')
+    ) {
+      const raf = requestAnimationFrame(() => importPassphraseRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [open, tab, ioMode, importFile, importPreview, importFormat]);
+
+  useEffect(() => {
+    if (open && tab === 'import_export' && ioMode === 'export' && exportStep === 'verify') {
+      const raf = requestAnimationFrame(() => exportMasterPwRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [open, tab, ioMode, exportStep]);
+
   const resetTransientImportExportState = () => {
+    setImportDragActive(false);
     setImportResult(null);
     setImportPreview(null);
     setSelectedImportIndices(new Set());
@@ -344,6 +378,7 @@ export function SettingsModal() {
     setImportPassphraseShow(false);
     setImportKdbxKeyFile({ path: '' });
     setImportError(null);
+    setExportStep('config');
     setExportMasterPw('');
     setExportMasterPwShow(false);
     setVerifyKeyFile({ path: '' });
@@ -352,6 +387,8 @@ export function SettingsModal() {
     setExportKdbxKeyFile({ path: '' });
     setExportError(null);
     setExportVaultSelectionTouched(false);
+    setChangeCredsShowPw(false);
+    setChangeCredsAdvancedKdfOpen(false);
   };
 
   useEffect(() => {
@@ -570,47 +607,32 @@ export function SettingsModal() {
     importKdbxKeyFile.path.trim() || importKdbxKeyFile.bytesBase64?.trim(),
   );
 
-  const handleSelectImportSource = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setImportFile(file);
-    setImportPreview(null);
-    setSelectedImportIndices(new Set());
-    setImportError(null);
-    setImportResult(null);
-
-    const lower = file.name.toLowerCase();
-    if (lower.endsWith('.kdbx')) {
-      setImportFormat('kdbx');
-    } else if (lower.endsWith('.1pux')) {
-      setImportFormat('1pux');
-    } else if (lower.endsWith('.json') && importFormat !== 'keysmith_encrypted_json') {
-      setImportFormat('bitwarden_json');
-    } else if (lower.endsWith('.csv') && importFormat !== 'bitwarden_csv') {
-      setImportFormat('chrome_csv');
-    }
-  };
-
-  const handlePreviewImport = async () => {
-    if (!importFile) return;
+  const runPreviewImport = async (
+    targetFile: File,
+    targetFormat: ExtendedImportFormat,
+    passphrase: string,
+    keyFile: KeyFileSelection,
+  ) => {
     setPreviewingImport(true);
     setImportError(null);
     setImportResult(null);
     try {
-      const isBinary = importFormat === '1pux' || importFormat === 'kdbx';
-      const data = isBinary ? await readFileAsBase64(importFile) : await readFileAsText(importFile);
+      const isBinary = targetFormat === '1pux' || targetFormat === 'kdbx';
+      const data = isBinary
+        ? await readFileAsBase64(targetFile)
+        : await readFileAsText(targetFile);
+      const hasKf = Boolean(keyFile.path.trim() || keyFile.bytesBase64?.trim());
       const preview = await tauriClient.vaultImportPreview(
-        importFormat,
+        targetFormat,
         data,
         isBinary,
-        importFormat === 'keysmith_encrypted_json' || importFormat === 'kdbx'
-          ? importPassphrase
+        targetFormat === 'keysmith_encrypted_json' || targetFormat === 'kdbx'
+          ? passphrase
           : undefined,
-        importFormat === 'kdbx' && hasImportKdbxKeyFile
+        targetFormat === 'kdbx' && hasKf
           ? {
-              importKeyFilePath: importKdbxKeyFile.path.trim() || undefined,
-              importKeyFileBytesBase64: importKdbxKeyFile.bytesBase64 || undefined,
+              importKeyFilePath: keyFile.path.trim() || undefined,
+              importKeyFileBytesBase64: keyFile.bytesBase64 || undefined,
             }
           : undefined,
       );
@@ -627,6 +649,63 @@ export function SettingsModal() {
     } finally {
       setPreviewingImport(false);
     }
+  };
+
+  const processSelectedImportFile = async (file: File) => {
+    setImportFile(file);
+    setImportPreview(null);
+    setSelectedImportIndices(new Set());
+    setImportError(null);
+    setImportResult(null);
+    setImportPassphrase('');
+    setImportPassphraseShow(false);
+    setImportKdbxKeyFile({ path: '' });
+
+    const lower = file.name.toLowerCase();
+    let detectedFormat: ExtendedImportFormat = importFormat;
+    if (lower.endsWith('.kdbx')) {
+      detectedFormat = 'kdbx';
+    } else if (lower.endsWith('.1pux')) {
+      detectedFormat = '1pux';
+    } else if (lower.endsWith('.json')) {
+      try {
+        const text = await readFileAsText(file);
+        const parsed = JSON.parse(text) as { schema?: unknown } | null;
+        detectedFormat =
+          parsed?.schema === 'keysmith.export.v1'
+            ? 'keysmith_encrypted_json'
+            : 'bitwarden_json';
+      } catch {
+        detectedFormat = 'bitwarden_json';
+      }
+    } else if (lower.endsWith('.csv')) {
+      try {
+        const text = await readFileAsText(file);
+        const firstLine = (text.split(/\r?\n/, 1)[0] ?? '').trim().toLowerCase();
+        detectedFormat = firstLine.startsWith('folder,favorite,type,name')
+          ? 'bitwarden_csv'
+          : 'chrome_csv';
+      } catch {
+        detectedFormat = 'chrome_csv';
+      }
+    }
+
+    setImportFormat(detectedFormat);
+    if (detectedFormat !== 'kdbx' && detectedFormat !== 'keysmith_encrypted_json') {
+      await runPreviewImport(file, detectedFormat, '', { path: '' });
+    }
+  };
+
+  const handleSelectImportSource = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    void processSelectedImportFile(file);
+  };
+
+  const handlePreviewImport = async () => {
+    if (!importFile) return;
+    await runPreviewImport(importFile, importFormat, importPassphrase, importKdbxKeyFile);
   };
 
   const handleExecuteImport = async (useSelectedIndices: boolean) => {
@@ -732,6 +811,7 @@ export function SettingsModal() {
           exportFormat === 'kdbx' ? ['kdbx'] : exportFormat === 'csv' ? ['csv'] : ['json'],
       });
       if (!saved.saved) return;
+      setExportStep('config');
       setExportMasterPw('');
       setVerifyKeyFile({ path: '' });
       setExportPassphrase('');
@@ -2548,59 +2628,81 @@ export function SettingsModal() {
               </div>
             )}
 
-            {tab === 'import_export' && (
-              <div className="flex flex-col gap-4 text-[13px]">
-                {/* Import Card */}
-                <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3.5">
-                  <div className="flex items-center gap-2">
-                    <ArrowDownToLine size={15} className="text-[var(--accent-primary)]" />
-                    <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                      {dict.settings.importTitle}
-                    </h2>
-                  </div>
+            {tab === 'import_export' && (() => {
+              const formatLabel = (fmtId: ExtendedExportFormat): string => {
+                switch (fmtId) {
+                  case 'kdbx':
+                    return 'KeePass (.kdbx)';
+                  case 'keysmith_encrypted_json':
+                    return dict.settings.encryptedJson;
+                  case 'bitwarden_json':
+                    return dict.settings.bwJson;
+                  case 'csv':
+                    return dict.settings.csvPlain;
+                }
+              };
+              const isEncryptedImport =
+                importFormat === 'kdbx' || importFormat === 'keysmith_encrypted_json';
+              const resetImportToFileStep = () => {
+                setImportFile(null);
+                setImportPreview(null);
+                setSelectedImportIndices(new Set());
+                setImportError(null);
+                setImportPassphrase('');
+                setImportPassphraseShow(false);
+                setImportKdbxKeyFile({ path: '' });
+                if (importFileInputRef.current) {
+                  importFileInputRef.current.value = '';
+                }
+              };
 
-                  {/* Step 1: Source File Picker */}
-                  <div className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-[var(--text-secondary)]">
-                      {dict.settings.importFileStepLabel}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => importFileInputRef.current?.click()}
-                        className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 rounded-lg bg-[var(--bg-input)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-left text-xs cursor-pointer"
-                      >
-                        <FolderOpen size={14} className="text-[var(--accent-primary)] shrink-0" />
-                        <span
-                          title={importFile?.name}
-                          className={`truncate flex-1 ${
-                            importFile
-                              ? 'font-mono-tabular text-[var(--text-primary)]'
-                              : 'text-[var(--text-muted)]'
-                          }`}
-                        >
-                          {importFile
-                            ? `${importFile.name} (${Math.max(1, Math.round(importFile.size / 1024))} KB)`
-                            : dict.settings.importChooseSourceBtn}
-                        </span>
-                      </button>
-                      {importFile && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setImportFile(null);
-                            setImportPreview(null);
-                            setSelectedImportIndices(new Set());
-                            setImportError(null);
-                          }}
-                          aria-label={dict.localVault.keyFileClearBtn}
-                          title={dict.localVault.keyFileClearBtn}
-                          className="p-2 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-                        >
-                          <X size={14} />
-                        </button>
-                      )}
-                    </div>
+              return (
+              <div className="flex flex-col gap-4 text-[13px]">
+                {/* Segmented Switcher: Import | Export */}
+                <div
+                  role="tablist"
+                  aria-label={dict.settings.tabs.import_export}
+                  className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)]"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={ioMode === 'import'}
+                    onClick={() => {
+                      setIoMode('import');
+                      setExportError(null);
+                    }}
+                    className={`py-2 px-3 rounded-lg text-[13px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                      ioMode === 'import'
+                        ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
+                        : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
+                    }`}
+                  >
+                    <ArrowDownToLine size={14} className="shrink-0" />
+                    <span>{dict.settings.importTitle}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={ioMode === 'export'}
+                    onClick={() => {
+                      setIoMode('export');
+                      setImportError(null);
+                    }}
+                    className={`py-2 px-3 rounded-lg text-[13px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                      ioMode === 'export'
+                        ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
+                        : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
+                    }`}
+                  >
+                    <ArrowUpFromLine size={14} className="shrink-0" />
+                    <span>{dict.settings.exportTitle}</span>
+                  </button>
+                </div>
+
+                {/* Import Flow (3-Step Progressive Disclosure) */}
+                {ioMode === 'import' && (
+                  <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3.5">
                     <input
                       ref={importFileInputRef}
                       type="file"
@@ -2608,486 +2710,626 @@ export function SettingsModal() {
                       onChange={handleSelectImportSource}
                       className="hidden"
                     />
-                  </div>
 
-                  {/* Step 2: Format & Destination */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {/* Step 1: Choose / Drop Source File */}
+                    {!importFile && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={previewingImport || importing}
+                          onClick={() => importFileInputRef.current?.click()}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (!importDragActive) setImportDragActive(true);
+                          }}
+                          onDragLeave={(e) => {
+                            e.preventDefault();
+                            setImportDragActive(false);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setImportDragActive(false);
+                            const file = e.dataTransfer.files?.[0];
+                            if (file) void processSelectedImportFile(file);
+                          }}
+                          className={`w-full px-4 py-8 rounded-xl border-2 border-dashed flex flex-col items-center text-center gap-2 transition-colors cursor-pointer ${
+                            importDragActive
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)]/50'
+                              : 'border-[var(--border-strong)] bg-[var(--bg-detail)]/40 hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          <div className="w-10 h-10 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center">
+                            <FolderOpen size={18} />
+                          </div>
+                          <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                            {dict.settings.importChooseSourceBtn}
+                          </div>
+                          <p className="text-[11.5px] text-[var(--text-muted)] max-w-md leading-relaxed">
+                            {dict.settings.importDropzoneHint}
+                          </p>
+                        </button>
+
+                        {importError && (
+                          <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)] flex items-start gap-2">
+                            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                            <span className="break-words">{importError}</span>
+                          </div>
+                        )}
+
+                        {importResult && (
+                          <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-xs flex flex-col gap-1">
+                            <div className="font-medium text-[var(--text-primary)]">
+                              {fmt(dict.settings.importSummary, {
+                                vaults: importResult.importedVaults,
+                                items: importResult.importedItems,
+                                skipped: importResult.skippedItems,
+                              })}
+                            </div>
+                            {importResult.warnings.length > 0 && (
+                              <ul className="list-disc pl-4 text-[11px] text-amber-700 dark:text-amber-300 space-y-0.5">
+                                {importResult.warnings.map((w, wi) => (
+                                  <li key={wi}>{w}</li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {/* Step 2: Format Confirmation & Decryption Credentials */}
+                    {importFile && !importPreview && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handlePreviewImport();
+                        }}
+                        className="flex flex-col gap-3.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+                          <button
+                            type="button"
+                            disabled={previewingImport}
+                            onClick={resetImportToFileStep}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                          >
+                            <ArrowLeft size={13} />
+                            <span>{dict.settings.importChangeFileBtn}</span>
+                          </button>
+                          <span
+                            title={importFile.name}
+                            className="px-2.5 py-1 rounded-md bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[11.5px] font-mono-tabular text-[var(--text-primary)] truncate max-w-[260px]"
+                          >
+                            {importFile.name} ({Math.max(1, Math.round(importFile.size / 1024))} KB)
+                          </span>
+                        </div>
+
+                        <label className="flex flex-col gap-1">
+                          <span className="text-xs font-medium text-[var(--text-secondary)]">
+                            {dict.settings.importFormatLabel}
+                          </span>
+                          <select
+                            value={importFormat}
+                            onChange={(e) => {
+                              setImportFormat(e.target.value as ExtendedImportFormat);
+                              setImportError(null);
+                            }}
+                            className="ks-select w-full"
+                          >
+                            <option value="kdbx">KeePass (.kdbx)</option>
+                            <option value="1pux">1Password (.1pux)</option>
+                            <option value="keysmith_encrypted_json">{dict.settings.encryptedJson}</option>
+                            <option value="bitwarden_json">Bitwarden / Vaultwarden JSON</option>
+                            <option value="bitwarden_csv">Bitwarden CSV</option>
+                            <option value="chrome_csv">Chrome / Safari CSV</option>
+                          </select>
+                        </label>
+
+                        {importFormat === 'kdbx' && (
+                          <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2.5 text-xs">
+                            <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                              {dict.settings.importKdbxCredsHint}
+                            </p>
+                            <div className="flex flex-col gap-1">
+                              <label
+                                htmlFor="settings-import-kdbx-pw"
+                                className="font-medium text-[var(--text-secondary)]"
+                              >
+                                {dict.settings.importKdbxPasswordLabel}
+                              </label>
+                              <div className="relative flex items-center">
+                                <input
+                                  ref={importPassphraseRef}
+                                  id="settings-import-kdbx-pw"
+                                  type={importPassphraseShow ? 'text' : 'password'}
+                                  value={importPassphrase}
+                                  onChange={(e) => {
+                                    setImportPassphrase(e.target.value);
+                                    setImportError(null);
+                                  }}
+                                  autoComplete="off"
+                                  autoCorrect="off"
+                                  autoCapitalize="off"
+                                  spellCheck={false}
+                                  placeholder={dict.settings.importKdbxPasswordPlaceholder}
+                                  className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setImportPassphraseShow((v) => !v)}
+                                  aria-label={importPassphraseShow ? dict.common.hide : dict.common.show}
+                                  className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  {importPassphraseShow ? <EyeOff size={14} /> : <Eye size={14} />}
+                                </button>
+                              </div>
+                            </div>
+
+                            <KeyFileInput
+                              compact
+                              label={dict.settings.importKdbxKeyFileLabel}
+                              value={importKdbxKeyFile}
+                              onChange={(next) => {
+                                setImportKdbxKeyFile(next);
+                                setImportError(null);
+                              }}
+                              onHint={(msg) => {
+                                setImportError(msg);
+                                showToast({
+                                  label: dict.settings.tabs.import_export,
+                                  text: msg,
+                                  kind: 'warning',
+                                });
+                              }}
+                            />
+                          </div>
+                        )}
+
+                        {importFormat === 'keysmith_encrypted_json' && (
+                          <div className="flex flex-col gap-1">
+                            <label
+                              htmlFor="settings-import-backup-pw"
+                              className="text-xs font-medium text-[var(--text-secondary)]"
+                            >
+                              {dict.localVault.createImportBackupPwLabel}
+                            </label>
+                            <div className="relative flex items-center">
+                              <input
+                                ref={importPassphraseRef}
+                                id="settings-import-backup-pw"
+                                type={importPassphraseShow ? 'text' : 'password'}
+                                value={importPassphrase}
+                                onChange={(e) => {
+                                  setImportPassphrase(e.target.value);
+                                  setImportError(null);
+                                }}
+                                autoComplete="off"
+                                autoCorrect="off"
+                                autoCapitalize="off"
+                                spellCheck={false}
+                                placeholder={dict.settings.importPassphrasePlaceholder}
+                                className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setImportPassphraseShow((v) => !v)}
+                                aria-label={importPassphraseShow ? dict.common.hide : dict.common.show}
+                                className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                {importPassphraseShow ? <EyeOff size={14} /> : <Eye size={14} />}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {importError && (
+                          <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)] flex items-start gap-2">
+                            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                            <span className="break-words">{importError}</span>
+                          </div>
+                        )}
+
+                        <div className="flex justify-end pt-0.5">
+                          <button
+                            type="submit"
+                            disabled={
+                              previewingImport ||
+                              (importFormat === 'kdbx' && !importPassphrase && !hasImportKdbxKeyFile)
+                            }
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-white text-[13px] font-medium cursor-pointer shrink-0"
+                          >
+                            {previewingImport ? (
+                              <Loader2 size={14} className="animate-spin" />
+                            ) : (
+                              <ArrowDownToLine size={14} />
+                            )}
+                            {previewingImport
+                              ? dict.settings.importParsingBtn
+                              : dict.settings.importParseSelectBtn}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {/* Step 3: Preview & Confirm Import */}
+                    {importFile && importPreview && (
+                      <div className="flex flex-col gap-3.5">
+                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+                          <button
+                            type="button"
+                            disabled={importing}
+                            onClick={() => {
+                              if (isEncryptedImport) {
+                                setImportPreview(null);
+                                setSelectedImportIndices(new Set());
+                                setImportError(null);
+                              } else {
+                                resetImportToFileStep();
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                          >
+                            <ArrowLeft size={13} />
+                            <span>
+                              {isEncryptedImport
+                                ? dict.settings.importBackToCredsBtn
+                                : dict.settings.importChangeFileBtn}
+                            </span>
+                          </button>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              title={importFile.name}
+                              className="px-2.5 py-1 rounded-md bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[11.5px] font-mono-tabular text-[var(--text-primary)] truncate max-w-[200px]"
+                            >
+                              {importFile.name}
+                            </span>
+                            {isEncryptedImport && (
+                              <button
+                                type="button"
+                                disabled={importing}
+                                onClick={resetImportToFileStep}
+                                className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer shrink-0"
+                              >
+                                {dict.settings.importChangeFileBtn}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <label className="flex flex-col gap-1">
+                          <span className="text-xs font-medium text-[var(--text-secondary)]">
+                            {dict.settings.importTargetVaultLabel}
+                          </span>
+                          <select
+                            value={importTargetVaultId}
+                            onChange={(e) => setImportTargetVaultId(e.target.value)}
+                            className="ks-select w-full"
+                          >
+                            <option value="">{dict.settings.importPreserveGroupsOption}</option>
+                            {vaults
+                              .filter((v) => !v.isOrganization)
+                              .map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.name}
+                                </option>
+                              ))}
+                          </select>
+                        </label>
+
+                        <ImportPreviewPanel
+                          preview={importPreview}
+                          selectedIndices={selectedImportIndices}
+                          onChangeSelected={setSelectedImportIndices}
+                        />
+
+                        {importError && (
+                          <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)] flex items-start gap-2">
+                            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                            <span className="break-words">{importError}</span>
+                          </div>
+                        )}
+
+                        <div className="flex justify-end pt-0.5">
+                          <button
+                            type="button"
+                            disabled={importing || selectedImportIndices.size === 0}
+                            onClick={() => void handleExecuteImport(true)}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-white text-[13px] font-medium cursor-pointer shrink-0"
+                          >
+                            {importing ? (
+                              <Loader2 size={14} className="animate-spin" />
+                            ) : (
+                              <ArrowDownToLine size={14} />
+                            )}
+                            {importing
+                              ? dict.settings.importing
+                              : fmt(dict.settings.importConfirmSelectedBtn, {
+                                  count: selectedImportIndices.size,
+                                })}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Export Flow (2-Step: Configure Options -> Verify Identity) */}
+                {ioMode === 'export' && exportStep === 'config' && (
+                  <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3.5">
                     <label className="flex flex-col gap-1">
                       <span className="text-xs font-medium text-[var(--text-secondary)]">
-                        {dict.settings.importFormatLabel}
+                        {dict.settings.exportFormatLabel}
                       </span>
                       <select
-                        value={importFormat}
+                        value={exportFormat}
                         onChange={(e) => {
-                          setImportFormat(e.target.value as ExtendedImportFormat);
-                          setImportPreview(null);
-                          setSelectedImportIndices(new Set());
-                          setImportError(null);
+                          setExportFormat(e.target.value as ExtendedExportFormat);
+                          setExportError(null);
                         }}
                         className="ks-select w-full"
                       >
                         <option value="kdbx">KeePass (.kdbx)</option>
-                        <option value="1pux">1Password (.1pux)</option>
                         <option value="keysmith_encrypted_json">{dict.settings.encryptedJson}</option>
-                        <option value="bitwarden_json">Bitwarden / Vaultwarden JSON</option>
-                        <option value="bitwarden_csv">Bitwarden CSV</option>
-                        <option value="chrome_csv">Chrome / Safari CSV</option>
+                        <option value="bitwarden_json">{dict.settings.bwJson}</option>
+                        <option value="csv">{dict.settings.csvPlain}</option>
                       </select>
                     </label>
 
-                    <label className="flex flex-col gap-1">
-                      <span className="text-xs font-medium text-[var(--text-secondary)]">
-                        {dict.settings.importTargetVaultLabel}
-                      </span>
-                      <select
-                        value={importTargetVaultId}
-                        onChange={(e) => setImportTargetVaultId(e.target.value)}
-                        className="ks-select w-full"
-                      >
-                        <option value="">{dict.settings.importPreserveGroupsOption}</option>
-                        {vaults
-                          .filter((v) => !v.isOrganization)
-                          .map((v) => (
-                            <option key={v.id} value={v.id}>
-                              {v.name}
-                            </option>
-                          ))}
-                      </select>
-                    </label>
-                  </div>
-
-                  {/* Step 3: Conditional Decryption Credentials */}
-                  {importFormat === 'kdbx' && (
-                    <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2.5 text-xs">
-                      <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                        {dict.settings.importKdbxCredsHint}
-                      </p>
-                      <div className="flex flex-col gap-1">
-                        <label
-                          htmlFor="settings-import-kdbx-pw"
-                          className="font-medium text-[var(--text-secondary)]"
-                        >
-                          {dict.settings.importKdbxPasswordLabel}
-                        </label>
-                        <div className="relative flex items-center">
-                          <input
-                            id="settings-import-kdbx-pw"
-                            type={importPassphraseShow ? 'text' : 'password'}
-                            value={importPassphrase}
-                            onChange={(e) => {
-                              setImportPassphrase(e.target.value);
-                              setImportPreview(null);
-                              setImportError(null);
-                            }}
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="off"
-                            spellCheck={false}
-                            placeholder={dict.settings.importKdbxPasswordPlaceholder}
-                            className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
-                          />
+                    <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-[var(--text-secondary)]">
+                            {dict.settings.exportVaultsLabel}
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-mono-tabular">
+                            {fmt(dict.settings.exportVaultsSelectedBadge, {
+                              selected: selectedExportVaultIds.size,
+                              total: vaults.length,
+                            })}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setImportPassphraseShow((v) => !v)}
-                            aria-label={importPassphraseShow ? dict.common.hide : dict.common.show}
-                            className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            onClick={() => {
+                              setExportVaultSelectionTouched(true);
+                              setSelectedExportVaultIds(new Set(vaults.map((v) => v.id)));
+                              setExportError(null);
+                            }}
+                            disabled={
+                              vaults.length === 0 || selectedExportVaultIds.size === vaults.length
+                            }
+                            className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-45 border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
                           >
-                            {importPassphraseShow ? <EyeOff size={14} /> : <Eye size={14} />}
+                            {dict.settings.importSelectAllBtn}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setExportVaultSelectionTouched(true);
+                              setSelectedExportVaultIds(new Set());
+                            }}
+                            disabled={selectedExportVaultIds.size === 0}
+                            className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-45 border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            {dict.settings.importSelectNoneBtn}
                           </button>
                         </div>
                       </div>
 
-                      <KeyFileInput
-                        compact
-                        label={dict.settings.importKdbxKeyFileLabel}
-                        value={importKdbxKeyFile}
-                        onChange={(next) => {
-                          setImportKdbxKeyFile(next);
-                          setImportPreview(null);
-                          setImportError(null);
-                        }}
-                        onHint={(msg) => {
-                          setImportError(msg);
-                          showToast({
-                            label: dict.settings.tabs.import_export,
-                            text: msg,
-                            kind: 'warning',
-                          });
-                        }}
-                      />
-                    </div>
-                  )}
-
-                  {importFormat === 'keysmith_encrypted_json' && (
-                    <div className="flex flex-col gap-1">
-                      <label
-                        htmlFor="settings-import-backup-pw"
-                        className="text-xs font-medium text-[var(--text-secondary)]"
-                      >
-                        {dict.localVault.createImportBackupPwLabel}
-                      </label>
-                      <div className="relative flex items-center">
-                        <input
-                          id="settings-import-backup-pw"
-                          type={importPassphraseShow ? 'text' : 'password'}
-                          value={importPassphrase}
-                          onChange={(e) => {
-                            setImportPassphrase(e.target.value);
-                            setImportPreview(null);
-                            setImportError(null);
-                          }}
-                          autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="off"
-                          spellCheck={false}
-                          placeholder={dict.settings.importPassphrasePlaceholder}
-                          className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setImportPassphraseShow((v) => !v)}
-                          aria-label={importPassphraseShow ? dict.common.hide : dict.common.show}
-                          className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                        >
-                          {importPassphraseShow ? <EyeOff size={14} /> : <Eye size={14} />}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Step 4: Parsed Entry Selector Preview */}
-                  {importPreview && (
-                    <ImportPreviewPanel
-                      preview={importPreview}
-                      selectedIndices={selectedImportIndices}
-                      onChangeSelected={setSelectedImportIndices}
-                    />
-                  )}
-
-                  {importError && (
-                    <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)] flex items-start gap-2">
-                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
-                      <span className="break-words">{importError}</span>
-                    </div>
-                  )}
-
-                  {importResult && (
-                    <div className="p-2.5 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-xs flex flex-col gap-1">
-                      <div>
-                        {fmt(dict.settings.importSummary, {
-                          vaults: importResult.importedVaults,
-                          items: importResult.importedItems,
-                          skipped: importResult.skippedItems,
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[160px] overflow-y-auto ks-scroll">
+                        {vaults.map((v) => {
+                          const checked = selectedExportVaultIds.has(v.id);
+                          return (
+                            <label
+                              key={v.id}
+                              className="px-2.5 py-1.5 rounded-md bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 cursor-pointer"
+                            >
+                              <span className="inline-flex items-center gap-1.5 min-w-0 text-[var(--text-primary)]">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    setExportVaultSelectionTouched(true);
+                                    setExportError(null);
+                                    setSelectedExportVaultIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (e.target.checked) {
+                                        next.add(v.id);
+                                      } else {
+                                        next.delete(v.id);
+                                      }
+                                      return next;
+                                    });
+                                  }}
+                                  className="ks-checkbox shrink-0"
+                                />
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: v.color }}
+                                />
+                                <span className="truncate font-medium">{v.name}</span>
+                              </span>
+                              <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] shrink-0">
+                                {v.itemCount}
+                              </span>
+                            </label>
+                          );
                         })}
                       </div>
-                      {importResult.warnings.length > 0 && (
-                        <ul className="list-disc pl-4 text-[11px] text-amber-700 dark:text-amber-300 space-y-0.5">
-                          {importResult.warnings.map((w, wi) => (
-                            <li key={wi}>{w}</li>
-                          ))}
-                        </ul>
-                      )}
                     </div>
-                  )}
 
-                  {/* Bottom Import Actions */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                    {importPreview ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={importing}
-                          onClick={() => {
-                            setImportPreview(null);
-                            setSelectedImportIndices(new Set());
-                          }}
-                          className="px-3 py-2 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-secondary)] cursor-pointer"
-                        >
-                          {dict.settings.importCancelPreviewBtn}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={importing || selectedImportIndices.size === 0}
-                          onClick={() => void handleExecuteImport(true)}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-white text-[13px] font-medium cursor-pointer shrink-0"
-                        >
-                          <ArrowDownToLine size={14} />
-                          {importing
-                            ? dict.settings.importing
-                            : fmt(dict.settings.importConfirmSelectedBtn, {
-                                count: selectedImportIndices.size,
-                              })}
-                        </button>
-                      </>
-                    ) : importFormat === 'kdbx' ? (
-                      <div className="w-full flex justify-end">
-                        <button
-                          type="button"
-                          disabled={
-                            !importFile ||
-                            previewingImport ||
-                            importing ||
-                            (!importPassphrase && !hasImportKdbxKeyFile)
-                          }
-                          onClick={() => void handlePreviewImport()}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-white text-[13px] font-medium cursor-pointer shrink-0"
-                        >
-                          <ArrowDownToLine size={14} />
-                          {previewingImport
-                            ? dict.settings.importParsingBtn
-                            : dict.settings.importParseSelectBtn}
-                        </button>
+                    {exportFormat === 'keysmith_encrypted_json' || exportFormat === 'kdbx' ? (
+                      <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2.5 text-xs">
+                        <div className="flex flex-col gap-1">
+                          <label
+                            htmlFor="settings-export-passphrase"
+                            className="font-medium text-[var(--text-secondary)]"
+                          >
+                            {exportFormat === 'kdbx'
+                              ? dict.settings.exportKdbxPwLabel
+                              : dict.settings.optionalPassphrase}
+                          </label>
+                          <div className="relative flex items-center">
+                            <input
+                              id="settings-export-passphrase"
+                              type={exportPassphraseShow ? 'text' : 'password'}
+                              value={exportPassphrase}
+                              onChange={(e) => {
+                                setExportPassphrase(e.target.value);
+                                setExportError(null);
+                              }}
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="off"
+                              spellCheck={false}
+                              placeholder={
+                                exportFormat === 'kdbx'
+                                  ? dict.settings.exportKdbxPwPlaceholder
+                                  : dict.settings.optionalPassphrase
+                              }
+                              className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setExportPassphraseShow((v) => !v)}
+                              aria-label={exportPassphraseShow ? dict.common.hide : dict.common.show}
+                              className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              {exportPassphraseShow ? <EyeOff size={14} /> : <Eye size={14} />}
+                            </button>
+                          </div>
+                        </div>
+
+                        {exportFormat === 'kdbx' && (
+                          <KeyFileInput
+                            compact
+                            label={dict.settings.exportKdbxKeyFileLabel}
+                            value={exportKdbxKeyFile}
+                            onChange={(next) => {
+                              setExportKdbxKeyFile(next);
+                              setExportError(null);
+                            }}
+                            onHint={(msg) => {
+                              setExportError(msg);
+                              showToast({
+                                label: dict.settings.tabs.import_export,
+                                text: msg,
+                                kind: 'warning',
+                              });
+                            }}
+                          />
+                        )}
                       </div>
                     ) : (
-                      <div className="w-full flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          disabled={!importFile || previewingImport || importing}
-                          onClick={() => void handlePreviewImport()}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-45 border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
-                        >
-                          {previewingImport
-                            ? dict.settings.importParsingBtn
-                            : dict.settings.importPreviewBtn}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!importFile || previewingImport || importing}
-                          onClick={() => void handleExecuteImport(false)}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-white text-[13px] font-medium cursor-pointer shrink-0"
-                        >
-                          <ArrowDownToLine size={14} />
-                          {importing ? dict.settings.importing : dict.settings.importNowBtn}
-                        </button>
+                      <div className="px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                        <span className="leading-relaxed">{dict.settings.exportPlaintextWarn}</span>
                       </div>
                     )}
-                  </div>
-                </div>
 
-                {/* Export Card */}
-                <form
-                  onSubmit={(e) => void handleExportSubmit(e)}
-                  className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3.5"
-                >
-                  <div className="flex items-center gap-2">
-                    <ArrowUpFromLine size={15} className="text-[var(--accent-primary)]" />
-                    <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                      {dict.settings.exportTitle}
-                    </h2>
-                  </div>
-
-                  <label className="flex flex-col gap-1">
-                    <span className="text-xs font-medium text-[var(--text-secondary)]">
-                      {dict.settings.exportFormatLabel}
-                    </span>
-                    <select
-                      value={exportFormat}
-                      onChange={(e) => {
-                        setExportFormat(e.target.value as ExtendedExportFormat);
-                        setExportError(null);
-                      }}
-                      className="ks-select w-full"
-                    >
-                      <option value="kdbx">KeePass (.kdbx)</option>
-                      <option value="keysmith_encrypted_json">{dict.settings.encryptedJson}</option>
-                      <option value="bitwarden_json">{dict.settings.bwJson}</option>
-                      <option value="csv">{dict.settings.csvPlain}</option>
-                    </select>
-                  </label>
-
-                  {/* Vault / Folder Selection for Export */}
-                  <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-[var(--text-secondary)]">
-                          {dict.settings.exportVaultsLabel}
-                        </span>
-                        <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-mono-tabular">
-                          {fmt(dict.settings.exportVaultsSelectedBadge, {
-                            selected: selectedExportVaultIds.size,
-                            total: vaults.length,
-                          })}
-                        </span>
+                    {exportError && (
+                      <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)] flex items-start gap-2">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                        <span className="break-words">{exportError}</span>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setExportVaultSelectionTouched(true);
-                            setSelectedExportVaultIds(new Set(vaults.map((v) => v.id)));
-                            setExportError(null);
-                          }}
-                          disabled={
-                            vaults.length === 0 || selectedExportVaultIds.size === vaults.length
-                          }
-                          className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-45 border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
-                        >
-                          {dict.settings.importSelectAllBtn}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setExportVaultSelectionTouched(true);
-                            setSelectedExportVaultIds(new Set());
-                          }}
-                          disabled={selectedExportVaultIds.size === 0}
-                          className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-45 border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
-                        >
-                          {dict.settings.importSelectNoneBtn}
-                        </button>
-                      </div>
-                    </div>
+                    )}
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[140px] overflow-y-auto ks-scroll">
-                      {vaults.map((v) => {
-                        const checked = selectedExportVaultIds.has(v.id);
-                        return (
-                          <label
-                            key={v.id}
-                            className="px-2.5 py-1.5 rounded-md bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 cursor-pointer"
-                          >
-                            <span className="inline-flex items-center gap-1.5 min-w-0 text-[var(--text-primary)]">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={(e) => {
-                                  setExportVaultSelectionTouched(true);
-                                  setExportError(null);
-                                  setSelectedExportVaultIds((prev) => {
-                                    const next = new Set(prev);
-                                    if (e.target.checked) {
-                                      next.add(v.id);
-                                    } else {
-                                      next.delete(v.id);
-                                    }
-                                    return next;
-                                  });
-                                }}
-                                className="ks-checkbox shrink-0"
-                              />
-                              <span
-                                className="w-2 h-2 rounded-full shrink-0"
-                                style={{ backgroundColor: v.color }}
-                              />
-                              <span className="truncate font-medium">{v.name}</span>
-                            </span>
-                            <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] shrink-0">
-                              {v.itemCount}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Current Vault Credential Verification */}
-                  <div className="flex flex-col gap-2">
-                    <div className="flex flex-col gap-1">
-                      <label
-                        htmlFor="settings-export-master-pw"
-                        className="text-xs font-medium text-[var(--text-secondary)]"
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={selectedExportVaultIds.size === 0}
+                        onClick={() => {
+                          setExportError(null);
+                          setExportStep('verify');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-white text-[13px] font-medium cursor-pointer shrink-0"
                       >
-                        {dict.settings.exportCurrentPwLabel}
-                      </label>
-                      <div className="relative flex items-center">
-                        <input
-                          id="settings-export-master-pw"
-                          type={exportMasterPwShow ? 'text' : 'password'}
-                          required
-                          value={exportMasterPw}
-                          onChange={(e) => {
-                            setExportMasterPw(e.target.value);
-                            setExportError(null);
-                          }}
-                          autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="off"
-                          spellCheck={false}
-                          placeholder={dict.settings.exportCurrentPwPlaceholder}
-                          className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setExportMasterPwShow((v) => !v)}
-                          aria-label={exportMasterPwShow ? dict.common.hide : dict.common.show}
-                          className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                        >
-                          {exportMasterPwShow ? <EyeOff size={14} /> : <Eye size={14} />}
-                        </button>
-                      </div>
+                        <span>{dict.settings.exportNextVerifyBtn}</span>
+                      </button>
                     </div>
+                  </div>
+                )}
 
-                    {localMode && local?.requiresKeyFile && (
-                      <KeyFileInput
-                        compact
-                        label={dict.localVault.keyFileSectionLabel}
-                        value={verifyKeyFile}
-                        onChange={(next) => {
-                          setVerifyKeyFile(next);
+                {ioMode === 'export' && exportStep === 'verify' && (
+                  <form
+                    onSubmit={(e) => void handleExportSubmit(e)}
+                    className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+                      <button
+                        type="button"
+                        disabled={exporting}
+                        onClick={() => {
+                          setExportStep('config');
                           setExportError(null);
                         }}
-                        onHint={(msg) => {
-                          setExportError(msg);
-                          showToast({
-                            label: dict.settings.tabs.import_export,
-                            text: msg,
-                            kind: 'warning',
-                          });
-                        }}
-                      />
-                    )}
-                  </div>
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                      >
+                        <ArrowLeft size={13} />
+                        <span>{dict.settings.exportBackToConfigBtn}</span>
+                      </button>
+                      <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                        {dict.settings.exportStepVerifyTitle}
+                      </span>
+                    </div>
 
-                  {/* Output Protection Options */}
-                  {(exportFormat === 'keysmith_encrypted_json' || exportFormat === 'kdbx') && (
-                    <div className="p-3 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-xs">
+                      <span className="font-medium text-[var(--text-primary)] truncate">
+                        {formatLabel(exportFormat)}
+                      </span>
+                      <span className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-mono-tabular shrink-0">
+                        {fmt(dict.settings.exportVaultsSelectedBadge, {
+                          selected: selectedExportVaultIds.size,
+                          total: vaults.length,
+                        })}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col gap-2.5">
                       <div className="flex flex-col gap-1">
                         <label
-                          htmlFor="settings-export-passphrase"
-                          className="font-medium text-[var(--text-secondary)]"
+                          htmlFor="settings-export-master-pw"
+                          className="text-xs font-medium text-[var(--text-secondary)]"
                         >
-                          {exportFormat === 'kdbx'
-                            ? dict.settings.exportKdbxPwLabel
-                            : dict.settings.optionalPassphrase}
+                          {dict.settings.exportCurrentPwLabel}
                         </label>
                         <div className="relative flex items-center">
                           <input
-                            id="settings-export-passphrase"
-                            type={exportPassphraseShow ? 'text' : 'password'}
-                            value={exportPassphrase}
+                            ref={exportMasterPwRef}
+                            id="settings-export-master-pw"
+                            type={exportMasterPwShow ? 'text' : 'password'}
+                            required
+                            value={exportMasterPw}
                             onChange={(e) => {
-                              setExportPassphrase(e.target.value);
+                              setExportMasterPw(e.target.value);
                               setExportError(null);
                             }}
                             autoComplete="off"
                             autoCorrect="off"
                             autoCapitalize="off"
                             spellCheck={false}
-                            placeholder={
-                              exportFormat === 'kdbx'
-                                ? dict.settings.exportKdbxPwPlaceholder
-                                : dict.settings.optionalPassphrase
-                            }
+                            placeholder={dict.settings.exportCurrentPwPlaceholder}
                             className="ks-input w-full !pr-9 border-[var(--border-strong)] font-mono-tabular"
                           />
                           <button
                             type="button"
-                            onClick={() => setExportPassphraseShow((v) => !v)}
-                            aria-label={exportPassphraseShow ? dict.common.hide : dict.common.show}
+                            onClick={() => setExportMasterPwShow((v) => !v)}
+                            aria-label={exportMasterPwShow ? dict.common.hide : dict.common.show}
                             className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
-                            {exportPassphraseShow ? <EyeOff size={14} /> : <Eye size={14} />}
+                            {exportMasterPwShow ? <EyeOff size={14} /> : <Eye size={14} />}
                           </button>
                         </div>
                       </div>
 
-                      {exportFormat === 'kdbx' && (
+                      {localMode && local?.requiresKeyFile && (
                         <KeyFileInput
                           compact
-                          label={dict.settings.exportKdbxKeyFileLabel}
-                          value={exportKdbxKeyFile}
+                          label={dict.localVault.keyFileSectionLabel}
+                          value={verifyKeyFile}
                           onChange={(next) => {
-                            setExportKdbxKeyFile(next);
+                            setVerifyKeyFile(next);
                             setExportError(null);
                           }}
                           onHint={(msg) => {
@@ -3101,26 +3343,30 @@ export function SettingsModal() {
                         />
                       )}
                     </div>
-                  )}
 
-                  {exportError && (
-                    <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)] flex items-start gap-2">
-                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
-                      <span className="break-words">{exportError}</span>
+                    {exportError && (
+                      <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)] flex items-start gap-2">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                        <span className="break-words">{exportError}</span>
+                      </div>
+                    )}
+
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={exporting || !exportMasterPw || selectedExportVaultIds.size === 0}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-45 text-white text-[13px] font-medium cursor-pointer shrink-0"
+                      >
+                        {exporting ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : (
+                          <ArrowUpFromLine size={14} />
+                        )}
+                        {exporting ? dict.settings.exporting : dict.settings.exportConfirmBtn}
+                      </button>
                     </div>
-                  )}
-
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={exporting || !exportMasterPw || selectedExportVaultIds.size === 0}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-45 border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
-                    >
-                      <ArrowUpFromLine size={14} />
-                      {exporting ? dict.settings.exporting : dict.settings.exportBtn}
-                    </button>
-                  </div>
-                </form>
+                  </form>
+                )}
 
                 {/* Local Encrypted Snapshots */}
                 <div className="p-4 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-3">
@@ -3285,7 +3531,8 @@ export function SettingsModal() {
                   )}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {tab === 'sync' && (() => {
               const syncMode: SyncMode = appSettings.syncMode ?? 'auto';
@@ -3600,134 +3847,164 @@ export function SettingsModal() {
                       {changeCredsOpen && (
                         <form
                           onSubmit={(e) => void handleChangeCredentialsSubmit(e)}
-                          className="p-3.5 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40 flex flex-col gap-2.5 text-xs"
+                          className="p-3.5 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)]/40 flex flex-col gap-3 text-xs"
                         >
-                          <div>
-                            <label className="block font-medium text-[var(--text-secondary)] mb-1">
-                              {dict.localVault.oldMasterPasswordLabel}
-                            </label>
+                          <div className="p-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="font-medium text-[var(--text-secondary)]">
+                                {dict.localVault.oldMasterPasswordLabel}
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => setChangeCredsShowPw((v) => !v)}
+                                aria-label={changeCredsShowPw ? dict.common.hide : dict.common.show}
+                                className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                {changeCredsShowPw ? <EyeOff size={12} /> : <Eye size={12} />}
+                                <span>{changeCredsShowPw ? dict.common.hide : dict.common.show}</span>
+                              </button>
+                            </div>
                             <input
-                              type="password"
+                              type={changeCredsShowPw ? 'text' : 'password'}
                               required
                               value={oldMasterPw}
                               onChange={(e) => setOldMasterPw(e.target.value)}
                               className="ks-input w-full border-[var(--border-strong)] font-mono-tabular"
                             />
-                          </div>
-
-                          {local.requiresKeyFile && (
-                            <KeyFileInput
-                              compact
-                              allowBytesFallback={false}
-                              label={dict.localVault.oldKeyFileLabel}
-                              value={oldKeyFile}
-                              onChange={setOldKeyFile}
-                              onHint={(m) => setChangeCredsError(m)}
-                            />
-                          )}
-
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <div>
-                              <label className="block font-medium text-[var(--text-secondary)] mb-1">
-                                {dict.localVault.newMasterPasswordLabel}
-                              </label>
-                              <input
-                                type="password"
-                                required
-                                value={newMasterPw}
-                                onChange={(e) => setNewMasterPw(e.target.value)}
-                                className="ks-input w-full border-[var(--border-strong)] font-mono-tabular"
-                              />
-                            </div>
-                            <div>
-                              <label className="block font-medium text-[var(--text-secondary)] mb-1">
-                                {dict.localVault.confirmNewMasterPasswordLabel}
-                              </label>
-                              <input
-                                type="password"
-                                required
-                                value={confirmNewMasterPw}
-                                onChange={(e) => setConfirmNewMasterPw(e.target.value)}
-                                className="ks-input w-full border-[var(--border-strong)] font-mono-tabular"
-                              />
-                            </div>
-                          </div>
-
-                          <div className="flex flex-col gap-1.5">
-                            <span className="font-medium text-[var(--text-secondary)]">
-                              {dict.localVault.newKeyFileLabel}
-                            </span>
-                            <select
-                              value={newKeyFileMode}
-                              onChange={(e) =>
-                                setNewKeyFileMode(e.target.value as 'none' | 'existing')
-                              }
-                              className="ks-select w-full"
-                            >
-                              <option value="none">{dict.localVault.keyFileModeNone}</option>
-                              <option value="existing">{dict.localVault.keyFileModeExisting}</option>
-                            </select>
-                            {newKeyFileMode === 'existing' && (
+                            {local.requiresKeyFile && (
                               <KeyFileInput
                                 compact
                                 allowBytesFallback={false}
-                                value={newKeyFile}
-                                onChange={setNewKeyFile}
+                                label={dict.localVault.oldKeyFileLabel}
+                                value={oldKeyFile}
+                                onChange={setOldKeyFile}
                                 onHint={(m) => setChangeCredsError(m)}
                               />
                             )}
                           </div>
 
-                          <div className="grid grid-cols-3 gap-2">
-                            <label className="flex flex-col gap-1">
-                              <span className="text-[11px] text-[var(--text-muted)]">
-                                {dict.localVault.kdfIterationsLabel}
+                          <div className="pt-1 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                                  {dict.localVault.newMasterPasswordLabel}
+                                </label>
+                                <input
+                                  type={changeCredsShowPw ? 'text' : 'password'}
+                                  required
+                                  value={newMasterPw}
+                                  onChange={(e) => setNewMasterPw(e.target.value)}
+                                  className="ks-input w-full border-[var(--border-strong)] font-mono-tabular"
+                                />
+                              </div>
+                              <div>
+                                <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                                  {dict.localVault.confirmNewMasterPasswordLabel}
+                                </label>
+                                <input
+                                  type={changeCredsShowPw ? 'text' : 'password'}
+                                  required
+                                  value={confirmNewMasterPw}
+                                  onChange={(e) => setConfirmNewMasterPw(e.target.value)}
+                                  className="ks-input w-full border-[var(--border-strong)] font-mono-tabular"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex flex-col gap-1.5">
+                              <span className="font-medium text-[var(--text-secondary)]">
+                                {dict.localVault.newKeyFileLabel}
                               </span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={32}
-                                value={credKdfIters}
+                              <select
+                                value={newKeyFileMode}
                                 onChange={(e) =>
-                                  setCredKdfIters(Math.min(32, Math.max(1, Number(e.target.value) || 3)))
+                                  setNewKeyFileMode(e.target.value as 'none' | 'existing')
                                 }
-                                className="ks-input font-mono-tabular border-[var(--border-strong)]"
-                              />
-                            </label>
-                            <label className="flex flex-col gap-1">
-                              <span className="text-[11px] text-[var(--text-muted)]">
-                                {dict.localVault.kdfMemoryLabel}
-                              </span>
-                              <input
-                                type="number"
-                                min={16}
-                                max={1024}
-                                value={credKdfMemory}
-                                onChange={(e) =>
-                                  setCredKdfMemory(
-                                    Math.min(1024, Math.max(16, Number(e.target.value) || 64)),
-                                  )
-                                }
-                                className="ks-input font-mono-tabular border-[var(--border-strong)]"
-                              />
-                            </label>
-                            <label className="flex flex-col gap-1">
-                              <span className="text-[11px] text-[var(--text-muted)]">
-                                {dict.localVault.kdfParallelismLabel}
-                              </span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={16}
-                                value={credKdfParallel}
-                                onChange={(e) =>
-                                  setCredKdfParallel(
-                                    Math.min(16, Math.max(1, Number(e.target.value) || 4)),
-                                  )
-                                }
-                                className="ks-input font-mono-tabular border-[var(--border-strong)]"
-                              />
-                            </label>
+                                className="ks-select w-full"
+                              >
+                                <option value="none">{dict.localVault.keyFileModeNone}</option>
+                                <option value="existing">{dict.localVault.keyFileModeExisting}</option>
+                              </select>
+                              {newKeyFileMode === 'existing' && (
+                                <KeyFileInput
+                                  compact
+                                  allowBytesFallback={false}
+                                  value={newKeyFile}
+                                  onChange={setNewKeyFile}
+                                  onHint={(m) => setChangeCredsError(m)}
+                                />
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => setChangeCredsAdvancedKdfOpen((v) => !v)}
+                              className="w-full px-3 py-2 flex items-center justify-between text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <span className="font-medium">{dict.localVault.advancedKdfTitle}</span>
+                              {changeCredsAdvancedKdfOpen ? (
+                                <ChevronDown size={13} />
+                              ) : (
+                                <ChevronRight size={13} />
+                              )}
+                            </button>
+                            {changeCredsAdvancedKdfOpen && (
+                              <div className="p-2.5 border-t border-[var(--border-subtle)] grid grid-cols-3 gap-2">
+                                <label className="flex flex-col gap-1">
+                                  <span className="text-[11px] text-[var(--text-muted)]">
+                                    {dict.localVault.kdfIterationsLabel}
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={32}
+                                    value={credKdfIters}
+                                    onChange={(e) =>
+                                      setCredKdfIters(
+                                        Math.min(32, Math.max(1, Number(e.target.value) || 3)),
+                                      )
+                                    }
+                                    className="ks-input font-mono-tabular border-[var(--border-strong)]"
+                                  />
+                                </label>
+                                <label className="flex flex-col gap-1">
+                                  <span className="text-[11px] text-[var(--text-muted)]">
+                                    {dict.localVault.kdfMemoryLabel}
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={16}
+                                    max={1024}
+                                    value={credKdfMemory}
+                                    onChange={(e) =>
+                                      setCredKdfMemory(
+                                        Math.min(1024, Math.max(16, Number(e.target.value) || 64)),
+                                      )
+                                    }
+                                    className="ks-input font-mono-tabular border-[var(--border-strong)]"
+                                  />
+                                </label>
+                                <label className="flex flex-col gap-1">
+                                  <span className="text-[11px] text-[var(--text-muted)]">
+                                    {dict.localVault.kdfParallelismLabel}
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={16}
+                                    value={credKdfParallel}
+                                    onChange={(e) =>
+                                      setCredKdfParallel(
+                                        Math.min(16, Math.max(1, Number(e.target.value) || 4)),
+                                      )
+                                    }
+                                    className="ks-input font-mono-tabular border-[var(--border-strong)]"
+                                  />
+                                </label>
+                              </div>
+                            )}
                           </div>
 
                           {changeCredsError && (

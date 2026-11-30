@@ -279,20 +279,30 @@ pub fn cleanup_stale_qr_temp_files() {
     macos_impl::cleanup_stale_qr_temp_files();
 }
 
+pub fn start_webauthn_auth_session(
+    app: AppHandle,
+    url: &str,
+    callback_scheme: &str,
+) -> Result<bool, CoreError> {
+    macos_impl::start_webauthn_auth_session(app, url, callback_scheme)
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::ptr::{null, NonNull};
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use block2::RcBlock;
     use keysmith_core::error::CoreError;
-    use objc2::runtime::Bool;
-    use objc2::{AnyThread, MainThreadMarker};
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
+    use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationOptions, NSBitmapImageFileType, NSBitmapImageRep,
         NSColor, NSImage, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypePNG,
@@ -302,7 +312,7 @@ mod macos_impl {
     };
     use objc2_foundation::{
         NSArray, NSData, NSDictionary, NSDistributedNotificationCenter, NSError, NSLocale,
-        NSNotification, NSString,
+        NSNotification, NSString, NSURL,
     };
     use objc2_local_authentication::{LAContext, LAPolicy};
     use core_foundation_sys::base::{kCFAllocatorDefault, CFTypeRef};
@@ -1176,6 +1186,226 @@ mod macos_impl {
             }
         }
     }
+
+    #[link(name = "AuthenticationServices", kind = "framework")]
+    extern "C" {
+        static ASWebAuthenticationSessionErrorDomain: *const AnyObject;
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "KeysmithWebAuthnPresentationProvider"]
+        #[ivars = ()]
+        struct KeysmithWebAuthnPresentationProvider;
+
+        impl KeysmithWebAuthnPresentationProvider {
+            #[unsafe(method_id(presentationAnchorForWebAuthenticationSession:))]
+            fn presentation_anchor(
+                &self,
+                _session: *const AnyObject,
+            ) -> Retained<NSWindow> {
+                let mtm = MainThreadMarker::from(self);
+                let ns_app = NSApplication::sharedApplication(mtm);
+                ns_app
+                    .keyWindow()
+                    .or_else(|| ns_app.mainWindow())
+                    .or_else(|| ns_app.windows().firstObject())
+                    .unwrap_or_else(|| unsafe { NSWindow::new(mtm) })
+            }
+        }
+    );
+
+    impl KeysmithWebAuthnPresentationProvider {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(());
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    struct ActiveWebAuthnSession {
+        id: u64,
+        session: Retained<AnyObject>,
+        _provider: Retained<KeysmithWebAuthnPresentationProvider>,
+    }
+
+    thread_local! {
+        static ACTIVE_WEBAUTHN_SESSION: RefCell<Option<ActiveWebAuthnSession>> = const { RefCell::new(None) };
+    }
+
+    static NEXT_WEBAUTHN_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+    pub fn start_webauthn_auth_session(
+        app: AppHandle,
+        url: &str,
+        callback_scheme: &str,
+    ) -> Result<bool, CoreError> {
+        let url_owned = url.to_string();
+        let scheme_owned = callback_scheme.to_string();
+        let (tx, rx) = mpsc::channel::<Result<bool, String>>();
+        let app_for_main = app.clone();
+
+        app.run_on_main_thread(move || {
+            let result = (|| -> Result<bool, String> {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return Ok(false);
+                };
+                let Some(cls) = AnyClass::get(c"ASWebAuthenticationSession") else {
+                    return Ok(false);
+                };
+                let error_domain = unsafe { ASWebAuthenticationSessionErrorDomain };
+                if error_domain.is_null() {
+                    return Ok(false);
+                }
+
+                let ns_url_str = NSString::from_str(&url_owned);
+                let Some(ns_url) = NSURL::URLWithString(&ns_url_str) else {
+                    return Err("无效的 WebAuthn 验证 URL".to_string());
+                };
+                let ns_scheme = NSString::from_str(&scheme_owned);
+
+                let session_id = NEXT_WEBAUTHN_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+                let app_cb = app_for_main.clone();
+                let app_clear = app_for_main.clone();
+                let expected_domain = error_domain;
+
+                let completion_block = RcBlock::new(move |callback_url: *mut NSURL, error: *mut NSError| {
+                    use tauri::Emitter;
+                    let _ = app_clear.run_on_main_thread(move || {
+                        ACTIVE_WEBAUTHN_SESSION.with(|slot| {
+                            let mut guard = slot.borrow_mut();
+                            if guard.as_ref().map(|s| s.id) == Some(session_id) {
+                                *guard = None;
+                            }
+                        });
+                    });
+
+                    if !callback_url.is_null() {
+                        let abs_opt = unsafe { (&*callback_url).absoluteString() };
+                        if let Some(abs) = abs_opt {
+                            let raw_url = abs.to_string();
+                            if let Ok(parsed) = url::Url::parse(&raw_url) {
+                                if crate::commands::emit_webauthn_callback_from_url(&app_cb, &parsed) {
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = app_cb.emit_to(
+                            "main",
+                            crate::events::EVENT_AUTH_WEBAUTHN_CALLBACK,
+                            crate::events::AuthWebauthnCallbackPayload {
+                                token: None,
+                                error: Some("WebAuthn 回调 URL 解析失败".to_string()),
+                                cancelled: false,
+                            },
+                        );
+                        crate::commands::show_main_window(&app_cb);
+                        return;
+                    }
+
+                    if !error.is_null() {
+                        let err_ref = unsafe { &*error };
+                        let domain_ptr = (&*err_ref.domain()) as *const NSString as *const AnyObject;
+                        let is_cancel = err_ref.code() == 1
+                            && (domain_ptr == expected_domain
+                                || err_ref
+                                    .domain()
+                                    .to_string()
+                                    .eq_ignore_ascii_case("com.apple.AuthenticationServices.WebAuthenticationSession"));
+                        let payload = if is_cancel {
+                            crate::events::AuthWebauthnCallbackPayload {
+                                token: None,
+                                error: None,
+                                cancelled: true,
+                            }
+                        } else {
+                            crate::events::AuthWebauthnCallbackPayload {
+                                token: None,
+                                error: Some(err_ref.localizedDescription().to_string()),
+                                cancelled: false,
+                            }
+                        };
+                        let _ = app_cb.emit_to(
+                            "main",
+                            crate::events::EVENT_AUTH_WEBAUTHN_CALLBACK,
+                            payload,
+                        );
+                        crate::commands::show_main_window(&app_cb);
+                        return;
+                    }
+
+                    let _ = app_cb.emit_to(
+                        "main",
+                        crate::events::EVENT_AUTH_WEBAUTHN_CALLBACK,
+                        crate::events::AuthWebauthnCallbackPayload {
+                            token: None,
+                            error: None,
+                            cancelled: true,
+                        },
+                    );
+                    crate::commands::show_main_window(&app_cb);
+                });
+
+                let alloc: Allocated<AnyObject> = unsafe { msg_send![cls, alloc] };
+                let session_opt: Option<Retained<AnyObject>> = unsafe {
+                    msg_send![
+                        alloc,
+                        initWithURL: &*ns_url,
+                        callbackURLScheme: &*ns_scheme,
+                        completionHandler: &*completion_block
+                    ]
+                };
+                let Some(session) = session_opt else {
+                    return Ok(false);
+                };
+
+                let provider = KeysmithWebAuthnPresentationProvider::new(mtm);
+                unsafe {
+                    let _: () = msg_send![&*session, setPresentationContextProvider: &*provider];
+                    let _: () = msg_send![&*session, setPrefersEphemeralWebBrowserSession: Bool::NO];
+                }
+
+                ACTIVE_WEBAUTHN_SESSION.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    if let Some(prev) = guard.take() {
+                        unsafe {
+                            let _: () = msg_send![&*prev.session, cancel];
+                        }
+                    }
+                    *guard = Some(ActiveWebAuthnSession {
+                        id: session_id,
+                        session: session.clone(),
+                        _provider: provider,
+                    });
+                });
+
+                let ns_app = NSApplication::sharedApplication(mtm);
+                #[allow(deprecated)]
+                ns_app.activateIgnoringOtherApps(true);
+
+                let started: Bool = unsafe { msg_send![&*session, start] };
+                if !started.as_bool() {
+                    ACTIVE_WEBAUTHN_SESSION.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        if guard.as_ref().map(|s| s.id) == Some(session_id) {
+                            *guard = None;
+                        }
+                    });
+                    return Ok(false);
+                }
+
+                Ok(true)
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|e| CoreError::Internal(format!("无法调度 macOS WebAuthn 会话: {e}")))?;
+
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(started)) => Ok(started),
+            Ok(Err(msg)) => Err(CoreError::Internal(msg)),
+            Err(_) => Err(CoreError::Internal("启动 macOS WebAuthn 会话超时".to_string())),
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1487,5 +1717,13 @@ mod macos_impl {
                 "Screen QR scanning is not supported on this platform".to_string(),
             ))
         }
+    }
+
+    pub fn start_webauthn_auth_session(
+        _app: AppHandle,
+        _url: &str,
+        _callback_scheme: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(false)
     }
 }

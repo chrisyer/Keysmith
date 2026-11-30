@@ -515,13 +515,14 @@ pub async fn auth_forget_two_factor_device(state: State<'_, AppState>) -> Result
     run_blocking(move || core.auth_forget_two_factor_device()).await?
 }
 
-pub(crate) fn build_webauthn_connector_url(
+pub(crate) fn build_webauthn_connector_url_with_callback(
     server_url: &str,
     challenge_json: &str,
     header_text: &str,
     btn_text: &str,
     btn_return_text: &str,
     allow_insecure_http: bool,
+    callback_uri: &str,
 ) -> Result<String, CoreError> {
     let ep = VaultwardenClient::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
     let trimmed_challenge = challenge_json.trim();
@@ -558,7 +559,7 @@ pub(crate) fn build_webauthn_connector_url(
         "btnText": btn_text,
         "btnReturnText": btn_return_text,
         "mobile": true,
-        "callbackUri": "keysmith://webauthn-callback",
+        "callbackUri": callback_uri,
     });
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     let encoded_b64 = B64.encode(payload.to_string().as_bytes());
@@ -570,6 +571,25 @@ pub(crate) fn build_webauthn_connector_url(
         .append_pair("v", "2")
         .append_pair("data", &encoded_b64);
     Ok(connector_url.to_string())
+}
+
+pub(crate) fn build_webauthn_connector_url(
+    server_url: &str,
+    challenge_json: &str,
+    header_text: &str,
+    btn_text: &str,
+    btn_return_text: &str,
+    allow_insecure_http: bool,
+) -> Result<String, CoreError> {
+    build_webauthn_connector_url_with_callback(
+        server_url,
+        challenge_json,
+        header_text,
+        btn_text,
+        btn_return_text,
+        allow_insecure_http,
+        "keysmith://webauthn-callback",
+    )
 }
 
 pub(crate) fn parse_webauthn_callback_url(url: &Url) -> Option<Result<String, String>> {
@@ -723,17 +743,38 @@ pub async fn auth_open_webauthn_external(
     btn_return_text: String,
     allow_insecure_http: Option<bool>,
 ) -> Result<(), CoreError> {
-    let url_str = build_webauthn_connector_url(
-        &server_url,
-        &challenge_json,
-        &header_text,
-        &btn_text,
-        &btn_return_text,
-        allow_insecure_http.unwrap_or(false),
-    )?;
-    app.opener()
-        .open_url(&url_str, None::<&str>)
-        .map_err(|e| CoreError::Internal(format!("无法拉起系统浏览器进行 WebAuthn 验证: {e}")))
+    #[cfg(target_os = "macos")]
+    {
+        let url_str = build_webauthn_connector_url_with_callback(
+            &server_url,
+            &challenge_json,
+            &header_text,
+            &btn_text,
+            &btn_return_text,
+            allow_insecure_http.unwrap_or(false),
+            "bitwarden://webauthn-callback",
+        )?;
+        if crate::macos::start_webauthn_auth_session(app.clone(), &url_str, "bitwarden")? {
+            return Ok(());
+        }
+        app.opener()
+            .open_url(&url_str, None::<&str>)
+            .map_err(|e| CoreError::Internal(format!("无法拉起系统浏览器进行 WebAuthn 验证: {e}")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let url_str = build_webauthn_connector_url(
+            &server_url,
+            &challenge_json,
+            &header_text,
+            &btn_text,
+            &btn_return_text,
+            allow_insecure_http.unwrap_or(false),
+        )?;
+        app.opener()
+            .open_url(&url_str, None::<&str>)
+            .map_err(|e| CoreError::Internal(format!("无法拉起系统浏览器进行 WebAuthn 验证: {e}")))
+    }
 }
 
 #[tauri::command]
@@ -3664,6 +3705,26 @@ mod ssh_config_tests {
         assert_eq!(inner["challenge"], "wrapped-chal");
         assert_eq!(inner["rpId"], "vault.bitwarden.com");
         assert_eq!(inner["allowCredentials"], serde_json::json!([]));
+
+        let bw_cb = build_webauthn_connector_url_with_callback(
+            "https://vault.bitwarden.com",
+            r#"{"challenge":"bw-cb","rpId":"vault.bitwarden.com","allowCredentials":[]}"#,
+            "Security Key",
+            "Authenticate",
+            "Return to Keysmith",
+            false,
+            "bitwarden://webauthn-callback",
+        )
+        .unwrap();
+        let bw_cb_url = Url::parse(&bw_cb).unwrap();
+        let bw_cb_b64 = bw_cb_url
+            .query_pairs()
+            .find(|(k, _)| k == "data")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        let bw_cb_payload: serde_json::Value =
+            serde_json::from_slice(&B64.decode(bw_cb_b64).unwrap()).unwrap();
+        assert_eq!(bw_cb_payload["callbackUri"], "bitwarden://webauthn-callback");
     }
 
     #[test]

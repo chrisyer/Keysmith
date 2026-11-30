@@ -166,6 +166,16 @@ function defaultXmlKeyPath(vaultPath: string): string {
   return `${clean}.key.xml`;
 }
 
+function formatServerHost(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).host || trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
 export function AuthScreen() {
   const inTauri = isTauriRuntime();
   const customChrome = isCustomWindowChrome();
@@ -251,6 +261,9 @@ export function AuthScreen() {
   const [webauthnBusy, setWebauthnBusy] = useState(false);
   const [webauthnManualOpen, setWebauthnManualOpen] = useState(false);
   const [webauthnManualInput, setWebauthnManualInput] = useState('');
+  const twoFactorInputRef = useRef<HTMLInputElement>(null);
+  const recoveryInputRef = useRef<HTMLInputElement>(null);
+  const autoSubmittedTotpRef = useRef<string | null>(null);
   const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -316,10 +329,23 @@ export function AuthScreen() {
   const [biometricQuickBusyId, setBiometricQuickBusyId] = useState<string | null>(null);
 
   const nonLoopbackHttp = isNonLoopbackHttpUrl(serverUrl);
+  const inTwoFactorStep = topMode === 'cloud' && tab === 'login' && twoFactorVisible;
   const canCancelBack = addingAccount || savedAccounts.length > 0 || localProfiles.length > 0;
   const hasPendingCreateImport = Boolean(
     createImportFile || (createImportFormat === 'kdbx' && createImportKdbxPath.trim()),
   );
+
+  const exitTwoFactorStep = useCallback(() => {
+    setTwoFactorVisible(false);
+    setTwoFactorCode('');
+    setRecoveryMode(false);
+    setRecoveryCode('');
+    setWebauthnBusy(false);
+    setWebauthnManualOpen(false);
+    setWebauthnManualInput('');
+    setError(null);
+    autoSubmittedTotpRef.current = null;
+  }, []);
 
   const inspectOpenTarget = useCallback(
     async (target: string) => {
@@ -396,16 +422,32 @@ export function AuthScreen() {
   }, [inTauri, appSettings.lastServerUrl]);
 
   useEffect(() => {
-    if (!addingAccount) return;
+    if (!inTwoFactorStep && !addingAccount) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        cancelAddingAccount();
+        if (inTwoFactorStep) {
+          exitTwoFactorStep();
+        } else if (addingAccount) {
+          cancelAddingAccount();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [addingAccount, cancelAddingAccount]);
+  }, [addingAccount, cancelAddingAccount, exitTwoFactorStep, inTwoFactorStep]);
+
+  useEffect(() => {
+    if (!inTwoFactorStep) return;
+    const raf = requestAnimationFrame(() => {
+      if (recoveryMode) {
+        recoveryInputRef.current?.focus();
+      } else if ([0, 1, 3, 250].includes(selected2faProvider)) {
+        twoFactorInputRef.current?.focus();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [inTwoFactorStep, recoveryMode, selected2faProvider]);
 
   const checkServer = useCallback(
     async (targetUrl = serverUrl, allowHttp = allowInsecureHttp) => {
@@ -486,8 +528,8 @@ export function AuthScreen() {
   }, [allowInsecureHttp, email, emailCooldownSecs, emailSending, masterPassword, serverUrl]);
 
   const handleOpenWebauthn = useCallback(
-    async (useExternal: boolean) => {
-      const challengeObj = twoFactorMeta?.webauthn;
+    async (useExternal: boolean, challengeOverride?: Record<string, unknown>) => {
+      const challengeObj = challengeOverride ?? twoFactorMeta?.webauthn;
       if (!challengeObj || typeof challengeObj !== 'object') {
         setError(dict.auth.twoFactorUnsupportedNotice);
         return;
@@ -540,12 +582,13 @@ export function AuthScreen() {
     allowInsecureHttp,
   };
 
-  const submitWebauthnToken = useCallback(
-    async (rawToken: string) => {
-      const token = rawToken.trim();
-      if (!token) return;
+  const submitTwoFactorCode = useCallback(
+    async (rawCode: string, providerOverride?: number) => {
+      const clean = rawCode.trim();
+      if (!clean) return;
       const creds = latestCloudCredsRef.current;
       if (!creds.serverUrl || !creds.email || !creds.masterPassword) return;
+      const provider = providerOverride ?? selected2faProvider;
       setLoading(true);
       setError(null);
       try {
@@ -553,19 +596,36 @@ export function AuthScreen() {
           serverUrl: creds.serverUrl,
           email: creds.email,
           masterPassword: creds.masterPassword,
-          twoFactorCode: token,
-          twoFactorProvider: 7,
-          twoFactorRemember: creds.twoFactorRemember,
+          twoFactorCode: clean,
+          twoFactorProvider: provider,
+          twoFactorRemember: provider === 250 ? false : creds.twoFactorRemember,
           allowInsecureHttp: creds.allowInsecureHttp,
         });
         await refreshAll(getFilter());
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'WebAuthn authentication failed');
+        if (err instanceof KeysmithIpcError && err.twoFactorRequired) {
+          if (err.twoFactorProviders?.length) {
+            setTwoFactorProviders(Array.from(new Set(err.twoFactorProviders)));
+          }
+          if (err.twoFactorMeta) {
+            setTwoFactorMeta(err.twoFactorMeta);
+          }
+        }
+        setError(err instanceof Error ? err.message : 'Authentication failed');
       } finally {
         setLoading(false);
       }
     },
-    [getFilter, login, refreshAll],
+    [getFilter, login, refreshAll, selected2faProvider],
+  );
+
+  const submitWebauthnToken = useCallback(
+    async (rawToken: string) => {
+      const token = rawToken.trim();
+      if (!token) return;
+      await submitTwoFactorCode(token, 7);
+    },
+    [submitTwoFactorCode],
   );
 
   useEffect(() => {
@@ -600,8 +660,12 @@ export function AuthScreen() {
         return;
       }
     }
-    if (tab === 'login' && twoFactorVisible && !recoveryMode && selected2faProvider === 7) {
+    if (inTwoFactorStep && !recoveryMode && selected2faProvider === 7) {
       await handleOpenWebauthn(true);
+      return;
+    }
+    if (inTwoFactorStep && !recoveryMode) {
+      await submitTwoFactorCode(twoFactorCode);
       return;
     }
     setLoading(true);
@@ -609,7 +673,7 @@ export function AuthScreen() {
       const cfg = await tauriClient.authPrelogin(serverUrl, email, allowInsecureHttp);
       setWeakKdfMessage(evaluateWeakKdf(cfg));
       if (tab === 'login') {
-        if (twoFactorVisible && recoveryMode) {
+        if (inTwoFactorStep && recoveryMode) {
           await tauriClient.authRecoverTwoFactor({
             serverUrl,
             email,
@@ -621,6 +685,7 @@ export function AuthScreen() {
           setRecoveryCode('');
           setTwoFactorCode('');
           setTwoFactorVisible(false);
+          autoSubmittedTotpRef.current = null;
           await login({
             serverUrl,
             email,
@@ -632,9 +697,6 @@ export function AuthScreen() {
             serverUrl,
             email,
             masterPassword,
-            twoFactorCode: twoFactorCode.trim() || undefined,
-            twoFactorProvider: twoFactorVisible ? selected2faProvider : undefined,
-            twoFactorRemember: twoFactorVisible ? twoFactorRemember : false,
             allowInsecureHttp,
           });
         }
@@ -653,17 +715,28 @@ export function AuthScreen() {
         const rawProviders = err.twoFactorProviders?.length ? err.twoFactorProviders : [0];
         const uniqueProviders = Array.from(new Set(rawProviders));
         const preferred =
-          [250, 0, 7, 3, 1].find((p) => uniqueProviders.includes(p)) ?? uniqueProviders[0];
+          [250, 7, 0, 3, 1].find((p) => uniqueProviders.includes(p)) ?? uniqueProviders[0];
+        const webauthnChallenge = err.twoFactorMeta?.webauthn;
         setTwoFactorProviders(uniqueProviders);
         setTwoFactorMeta(err.twoFactorMeta ?? null);
         setSelected2faProvider(preferred);
         setRecoveryMode(false);
+        setRecoveryCode('');
+        setTwoFactorCode('');
         setTwoFactorVisible(true);
         setWebauthnBusy(false);
         setWebauthnManualOpen(false);
         setWebauthnManualInput('');
+        autoSubmittedTotpRef.current = null;
         setError(null);
-        if (uniqueProviders.length === 1 && preferred === 1 && inTauri) {
+        if (
+          preferred === 7 &&
+          inTauri &&
+          webauthnChallenge &&
+          typeof webauthnChallenge === 'object'
+        ) {
+          void handleOpenWebauthn(true, webauthnChallenge as Record<string, unknown>);
+        } else if (preferred === 1 && inTauri) {
           void tauriClient
             .authSendEmailTwoFactor({
               serverUrl,
@@ -885,30 +958,8 @@ export function AuthScreen() {
     setCreateImportPreviewError(null);
   };
 
-  const handlePickCreateImportFile = async () => {
+  const handlePickCreateImportFile = () => {
     setError(null);
-    if (createImportFormat === 'kdbx') {
-      try {
-        const picked = await tryNativePickFilePath({
-          mode: 'open',
-          title: dict.localVault.kdbxDetectedTitle,
-          extensions: ['kdbx'],
-        });
-        if (picked) {
-          setCreateImportKdbxPath(picked);
-          setCreateImportFile(null);
-          resetCreateImportPreview();
-          if (!createName.trim()) {
-            const derived = vaultNameFromPathOrFile(picked);
-            if (derived) setCreateName(derived);
-          }
-          return;
-        }
-      } catch (err) {
-        setError(formatLocalVaultError(err, dict));
-        return;
-      }
-    }
     createImportFileInputRef.current?.click();
   };
 
@@ -919,13 +970,44 @@ export function AuthScreen() {
     setError(null);
     setCreateImportFile(file);
     setCreateImportKdbxPath('');
+    setCreateImportPassphrase('');
+    setCreateImportKdbxKeyFile({ path: '' });
     resetCreateImportPreview();
-    const inferred = inferImportFormatFromName(file.name);
-    if (inferred) {
-      setCreateImportFormat(inferred);
-    } else if (await detectKdbxFileHeader(file)) {
+
+    const lower = file.name.trim().toLowerCase();
+    if (lower.endsWith('.kdbx') || (await detectKdbxFileHeader(file))) {
       setCreateImportFormat('kdbx');
+    } else if (lower.endsWith('.1pux')) {
+      setCreateImportFormat('1pux');
+    } else if (lower.endsWith('.json')) {
+      try {
+        const text = await readFileAsText(file);
+        const parsed = JSON.parse(text) as { schema?: unknown } | null;
+        setCreateImportFormat(
+          parsed?.schema === 'keysmith.export.v1'
+            ? 'keysmith_encrypted_json'
+            : 'bitwarden_json',
+        );
+      } catch {
+        setCreateImportFormat('bitwarden_json');
+      }
+    } else if (lower.endsWith('.csv')) {
+      try {
+        const text = await readFileAsText(file);
+        const firstLine = (text.split(/\r?\n/, 1)[0] ?? '').trim().toLowerCase();
+        setCreateImportFormat(
+          firstLine.startsWith('folder,favorite,type,name')
+            ? 'bitwarden_csv'
+            : 'chrome_csv',
+        );
+      } catch {
+        setCreateImportFormat('chrome_csv');
+      }
+    } else {
+      const inferred = inferImportFormatFromName(file.name);
+      if (inferred) setCreateImportFormat(inferred);
     }
+
     if (!createName.trim()) {
       const derived = vaultNameFromPathOrFile(file.name);
       if (derived) setCreateName(derived);
@@ -1116,7 +1198,16 @@ export function AuthScreen() {
           <div className="px-6 pt-4 pb-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/50 shrink-0">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-3 min-w-0">
-                {addingAccount ? (
+                {inTwoFactorStep ? (
+                  <button
+                    type="button"
+                    onClick={exitTwoFactorStep}
+                    aria-label={dict.auth.twoFactorBackToSignIn}
+                    className="p-1.5 -ml-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                  >
+                    <ArrowLeft size={16} />
+                  </button>
+                ) : addingAccount ? (
                   <button
                     type="button"
                     onClick={cancelAddingAccount}
@@ -1137,7 +1228,15 @@ export function AuthScreen() {
                     id="auth-signin-heading"
                     className="text-[17px] font-semibold text-[var(--text-primary)] tracking-tight truncate"
                   >
-                    {addingAccount ? dict.auth.addAccountTitle : dict.auth.title}
+                    {inTwoFactorStep
+                      ? recoveryMode
+                        ? dict.auth.twoFactorRecoveryCodeLabel
+                        : selected2faProvider === 250
+                          ? dict.auth.newDeviceOtpLabel
+                          : dict.auth.twoFactorTitle
+                      : addingAccount
+                        ? dict.auth.addAccountTitle
+                        : dict.auth.title}
                   </h1>
                 </div>
               </div>
@@ -1161,7 +1260,7 @@ export function AuthScreen() {
             </div>
 
             {/* Recent Local Vaults & Saved Cloud Accounts */}
-            {!addingAccount && (localProfiles.length > 0 || savedAccounts.length > 0) && (
+            {!inTwoFactorStep && !addingAccount && (localProfiles.length > 0 || savedAccounts.length > 0) && (
               <div className="mt-3.5 flex flex-col gap-2">
                 {localProfiles.length > 0 && (
                   <div className="flex flex-col gap-1">
@@ -1282,48 +1381,50 @@ export function AuthScreen() {
             )}
 
             {/* Primary 2-Tab Mode Selector: Local Vault | Vaultwarden Cloud */}
-            <div
-              role="tablist"
-              aria-label={dict.localVault.modeLocal}
-              className="mt-4 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={topMode === 'local'}
-                onClick={() => {
-                  setTopMode('local');
-                  setError(null);
-                  setKdbxDetected(false);
-                }}
-                className={`py-2 px-2.5 rounded-lg text-[12.5px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
-                  topMode === 'local'
-                    ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
-                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
-                }`}
+            {!inTwoFactorStep && (
+              <div
+                role="tablist"
+                aria-label={dict.localVault.modeLocal}
+                className="mt-4 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]"
               >
-                <HardDrive size={13} className="shrink-0" />
-                <span className="truncate">{dict.localVault.modeLocal}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={topMode === 'cloud'}
-                onClick={() => {
-                  setTopMode('cloud');
-                  setError(null);
-                  setKdbxDetected(false);
-                }}
-                className={`py-2 px-2.5 rounded-lg text-[12.5px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
-                  topMode === 'cloud'
-                    ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
-                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
-                }`}
-              >
-                <Cloud size={13} className="shrink-0" />
-                <span className="truncate">{dict.localVault.modeCloud}</span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={topMode === 'local'}
+                  onClick={() => {
+                    setTopMode('local');
+                    setError(null);
+                    setKdbxDetected(false);
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-[12.5px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                    topMode === 'local'
+                      ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
+                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
+                  }`}
+                >
+                  <HardDrive size={13} className="shrink-0" />
+                  <span className="truncate">{dict.localVault.modeLocal}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={topMode === 'cloud'}
+                  onClick={() => {
+                    setTopMode('cloud');
+                    setError(null);
+                    setKdbxDetected(false);
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-[12.5px] flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                    topMode === 'cloud'
+                      ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35 font-semibold'
+                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium'
+                  }`}
+                >
+                  <Cloud size={13} className="shrink-0" />
+                  <span className="truncate">{dict.localVault.modeCloud}</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto ks-scroll">
@@ -1813,43 +1914,13 @@ export function AuthScreen() {
                 {createImportOpen && (
                   <div className="p-3 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
                     <div>
-                      <label
-                        htmlFor="local-create-import-format"
-                        className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
-                      >
-                        {dict.localVault.createImportFormatLabel}
-                      </label>
-                      <select
-                        id="local-create-import-format"
-                        value={createImportFormat}
-                        onChange={(e) => {
-                          const nextFmt = e.target.value as ExtendedImportFormat;
-                          setCreateImportFormat(nextFmt);
-                          resetCreateImportPreview();
-                          if (nextFmt !== 'kdbx') {
-                            setCreateImportKdbxPath('');
-                            setCreateImportKdbxKeyFile({ path: '' });
-                          }
-                        }}
-                        className="ks-select w-full"
-                      >
-                        <option value="kdbx">KeePass (.kdbx)</option>
-                        <option value="1pux">1Password (.1pux)</option>
-                        <option value="bitwarden_json">Bitwarden / Vaultwarden JSON</option>
-                        <option value="bitwarden_csv">Bitwarden CSV</option>
-                        <option value="keysmith_encrypted_json">{dict.settings.encryptedJson}</option>
-                        <option value="chrome_csv">Chrome / Safari CSV</option>
-                      </select>
-                    </div>
-
-                    <div>
                       <span className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">
                         {dict.localVault.createImportFileLabel}
                       </span>
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => void handlePickCreateImportFile()}
+                          onClick={handlePickCreateImportFile}
                           className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 rounded-lg bg-[var(--bg-input)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-left cursor-pointer"
                         >
                           <FolderOpen size={13} className="text-[var(--accent-primary)] shrink-0" />
@@ -1887,68 +1958,102 @@ export function AuthScreen() {
                       />
                     </div>
 
-                    {(createImportFormat === 'kdbx' ||
-                      createImportFormat === 'keysmith_encrypted_json') && (
-                      <div className="flex flex-col gap-1.5">
-                        {createImportFormat === 'kdbx' && (
-                          <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                            {dict.settings.importKdbxCredsHint}
-                          </p>
-                        )}
-                        <label
-                          htmlFor="local-create-import-pw"
-                          className="block text-[11px] font-medium text-[var(--text-secondary)]"
-                        >
-                          {createImportFormat === 'kdbx'
-                            ? dict.settings.importKdbxPasswordLabel
-                            : dict.localVault.createImportBackupPwLabel}
-                        </label>
-                        <div className="relative flex items-center">
-                          <input
-                            id="local-create-import-pw"
-                            type={createImportShowPw ? 'text' : 'password'}
-                            value={createImportPassphrase}
+                    {hasPendingCreateImport && (
+                      <>
+                        <div>
+                          <label
+                            htmlFor="local-create-import-format"
+                            className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                          >
+                            {dict.localVault.createImportFormatLabel}
+                          </label>
+                          <select
+                            id="local-create-import-format"
+                            value={createImportFormat}
                             onChange={(e) => {
-                              setCreateImportPassphrase(e.target.value);
+                              const nextFmt = e.target.value as ExtendedImportFormat;
+                              setCreateImportFormat(nextFmt);
+                              resetCreateImportPreview();
+                              if (nextFmt !== 'kdbx') {
+                                setCreateImportKdbxPath('');
+                                setCreateImportKdbxKeyFile({ path: '' });
+                              }
+                            }}
+                            className="ks-select w-full"
+                          >
+                            <option value="kdbx">KeePass (.kdbx)</option>
+                            <option value="1pux">1Password (.1pux)</option>
+                            <option value="bitwarden_json">Bitwarden / Vaultwarden JSON</option>
+                            <option value="bitwarden_csv">Bitwarden CSV</option>
+                            <option value="keysmith_encrypted_json">{dict.settings.encryptedJson}</option>
+                            <option value="chrome_csv">Chrome / Safari CSV</option>
+                          </select>
+                        </div>
+
+                        {(createImportFormat === 'kdbx' ||
+                          createImportFormat === 'keysmith_encrypted_json') && (
+                          <div className="flex flex-col gap-1.5">
+                            {createImportFormat === 'kdbx' && (
+                              <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                                {dict.settings.importKdbxCredsHint}
+                              </p>
+                            )}
+                            <label
+                              htmlFor="local-create-import-pw"
+                              className="block text-[11px] font-medium text-[var(--text-secondary)]"
+                            >
+                              {createImportFormat === 'kdbx'
+                                ? dict.settings.importKdbxPasswordLabel
+                                : dict.localVault.createImportBackupPwLabel}
+                            </label>
+                            <div className="relative flex items-center">
+                              <input
+                                id="local-create-import-pw"
+                                type={createImportShowPw ? 'text' : 'password'}
+                                value={createImportPassphrase}
+                                onChange={(e) => {
+                                  setCreateImportPassphrase(e.target.value);
+                                  resetCreateImportPreview();
+                                }}
+                                autoComplete="off"
+                                autoCorrect="off"
+                                autoCapitalize="off"
+                                spellCheck={false}
+                                placeholder={
+                                  createImportFormat === 'kdbx'
+                                    ? dict.settings.importKdbxPasswordPlaceholder
+                                    : '••••••••'
+                                }
+                                className="w-full pl-3 pr-9 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-xs font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setCreateImportShowPw((v) => !v)}
+                                aria-label={createImportShowPw ? dict.common.hide : dict.common.show}
+                                className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                {createImportShowPw ? <EyeOff size={14} /> : <Eye size={14} />}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {createImportFormat === 'kdbx' && (
+                          <KeyFileInput
+                            compact
+                            label={dict.settings.importKdbxKeyFileLabel}
+                            value={createImportKdbxKeyFile}
+                            onChange={(next) => {
+                              setCreateImportKdbxKeyFile(next);
                               resetCreateImportPreview();
                             }}
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="off"
-                            spellCheck={false}
-                            placeholder={
-                              createImportFormat === 'kdbx'
-                                ? dict.settings.importKdbxPasswordPlaceholder
-                                : '••••••••'
-                            }
-                            className="w-full pl-3 pr-9 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-xs font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                            onHint={(m) => {
+                              setCreateImportPreviewError(m);
+                              setError(m);
+                            }}
                           />
-                          <button
-                            type="button"
-                            onClick={() => setCreateImportShowPw((v) => !v)}
-                            aria-label={createImportShowPw ? dict.common.hide : dict.common.show}
-                            className="absolute right-2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
-                            {createImportShowPw ? <EyeOff size={14} /> : <Eye size={14} />}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {createImportFormat === 'kdbx' && (
-                      <KeyFileInput
-                        compact
-                        label={dict.settings.importKdbxKeyFileLabel}
-                        value={createImportKdbxKeyFile}
-                        onChange={(next) => {
-                          setCreateImportKdbxKeyFile(next);
-                          resetCreateImportPreview();
-                        }}
-                        onHint={(m) => {
-                          setCreateImportPreviewError(m);
-                          setError(m);
-                        }}
-                      />
+                        )}
+                      </>
                     )}
 
                     {hasPendingCreateImport && (
@@ -2096,8 +2201,8 @@ export function AuthScreen() {
             </form>
           )}
 
-          {/* Cloud Vaultwarden Form */}
-          {topMode === 'cloud' && (
+          {/* Cloud Vaultwarden Form (Step 1: Credentials) */}
+          {topMode === 'cloud' && !inTwoFactorStep && (
             <form onSubmit={(e) => void handleCloudSubmit(e)} className="p-6 flex flex-col gap-3.5">
               <div className="flex items-center justify-between gap-2 pb-1">
                 <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
@@ -2322,25 +2427,9 @@ export function AuthScreen() {
               </div>
 
               <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label htmlFor="auth-pw" className="text-[13px] font-medium text-[var(--text-secondary)]">
-                    {dict.auth.masterPassword}
-                  </label>
-                  {tab === 'login' && !twoFactorVisible && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTwoFactorProviders([0, 3, 1]);
-                        setSelected2faProvider(0);
-                        setRecoveryMode(false);
-                        setTwoFactorVisible(true);
-                      }}
-                      className="text-xs text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
-                    >
-                      {dict.auth.use2fa}
-                    </button>
-                  )}
-                </div>
+                <label htmlFor="auth-pw" className="block text-[13px] font-medium text-[var(--text-secondary)] mb-1">
+                  {dict.auth.masterPassword}
+                </label>
                 <div className="relative flex items-center">
                   <input
                     id="auth-pw"
@@ -2399,267 +2488,6 @@ export function AuthScreen() {
                 )}
               </div>
 
-              {tab === 'login' && twoFactorVisible && (() => {
-                const providerLabel = (p: number) => {
-                  switch (p) {
-                    case 0:
-                      return dict.auth.twoFactorMethodTotp;
-                    case 1:
-                      return dict.auth.twoFactorMethodEmail;
-                    case 3:
-                      return dict.auth.twoFactorMethodYubikey;
-                    case 7:
-                      return dict.auth.twoFactorMethodWebauthn;
-                    case 250:
-                      return dict.auth.newDeviceOtpLabel;
-                    case 2:
-                    case 6:
-                      return dict.auth.twoFactorMethodDuo;
-                    default:
-                      return `#${p}`;
-                  }
-                };
-                const maskedEmail =
-                  typeof twoFactorMeta?.email === 'string' ? twoFactorMeta.email : null;
-                const webauthnAvailable = Boolean(
-                  twoFactorMeta?.webauthn && typeof twoFactorMeta.webauthn === 'object',
-                );
-                const visibleMethods = twoFactorProviders.filter((p) =>
-                  [0, 1, 3, 7, 2, 6, 250].includes(p),
-                );
-                const isNewDeviceOtp = selected2faProvider === 250;
-
-                return (
-                  <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-[var(--text-primary)]">
-                        {recoveryMode
-                          ? dict.auth.twoFactorRecoveryCodeLabel
-                          : isNewDeviceOtp
-                            ? dict.auth.newDeviceOtpLabel
-                            : dict.auth.twoFactorCode}
-                      </span>
-                      {!isNewDeviceOtp && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRecoveryMode((v) => !v);
-                            setError(null);
-                          }}
-                          className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
-                        >
-                          {recoveryMode
-                            ? dict.auth.twoFactorBackToCodeBtn
-                            : dict.auth.twoFactorUseRecoveryBtn}
-                        </button>
-                      )}
-                    </div>
-
-                    {!recoveryMode && visibleMethods.length > 1 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {visibleMethods.map((p) => (
-                          <button
-                            key={p}
-                            type="button"
-                            onClick={() => {
-                              setSelected2faProvider(p);
-                              setTwoFactorCode('');
-                              setWebauthnBusy(false);
-                              setError(null);
-                            }}
-                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
-                              selected2faProvider === p
-                                ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/40'
-                                : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
-                            }`}
-                          >
-                            {providerLabel(p)}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {recoveryMode ? (
-                      <>
-                        <div className="relative flex items-center">
-                          <KeyRound size={14} className="absolute left-3 text-[var(--text-muted)]" />
-                          <input
-                            id="auth-2fa-recovery"
-                            type="text"
-                            required
-                            value={recoveryCode}
-                            onChange={(e) => setRecoveryCode(e.target.value)}
-                            autoComplete="off"
-                            spellCheck={false}
-                            placeholder={dict.auth.twoFactorRecoveryCodePlaceholder}
-                            className="w-full pl-9 pr-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-                          />
-                        </div>
-                        <p className="text-[11px] text-[var(--status-warning)] leading-relaxed">
-                          {dict.auth.twoFactorRecoveryWarn}
-                        </p>
-                      </>
-                    ) : selected2faProvider === 7 ? (
-                      <div className="flex flex-col gap-2">
-                        <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
-                          {dict.auth.twoFactorWebauthnHint}
-                        </p>
-                        <button
-                          type="button"
-                          disabled={loading || !webauthnAvailable}
-                          onClick={() => void handleOpenWebauthn(true)}
-                          className="w-full py-2 px-3 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-semibold text-[var(--text-primary)] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-55"
-                        >
-                          <Fingerprint size={14} className="text-[var(--accent-primary)] shrink-0" />
-                          <span>
-                            {webauthnBusy
-                              ? dict.auth.twoFactorWebauthnReopenBtn
-                              : dict.auth.twoFactorWebauthnBtn}
-                          </span>
-                          <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
-                        </button>
-                        {webauthnBusy && (
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)] px-1">
-                            <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                              <Loader2 size={12} className="animate-spin shrink-0 text-[var(--accent-primary)]" />
-                              <span className="truncate">{dict.auth.twoFactorWebauthnBusy}</span>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setWebauthnBusy(false)}
-                              className="text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-                            >
-                              {dict.auth.twoFactorWebauthnCancelBtn}
-                            </button>
-                          </div>
-                        )}
-                        {webauthnAvailable && (
-                          <div className="flex flex-col gap-1.5 pt-0.5">
-                            <button
-                              type="button"
-                              onClick={() => setWebauthnManualOpen((v) => !v)}
-                              className="self-start text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
-                            >
-                              {dict.auth.twoFactorWebauthnManualToggle}
-                            </button>
-                            {webauthnManualOpen && (
-                              <div className="flex flex-col gap-1.5">
-                                <textarea
-                                  rows={2}
-                                  value={webauthnManualInput}
-                                  onChange={(e) => setWebauthnManualInput(e.target.value)}
-                                  placeholder={dict.auth.twoFactorWebauthnManualPlaceholder}
-                                  spellCheck={false}
-                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[11.5px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none resize-none"
-                                />
-                                <button
-                                  type="button"
-                                  disabled={loading || !webauthnManualInput.trim()}
-                                  onClick={() => {
-                                    setError(null);
-                                    const parsed = parseWebauthnManualResponse(webauthnManualInput);
-                                    if (parsed.error) {
-                                      setError(parsed.error);
-                                      return;
-                                    }
-                                    if (parsed.token) {
-                                      setWebauthnBusy(false);
-                                      void submitWebauthnToken(parsed.token);
-                                    }
-                                  }}
-                                  className="self-end px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-55 text-[11.5px] font-medium text-white cursor-pointer"
-                                >
-                                  {dict.auth.twoFactorWebauthnManualSubmit}
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    ) : selected2faProvider === 2 || selected2faProvider === 6 ? (
-                      <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
-                        {dict.auth.twoFactorUnsupportedNotice}
-                      </p>
-                    ) : (
-                      <>
-                        {isNewDeviceOtp && (
-                          <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
-                            {dict.auth.newDeviceOtpHint}
-                          </p>
-                        )}
-                        {selected2faProvider === 1 && (
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <span className="text-[var(--text-secondary)] flex items-center gap-1 min-w-0 truncate">
-                              <Mail size={12} className="shrink-0 text-[var(--accent-primary)]" />
-                              <span className="truncate">
-                                {emailSentOnce
-                                  ? dict.auth.twoFactorEmailSentHint
-                                  : maskedEmail
-                                    ? fmt(dict.auth.twoFactorEmailMaskedHint, { email: maskedEmail })
-                                    : dict.auth.twoFactorMethodEmail}
-                              </span>
-                            </span>
-                            <button
-                              type="button"
-                              disabled={emailSending || emailCooldownSecs > 0}
-                              onClick={() => void handleSendEmailTwoFactor()}
-                              className="px-2 py-1 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--accent-primary)] disabled:opacity-50 cursor-pointer shrink-0 whitespace-nowrap"
-                            >
-                              {emailCooldownSecs > 0
-                                ? fmt(dict.auth.twoFactorResendEmailBtn, { secs: emailCooldownSecs })
-                                : dict.auth.twoFactorSendEmailBtn}
-                            </button>
-                          </div>
-                        )}
-                        {selected2faProvider === 3 && (
-                          <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                            {dict.auth.twoFactorYubikeyHint}
-                          </p>
-                        )}
-                        <div className="relative flex items-center">
-                          <KeyRound size={14} className="absolute left-3 text-[var(--text-muted)]" />
-                          <input
-                            id="auth-2fa"
-                            type="text"
-                            inputMode={selected2faProvider === 3 ? 'text' : 'numeric'}
-                            value={twoFactorCode}
-                            onChange={(e) => setTwoFactorCode(e.target.value)}
-                            autoComplete="one-time-code"
-                            placeholder={
-                              selected2faProvider === 3
-                                ? dict.auth.twoFactorYubikeyPlaceholder
-                                : isNewDeviceOtp
-                                  ? '12345678'
-                                  : '123456'
-                            }
-                            className="w-full pl-9 pr-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-                          />
-                        </div>
-                      </>
-                    )}
-
-                    {!recoveryMode && !isNewDeviceOtp && (
-                      <label className="flex items-start gap-2 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none pt-0.5">
-                        <input
-                          type="checkbox"
-                          checked={twoFactorRemember}
-                          onChange={(e) => setTwoFactorRemember(e.target.checked)}
-                          className="ks-checkbox mt-0.5 shrink-0"
-                        />
-                        <span className="leading-snug">
-                          <span className="font-medium text-[var(--text-primary)]">
-                            {dict.auth.twoFactorRememberLabel}
-                          </span>
-                          <span className="block text-[10.5px] text-[var(--text-muted)]">
-                            {dict.auth.twoFactorRememberHint}
-                          </span>
-                        </span>
-                      </label>
-                    )}
-                  </div>
-                );
-              })()}
-
               {tab === 'register' && (
                 <div>
                   <label htmlFor="auth-pw2" className="block text-[13px] font-medium text-[var(--text-secondary)] mb-1">
@@ -2703,11 +2531,7 @@ export function AuthScreen() {
                   className="flex-1 py-2.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-[13.5px] font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {loading && <Loader2 size={15} className="animate-spin" />}
-                  {tab === 'login'
-                    ? twoFactorVisible && recoveryMode
-                      ? dict.auth.twoFactorRecoverAndSignInBtn
-                      : dict.auth.signInBtn
-                    : dict.auth.registerBtn}
+                  {tab === 'login' ? dict.auth.signInBtn : dict.auth.registerBtn}
                 </button>
               </div>
 
@@ -2718,6 +2542,350 @@ export function AuthScreen() {
               )}
             </form>
           )}
+
+          {/* Cloud Vaultwarden Form (Step 2: Dedicated 2FA Challenge View) */}
+          {inTwoFactorStep && (() => {
+            const providerLabel = (p: number) => {
+              switch (p) {
+                case 0:
+                  return dict.auth.twoFactorMethodTotp;
+                case 1:
+                  return dict.auth.twoFactorMethodEmail;
+                case 3:
+                  return dict.auth.twoFactorMethodYubikey;
+                case 7:
+                  return dict.auth.twoFactorMethodWebauthn;
+                case 250:
+                  return dict.auth.newDeviceOtpLabel;
+                case 2:
+                case 6:
+                  return dict.auth.twoFactorMethodDuo;
+                default:
+                  return `#${p}`;
+              }
+            };
+            const maskedEmail =
+              typeof twoFactorMeta?.email === 'string' ? twoFactorMeta.email : null;
+            const webauthnAvailable = Boolean(
+              twoFactorMeta?.webauthn && typeof twoFactorMeta.webauthn === 'object',
+            );
+            const visibleMethods = twoFactorProviders.filter((p) =>
+              [0, 1, 3, 7, 2, 6, 250].includes(p),
+            );
+            const isNewDeviceOtp = selected2faProvider === 250;
+            const isNumericOtp = selected2faProvider !== 3;
+            const serverHost = formatServerHost(serverUrl);
+
+            return (
+              <form onSubmit={(e) => void handleCloudSubmit(e)} className="p-6 flex flex-col gap-4">
+                {/* Account identity pill */}
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs">
+                  <span className="inline-flex items-center gap-1.5 min-w-0 font-medium text-[var(--text-primary)]">
+                    <Cloud size={13} className="text-[var(--accent-primary)] shrink-0" />
+                    <span className="truncate">{email.trim()}</span>
+                  </span>
+                  {serverHost && (
+                    <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] shrink-0 truncate max-w-[180px]">
+                      {serverHost}
+                    </span>
+                  )}
+                </div>
+
+                {recoveryMode ? (
+                  <div className="flex flex-col gap-3">
+                    <div className="relative flex items-center">
+                      <KeyRound size={14} className="absolute left-3 text-[var(--text-muted)]" />
+                      <input
+                        ref={recoveryInputRef}
+                        id="auth-2fa-recovery"
+                        type="text"
+                        required
+                        value={recoveryCode}
+                        onChange={(e) => setRecoveryCode(e.target.value)}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder={dict.auth.twoFactorRecoveryCodePlaceholder}
+                        className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                      />
+                    </div>
+                    <p className="text-[11.5px] text-[var(--status-warning)] leading-relaxed">
+                      {dict.auth.twoFactorRecoveryWarn}
+                    </p>
+                    <button
+                      type="submit"
+                      disabled={loading || !recoveryCode.trim()}
+                      className="w-full py-2.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-[13.5px] font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      {loading && <Loader2 size={15} className="animate-spin" />}
+                      {dict.auth.twoFactorRecoverAndSignInBtn}
+                    </button>
+                  </div>
+                ) : selected2faProvider === 7 ? (
+                  <div className="flex flex-col gap-3">
+                    <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col items-center text-center gap-2.5">
+                      <div className="w-11 h-11 rounded-full bg-[var(--accent-soft)] flex items-center justify-center text-[var(--accent-primary)]">
+                        {webauthnBusy || loading ? (
+                          <Loader2 size={22} className="animate-spin" />
+                        ) : (
+                          <Fingerprint size={22} />
+                        )}
+                      </div>
+                      <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        {dict.auth.twoFactorMethodWebauthn}
+                      </div>
+                      <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                        {dict.auth.twoFactorWebauthnHint}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={loading || !webauthnAvailable}
+                      onClick={() => void handleOpenWebauthn(true)}
+                      className="w-full py-2.5 px-3 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-[13.5px] font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      {webauthnBusy || loading ? (
+                        <Loader2 size={15} className="animate-spin shrink-0" />
+                      ) : (
+                        <Fingerprint size={15} className="shrink-0" />
+                      )}
+                      <span>
+                        {webauthnBusy
+                          ? dict.auth.twoFactorWebauthnReopenBtn
+                          : dict.auth.twoFactorWebauthnBtn}
+                      </span>
+                      <ExternalLink size={13} className="opacity-80 shrink-0" />
+                    </button>
+
+                    {webauthnBusy && (
+                      <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)] px-1">
+                        <span className="truncate">{dict.auth.twoFactorWebauthnBusy}</span>
+                        <button
+                          type="button"
+                          onClick={() => setWebauthnBusy(false)}
+                          className="font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                        >
+                          {dict.auth.twoFactorWebauthnCancelBtn}
+                        </button>
+                      </div>
+                    )}
+
+                    {webauthnAvailable && (
+                      <div className="flex flex-col gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setWebauthnManualOpen((v) => !v)}
+                          className="self-start text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
+                        >
+                          {dict.auth.twoFactorWebauthnManualToggle}
+                        </button>
+                        {webauthnManualOpen && (
+                          <div className="flex flex-col gap-1.5">
+                            <textarea
+                              rows={2}
+                              value={webauthnManualInput}
+                              onChange={(e) => setWebauthnManualInput(e.target.value)}
+                              placeholder={dict.auth.twoFactorWebauthnManualPlaceholder}
+                              spellCheck={false}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[11.5px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none resize-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={loading || !webauthnManualInput.trim()}
+                              onClick={() => {
+                                setError(null);
+                                const parsed = parseWebauthnManualResponse(webauthnManualInput);
+                                if (parsed.error) {
+                                  setError(parsed.error);
+                                  return;
+                                }
+                                if (parsed.token) {
+                                  setWebauthnBusy(false);
+                                  void submitWebauthnToken(parsed.token);
+                                }
+                              }}
+                              className="self-end px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-55 text-[11.5px] font-medium text-white cursor-pointer"
+                            >
+                              {dict.auth.twoFactorWebauthnManualSubmit}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : selected2faProvider === 2 || selected2faProvider === 6 ? (
+                  <div className="p-3.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                    {dict.auth.twoFactorUnsupportedNotice}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {selected2faProvider === 0 && (
+                      <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                        {dict.auth.twoFactorTotpHint}
+                      </p>
+                    )}
+                    {isNewDeviceOtp && (
+                      <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                        {dict.auth.newDeviceOtpHint}
+                      </p>
+                    )}
+                    {selected2faProvider === 1 && (
+                      <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                        <span className="text-[var(--text-secondary)] flex items-center gap-1.5 min-w-0 truncate">
+                          <Mail size={13} className="shrink-0 text-[var(--accent-primary)]" />
+                          <span className="truncate">
+                            {emailSentOnce
+                              ? dict.auth.twoFactorEmailSentHint
+                              : maskedEmail
+                                ? fmt(dict.auth.twoFactorEmailMaskedHint, { email: maskedEmail })
+                                : dict.auth.twoFactorMethodEmail}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          disabled={emailSending || emailCooldownSecs > 0}
+                          onClick={() => void handleSendEmailTwoFactor()}
+                          className="px-2.5 py-1 rounded-md bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--accent-primary)] disabled:opacity-50 cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          {emailCooldownSecs > 0
+                            ? fmt(dict.auth.twoFactorResendEmailBtn, { secs: emailCooldownSecs })
+                            : dict.auth.twoFactorSendEmailBtn}
+                        </button>
+                      </div>
+                    )}
+                    {selected2faProvider === 3 && (
+                      <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                        {dict.auth.twoFactorYubikeyHint}
+                      </p>
+                    )}
+
+                    <div className="relative flex items-center">
+                      {!isNumericOtp && (
+                        <KeyRound size={14} className="absolute left-3 text-[var(--text-muted)]" />
+                      )}
+                      <input
+                        ref={twoFactorInputRef}
+                        id="auth-2fa"
+                        type="text"
+                        inputMode={isNumericOtp ? 'numeric' : 'text'}
+                        required
+                        value={twoFactorCode}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setTwoFactorCode(val);
+                          const trimmed = val.trim();
+                          if (selected2faProvider === 0) {
+                            if (!/^\d{6}$/.test(trimmed)) {
+                              autoSubmittedTotpRef.current = null;
+                            } else if (!loading && autoSubmittedTotpRef.current !== trimmed) {
+                              autoSubmittedTotpRef.current = trimmed;
+                              void submitTwoFactorCode(trimmed, 0);
+                            }
+                          }
+                        }}
+                        autoComplete="one-time-code"
+                        placeholder={
+                          selected2faProvider === 3
+                            ? dict.auth.twoFactorYubikeyPlaceholder
+                            : isNewDeviceOtp
+                              ? '12345678'
+                              : '123456'
+                        }
+                        className={`w-full py-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none ${
+                          isNumericOtp
+                            ? 'px-3 text-center tracking-[0.25em] text-[15px] font-semibold'
+                            : 'pl-9 pr-3 text-[13px]'
+                        }`}
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading || !twoFactorCode.trim()}
+                      className="w-full py-2.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-[13.5px] font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      {loading && <Loader2 size={15} className="animate-spin" />}
+                      {dict.auth.twoFactorVerifyBtn}
+                    </button>
+                  </div>
+                )}
+
+                {!recoveryMode && !isNewDeviceOtp && (
+                  <label className="flex items-start gap-2 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={twoFactorRemember}
+                      onChange={(e) => setTwoFactorRemember(e.target.checked)}
+                      className="ks-checkbox mt-0.5 shrink-0"
+                    />
+                    <span className="leading-snug">
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {dict.auth.twoFactorRememberLabel}
+                      </span>
+                      <span className="block text-[10.5px] text-[var(--text-muted)]">
+                        {dict.auth.twoFactorRememberHint}
+                      </span>
+                    </span>
+                  </label>
+                )}
+
+                {error && (
+                  <div className="px-3 py-2 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/25 text-[13px] text-[var(--status-danger)]">
+                    {error}
+                  </div>
+                )}
+
+                {((!recoveryMode && visibleMethods.length > 1) || !isNewDeviceOtp) && (
+                  <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-col gap-2">
+                    {!recoveryMode && visibleMethods.length > 1 && (
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                          {dict.auth.twoFactorOtherMethods}
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {visibleMethods.map((p) => (
+                            <button
+                              key={p}
+                              type="button"
+                              onClick={() => {
+                                setSelected2faProvider(p);
+                                setTwoFactorCode('');
+                                setWebauthnBusy(false);
+                                setError(null);
+                                autoSubmittedTotpRef.current = null;
+                              }}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                                selected2faProvider === p
+                                  ? 'bg-[var(--bg-selected)] text-[var(--accent-primary)] border-[var(--accent-primary)]/40'
+                                  : 'bg-[var(--bg-card)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
+                              }`}
+                            >
+                              {providerLabel(p)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {!isNewDeviceOtp && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoveryMode((v) => !v);
+                          setError(null);
+                        }}
+                        className="self-start text-[11.5px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      >
+                        {recoveryMode
+                          ? dict.auth.twoFactorBackToCodeBtn
+                          : dict.auth.twoFactorUseRecoveryBtn}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </form>
+            );
+          })()}
           </div>
         </div>
       </div>
