@@ -926,7 +926,7 @@ impl CloudBackend {
         let sync_resp = self.client.sync(&clean_url, &token.access_token).await?;
 
         let protected_key = token
-            .key
+            .resolved_protected_key()
             .or_else(|| sync_resp.profile.key.clone())
             .ok_or_else(|| CoreError::Crypto("服务端未返回受保护的对称密钥".to_string()))?;
 

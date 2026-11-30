@@ -4811,3 +4811,233 @@ async fn cloud_pin_unlock_restart_policy_and_5_attempt_lockout() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn official_bitwarden_headers_new_device_otp_and_captcha_flow() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers_str = String::from_utf8_lossy(&buf[..pos + 4]);
+                    for line in headers_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+
+        let raw = String::from_utf8_lossy(&buf).to_string();
+        let split_at = header_end.unwrap_or(raw.len());
+        (raw[..split_at].to_string(), raw[split_at..].to_string())
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let kdf = KdfConfig {
+        kdf: 0,
+        kdf_iterations: 5_000,
+        kdf_memory: None,
+        kdf_parallelism: None,
+    };
+    let mk = derive_master_key("CloudCompat#2026", "ndlp@example.com", &kdf).unwrap();
+    let smk = stretch_master_key(&mk).unwrap();
+    let usk = UserSymmetricKey::generate();
+    let protected_key = protect_user_symmetric_key(&usk, &smk).unwrap();
+    let (_, enc_priv) = keysmith_core::crypto::generate_rsa_keypair(&usk).unwrap();
+
+    #[derive(Default)]
+    struct ServerObs {
+        token_headers_ok: bool,
+        sync_headers_ok: bool,
+        saw_new_device_otp: bool,
+        captcha_mode: bool,
+    }
+    let obs = Arc::new(Mutex::new(ServerObs::default()));
+    let srv_obs = Arc::clone(&obs);
+    let srv_protected = protected_key.clone();
+    let srv_priv = enc_priv.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (head, body) = read_full_http_request(&mut sock).await;
+            let first_line = head.lines().next().unwrap_or("");
+            let lower_head = head.to_ascii_lowercase();
+            let has_bw_headers = lower_head.contains("bitwarden-client-name: desktop")
+                && lower_head.contains("bitwarden-client-version: 2026.11.0")
+                && lower_head.contains("device-type:");
+
+            let (status, resp_body) = if first_line.starts_with("POST /identity/accounts/prelogin") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "kdf": 0, "kdfIterations": 5000 }).to_string(),
+                )
+            } else if first_line.starts_with("POST /identity/connect/token") {
+                if has_bw_headers {
+                    srv_obs.lock().unwrap().token_headers_ok = true;
+                }
+                let captcha_mode = srv_obs.lock().unwrap().captcha_mode;
+                if captcha_mode {
+                    (
+                        "400 Bad Request",
+                        serde_json::json!({
+                            "error": "invalid_grant",
+                            "error_description": "Captcha required.",
+                            "HCaptcha_SiteKey": "site-key-test"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    let params: HashMap<String, String> =
+                        url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+                    if params.get("newDeviceOtp").map(String::as_str) == Some("87654321")
+                        && !params.contains_key("twoFactorProvider")
+                    {
+                        srv_obs.lock().unwrap().saw_new_device_otp = true;
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "access_token": "bw-cloud-access",
+                                "expires_in": 3600,
+                                "token_type": "Bearer",
+                                "refresh_token": "bw-cloud-refresh",
+                                "PrivateKey": srv_priv,
+                                "UserDecryptionOptions": {
+                                    "HasMasterPassword": true,
+                                    "MasterPasswordUnlock": {
+                                        "MasterKeyEncryptedUserKey": srv_protected
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "400 Bad Request",
+                            serde_json::json!({
+                                "error": "device_error",
+                                "error_description": "New device verification required"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            } else if first_line.starts_with("GET /api/sync") {
+                if has_bw_headers {
+                    srv_obs.lock().unwrap().sync_headers_ok = true;
+                }
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "Profile": {
+                            "Id": "acc-ndlp-1",
+                            "Email": "ndlp@example.com",
+                            "Name": "NDLP User"
+                        },
+                        "Folders": [],
+                        "Collections": [],
+                        "Ciphers": []
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let storage = Storage::open_in_memory().unwrap();
+    let core = AppCore::with_storage(
+        storage,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+
+    // 1. HCaptcha challenge surfaces clear CAPTCHA error
+    obs.lock().unwrap().captcha_mode = true;
+    let err_cap = core
+        .auth_login_full(&base_url, "ndlp@example.com", "CloudCompat#2026", None, None, false, true)
+        .await
+        .unwrap_err();
+    assert!(
+        err_cap.to_string().contains("CAPTCHA"),
+        "expected CAPTCHA error, got: {err_cap}"
+    );
+    assert!(obs.lock().unwrap().token_headers_ok);
+
+    // 2. device_error maps to TWO_FACTOR_REQUIRED with provider 250 (NEW_DEVICE_OTP)
+    obs.lock().unwrap().captcha_mode = false;
+    let err_ndlp = core
+        .auth_login_full(&base_url, "ndlp@example.com", "CloudCompat#2026", None, None, false, true)
+        .await
+        .unwrap_err();
+    match err_ndlp {
+        keysmith_core::error::CoreError::Auth {
+            two_factor_required,
+            two_factor_providers,
+            two_factor_meta,
+            ..
+        } => {
+            assert!(two_factor_required);
+            assert_eq!(two_factor_providers, vec![250]);
+            assert_eq!(
+                two_factor_meta.as_ref().and_then(|m| m["newDeviceVerification"].as_bool()),
+                Some(true)
+            );
+        }
+        other => panic!("expected NEW_DEVICE_OTP 2FA error, got: {other:?}"),
+    }
+
+    // 3. Submitting OTP with provider 250 sends newDeviceOtp and unlocks using UserDecryptionOptions key
+    let session = core
+        .auth_login_full(
+            &base_url,
+            "ndlp@example.com",
+            "CloudCompat#2026",
+            Some("87654321"),
+            Some(250),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.status, AuthStatus::Unlocked);
+    assert_eq!(session.email, "ndlp@example.com");
+    assert!(obs.lock().unwrap().saw_new_device_otp);
+    assert!(obs.lock().unwrap().sync_headers_ok);
+
+    server_task.abort();
+}

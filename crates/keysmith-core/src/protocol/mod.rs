@@ -72,6 +72,8 @@ pub mod two_factor_provider {
     pub const REMEMBER: u8 = 5;
     pub const ORGANIZATION_DUO: u8 = 6;
     pub const WEBAUTHN: u8 = 7;
+    /// Internal sentinel for Bitwarden New Device Login Protection (`newDeviceOtp`).
+    pub const NEW_DEVICE_OTP: u8 = 250;
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +86,9 @@ pub struct TwoFactorSubmission {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
+    #[serde(default)]
     pub expires_in: u64,
+    #[serde(default)]
     pub token_type: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
@@ -104,6 +108,33 @@ pub struct TokenResponse {
     pub kdf_parallelism: Option<u32>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl TokenResponse {
+    pub fn resolved_protected_key(&self) -> Option<String> {
+        self.key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.extra
+                    .get("UserDecryptionOptions")
+                    .or_else(|| self.extra.get("userDecryptionOptions"))
+                    .and_then(|udo| {
+                        udo.get("MasterPasswordUnlock")
+                            .or_else(|| udo.get("masterPasswordUnlock"))
+                    })
+                    .and_then(|mpu| {
+                        mpu.get("MasterKeyEncryptedUserKey")
+                            .or_else(|| mpu.get("masterKeyEncryptedUserKey"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +210,7 @@ pub struct ProfileDto {
 pub struct FolderDto {
     #[serde(alias = "Id")]
     pub id: String,
-    #[serde(alias = "Name")]
+    #[serde(default, alias = "Name", deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default, alias = "RevisionDate")]
     pub revision_date: Option<String>,
@@ -192,7 +223,7 @@ pub struct CollectionDto {
     pub id: String,
     #[serde(default, alias = "OrganizationId")]
     pub organization_id: Option<String>,
-    #[serde(alias = "Name")]
+    #[serde(default, alias = "Name", deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default, alias = "ReadOnly", deserialize_with = "deserialize_null_default")]
     pub read_only: bool,
@@ -588,7 +619,7 @@ pub struct SendDto {
     pub revision_date: Option<String>,
     #[serde(default, alias = "ExpirationDate")]
     pub expiration_date: Option<String>,
-    #[serde(default, alias = "DeletionDate")]
+    #[serde(default, alias = "DeletionDate", deserialize_with = "deserialize_null_default")]
     pub deletion_date: String,
     #[serde(default, alias = "Password")]
     pub password: Option<Value>,
@@ -657,16 +688,17 @@ pub struct SendFileV2Response {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncResponse {
+    #[serde(alias = "Profile")]
     pub profile: ProfileDto,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, alias = "Folders", deserialize_with = "deserialize_null_default")]
     pub folders: Vec<FolderDto>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, alias = "Collections", deserialize_with = "deserialize_null_default")]
     pub collections: Vec<CollectionDto>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, alias = "Ciphers", deserialize_with = "deserialize_null_default")]
     pub ciphers: Vec<CipherDto>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, alias = "Sends", deserialize_with = "deserialize_null_default")]
     pub sends: Vec<SendDto>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, alias = "Organizations", deserialize_with = "deserialize_null_default")]
     pub organizations: Vec<OrganizationDto>,
 }
 
@@ -936,6 +968,9 @@ fn classify_official_bitwarden_cloud(parsed: &url::Url) -> Option<ServerRegion> 
     }
 }
 
+const BITWARDEN_CLIENT_NAME: &str = "desktop";
+const BITWARDEN_CLIENT_VERSION: &str = "2026.11.0";
+
 fn bitwarden_desktop_device_type() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -1090,6 +1125,12 @@ pub fn validate_favicon_host(raw: &str) -> Option<String> {
 }
 
 impl VaultwardenClient {
+    fn with_bw_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
+            .header("Device-Type", bitwarden_desktop_device_type())
+    }
+
     pub fn new() -> Self {
         let http = Client::builder()
             .user_agent(concat!("Keysmith/", env!("CARGO_PKG_VERSION"), " (Tauri)"))
@@ -1351,9 +1392,7 @@ impl VaultwardenClient {
         allow_insecure_http: bool,
     ) -> Result<(String, bool), CoreError> {
         let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
-        let resp = self
-            .http
-            .get(format!("{}/config", ep.api_url))
+        let resp = Self::with_bw_headers(self.http.get(format!("{}/config", ep.api_url)))
             .send()
             .await
             .map_err(|e| CoreError::Network(e.to_string()))?;
@@ -1396,19 +1435,18 @@ impl VaultwardenClient {
     ) -> Result<KdfConfig, CoreError> {
         let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let email = normalize_email(email);
-        let resp = self
-            .http
-            .post(format!("{}/accounts/prelogin", ep.identity_url))
-            .json(&serde_json::json!({ "email": email }))
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/accounts/prelogin", ep.identity_url)),
+        )
+        .json(&serde_json::json!({ "email": email }))
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(CoreError::Network(format!(
-                "Prelogin 失败 ({status}): {text}"
-            )));
+            return Err(Self::map_http_status_err(status, "Prelogin 失败", &text));
         }
         let body: PreloginResponse = resp
             .json()
@@ -1465,23 +1503,28 @@ impl VaultwardenClient {
         if let Some(tf) = two_factor {
             let clean = tf.token.trim();
             if !clean.is_empty() {
-                form.push(("twoFactorProvider", tf.provider.to_string()));
-                form.push(("twoFactorToken", clean.to_string()));
-                form.push((
-                    "twoFactorRemember",
-                    if tf.remember { "1" } else { "0" }.to_string(),
-                ));
+                if tf.provider == two_factor_provider::NEW_DEVICE_OTP {
+                    form.push(("newDeviceOtp", clean.to_string()));
+                } else {
+                    form.push(("twoFactorProvider", tf.provider.to_string()));
+                    form.push(("twoFactorToken", clean.to_string()));
+                    form.push((
+                        "twoFactorRemember",
+                        if tf.remember { "1" } else { "0" }.to_string(),
+                    ));
+                }
             }
         }
 
-        let resp = self
-            .http
-            .post(format!("{}/connect/token", ep.identity_url))
-            .header("Auth-Email", auth_email)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/connect/token", ep.identity_url))
+                .header("Auth-Email", auth_email)
+                .form(&form),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
 
         let status = resp.status();
         let text = resp
@@ -1491,31 +1534,81 @@ impl VaultwardenClient {
 
         if !status.is_success() {
             if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                let err_code = json
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let err_desc = json
+                    .get("error_description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let err_model_msg = json
+                    .get("ErrorModel")
+                    .or_else(|| json.get("errorModel"))
+                    .and_then(|m| m.get("Message").or_else(|| m.get("message")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+
+                if err_code.eq_ignore_ascii_case("device_error")
+                    || err_desc.to_ascii_lowercase().contains("new device")
+                    || err_desc.to_ascii_lowercase().contains("new_device")
+                    || err_model_msg.to_ascii_lowercase().contains("new device")
+                    || err_model_msg.to_ascii_lowercase().contains("new_device")
+                {
+                    return Err(CoreError::two_factor_required_with_meta(
+                        "新设备登录验证：Bitwarden 已向你的注册邮箱发送验证码，请输入邮件中的一次性验证码",
+                        vec![two_factor_provider::NEW_DEVICE_OTP],
+                        Some(serde_json::json!({ "newDeviceVerification": true })),
+                    ));
+                }
+
+                let has_captcha = json
+                    .get("HCaptcha_SiteKey")
+                    .or_else(|| json.get("hCaptcha_SiteKey"))
+                    .map(|v| {
+                        !v.is_null()
+                            && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)
+                    })
+                    .unwrap_or(false);
+                if has_captcha {
+                    return Err(CoreError::auth(
+                        "Bitwarden 服务器要求完成人机验证（CAPTCHA），请稍后重试、切换网络/关闭代理，或在网页端开启两步验证后再登录",
+                    ));
+                }
+
                 let providers = extract_two_factor_providers(&json);
                 let meta = extract_two_factor_meta(&json);
-                if !providers.is_empty()
-                    || json
-                        .get("error_description")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_lowercase().contains("two factor"))
-                        .unwrap_or(false)
-                {
+                if !providers.is_empty() || err_desc.to_ascii_lowercase().contains("two factor") {
                     return Err(CoreError::two_factor_required_with_meta(
                         "需要双重验证（2FA），请完成验证",
                         providers,
                         meta,
                     ));
                 }
-                let msg = json
-                    .get("ErrorModel")
-                    .and_then(|m| m.get("Message"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| json.get("error_description").and_then(|v| v.as_str()))
-                    .or_else(|| json.get("message").and_then(|v| v.as_str()))
+                let msg = Some(err_model_msg)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        json.get("Message")
+                            .or_else(|| json.get("message"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| Some(err_desc).filter(|s| !s.is_empty()))
+                    .or_else(|| Some(err_code).filter(|s| !s.is_empty()))
                     .unwrap_or("邮箱或主密码错误");
                 return Err(CoreError::auth(msg.to_string()));
             }
-            return Err(CoreError::auth(format!("登录失败 ({status}): {text}")));
+            let summary = Self::summarize_http_error_body(&text);
+            let msg = if summary.is_empty() {
+                format!("登录失败 ({status})")
+            } else {
+                format!("登录失败 ({status}): {summary}")
+            };
+            return Err(CoreError::auth(msg));
         }
 
         serde_json::from_str(&text)
@@ -1532,17 +1625,18 @@ impl VaultwardenClient {
     ) -> Result<(), CoreError> {
         let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let normalized = normalize_email(email);
-        let resp = self
-            .http
-            .post(format!("{}/two-factor/send-email-login", ep.api_url))
-            .json(&serde_json::json!({
-                "email": normalized,
-                "masterPasswordHash": master_password_hash,
-                "deviceIdentifier": device_identifier,
-            }))
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/two-factor/send-email-login", ep.api_url)),
+        )
+        .json(&serde_json::json!({
+            "email": normalized,
+            "masterPasswordHash": master_password_hash,
+            "deviceIdentifier": device_identifier,
+        }))
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1566,17 +1660,18 @@ impl VaultwardenClient {
         let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let normalized = normalize_email(email);
         let clean_code: String = recovery_code.chars().filter(|c| !c.is_whitespace()).collect();
-        let resp = self
-            .http
-            .post(format!("{}/accounts/recover-two-factor", ep.api_url))
-            .json(&serde_json::json!({
-                "email": normalized,
-                "masterPasswordHash": master_password_hash,
-                "recoveryCode": clean_code,
-            }))
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/accounts/recover-two-factor", ep.api_url)),
+        )
+        .json(&serde_json::json!({
+            "email": normalized,
+            "masterPasswordHash": master_password_hash,
+            "recoveryCode": clean_code,
+        }))
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1602,13 +1697,14 @@ impl VaultwardenClient {
             ("client_id", "desktop"),
             ("refresh_token", refresh_token),
         ];
-        let resp = self
-            .http
-            .post(format!("{}/connect/token", ep.identity_url))
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/connect/token", ep.identity_url))
+                .form(&form),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         let text = resp
             .text()
@@ -1637,15 +1733,16 @@ impl VaultwardenClient {
     ) -> Result<(), CoreError> {
         let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
 
-        let verify_resp = self
-            .http
-            .post(format!("{}/accounts/register/send-verification-email", ep.identity_url))
-            .json(&serde_json::json!({
-                "email": payload.email,
-                "name": payload.name
-            }))
-            .send()
-            .await;
+        let verify_resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/accounts/register/send-verification-email", ep.identity_url)),
+        )
+        .json(&serde_json::json!({
+            "email": payload.email,
+            "name": payload.name
+        }))
+        .send()
+        .await;
 
         if let Ok(resp) = verify_resp {
             if resp.status().is_success() {
@@ -1659,13 +1756,14 @@ impl VaultwardenClient {
                     }
                 }
                 if payload.token.is_some() {
-                    let finish_resp = self
-                        .http
-                        .post(format!("{}/accounts/register/finish", ep.identity_url))
-                        .json(&payload)
-                        .send()
-                        .await
-                        .map_err(|e| CoreError::Network(e.to_string()))?;
+                    let finish_resp = Self::with_bw_headers(
+                        self.http
+                            .post(format!("{}/accounts/register/finish", ep.identity_url)),
+                    )
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| CoreError::Network(e.to_string()))?;
                     if finish_resp.status().is_success() {
                         return Ok(());
                     }
@@ -1676,13 +1774,14 @@ impl VaultwardenClient {
             }
         }
 
-        let resp = self
-            .http
-            .post(format!("{}/accounts/register", ep.identity_url))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/accounts/register", ep.identity_url)),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -1693,13 +1792,14 @@ impl VaultwardenClient {
 
     pub async fn sync(&self, server_url: &str, access_token: &str) -> Result<SyncResponse, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .get(format!("{}/sync?excludeDomains=true", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .get(format!("{}/sync?excludeDomains=true", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         let text = resp
             .text()
@@ -1718,13 +1818,14 @@ impl VaultwardenClient {
         access_token: &str,
     ) -> Result<String, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .get(format!("{}/accounts/revision-date", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .get(format!("{}/accounts/revision-date", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         let text = resp
             .text()
@@ -1743,14 +1844,15 @@ impl VaultwardenClient {
         name_enc: &str,
     ) -> Result<FolderDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .post(format!("{}/folders", ep.api_url))
-            .bearer_auth(access_token)
-            .json(&serde_json::json!({ "name": name_enc }))
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/folders", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(&serde_json::json!({ "name": name_enc }))
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1769,14 +1871,15 @@ impl VaultwardenClient {
         name_enc: &str,
     ) -> Result<FolderDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .put(format!("{}/folders/{id}", ep.api_url))
-            .bearer_auth(access_token)
-            .json(&serde_json::json!({ "name": name_enc }))
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/folders/{id}", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(&serde_json::json!({ "name": name_enc }))
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1794,13 +1897,14 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .delete(format!("{}/folders/{id}", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .delete(format!("{}/folders/{id}", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1818,14 +1922,15 @@ impl VaultwardenClient {
     ) -> Result<CipherDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
         let payload = CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for));
-        let resp = self
-            .http
-            .post(format!("{}/ciphers", ep.api_url))
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/ciphers", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1846,14 +1951,15 @@ impl VaultwardenClient {
     ) -> Result<CipherDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
         let payload = CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for));
-        let resp = self
-            .http
-            .put(format!("{}/ciphers/{id}", ep.api_url))
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/ciphers/{id}", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1878,14 +1984,15 @@ impl VaultwardenClient {
             cipher: CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for)),
             collection_ids: collection_ids.to_vec(),
         };
-        let resp = self
-            .http
-            .put(format!("{}/ciphers/{id}/share", ep.api_url))
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/ciphers/{id}/share", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1907,14 +2014,15 @@ impl VaultwardenClient {
         let payload = CipherCollectionsPayload {
             collection_ids: collection_ids.to_vec(),
         };
-        let resp = self
-            .http
-            .put(format!("{}/ciphers/{id}/collections", ep.api_url))
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/ciphers/{id}/collections", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1932,13 +2040,14 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .put(format!("{}/ciphers/{id}/delete", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/ciphers/{id}/delete", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1954,13 +2063,14 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<CipherDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .put(format!("{}/ciphers/{id}/restore", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/ciphers/{id}/restore", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1978,13 +2088,14 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .delete(format!("{}/ciphers/{id}", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .delete(format!("{}/ciphers/{id}", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2011,14 +2122,15 @@ impl VaultwardenClient {
             .text("key", key_enc.to_string())
             .part("data", part);
 
-        let resp = self
-            .http
-            .post(format!("{}/ciphers/{cipher_id}/attachment", ep.api_url))
-            .bearer_auth(access_token)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/ciphers/{cipher_id}/attachment", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2037,16 +2149,17 @@ impl VaultwardenClient {
         attachment_id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .delete(format!(
-                "{}/ciphers/{cipher_id}/attachment/{attachment_id}",
-                ep.api_url
-            ))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .delete(format!(
+                    "{}/ciphers/{cipher_id}/attachment/{attachment_id}",
+                    ep.api_url
+                ))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2071,16 +2184,17 @@ impl VaultwardenClient {
                 format!("{}/{}", ep.web_vault_url, u.trim_start_matches('/'))
             }
         } else {
-            let meta_resp = self
-                .http
-                .get(format!(
-                    "{}/ciphers/{cipher_id}/attachment/{attachment_id}",
-                    ep.api_url
-                ))
-                .bearer_auth(access_token)
-                .send()
-                .await
-                .map_err(|e| CoreError::Network(e.to_string()))?;
+            let meta_resp = Self::with_bw_headers(
+                self.http
+                    .get(format!(
+                        "{}/ciphers/{cipher_id}/attachment/{attachment_id}",
+                        ep.api_url
+                    ))
+                    .bearer_auth(access_token),
+            )
+            .send()
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?;
             let status = meta_resp.status();
             if !status.is_success() {
                 let text = meta_resp.text().await.unwrap_or_default();
@@ -2102,7 +2216,7 @@ impl VaultwardenClient {
 
         let mut req = self.http.get(&target_url);
         if Self::url_matches_any_origin(&target_url, &[&ep.api_url, &ep.web_vault_url]) {
-            req = req.bearer_auth(access_token);
+            req = Self::with_bw_headers(req.bearer_auth(access_token));
         }
         let resp = req
             .send()
@@ -2192,13 +2306,14 @@ impl VaultwardenClient {
         access_token: &str,
     ) -> Result<Vec<SendDto>, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .get(format!("{}/sends", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .get(format!("{}/sends", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         let text = resp
             .text()
@@ -2225,14 +2340,15 @@ impl VaultwardenClient {
         payload: &SendCreateUpdatePayload,
     ) -> Result<SendDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .post(format!("{}/sends", ep.api_url))
-            .bearer_auth(access_token)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/sends", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2253,14 +2369,15 @@ impl VaultwardenClient {
     ) -> Result<SendDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
         // 1. Try modern /api/sends/file/v2 two-step upload flow first
-        let v2_resp = self
-            .http
-            .post(format!("{}/sends/file/v2", ep.api_url))
-            .bearer_auth(access_token)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let v2_resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/sends/file/v2", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
 
         let v2_status = v2_resp.status();
         if v2_status.is_success() {
@@ -2312,9 +2429,7 @@ impl VaultwardenClient {
                     .mime_str("application/octet-stream")
                     .map_err(|e| CoreError::Network(e.to_string()))?;
                 let form = multipart::Form::new().part("data", part);
-                self.http
-                    .post(&upload_url)
-                    .bearer_auth(access_token)
+                Self::with_bw_headers(self.http.post(&upload_url).bearer_auth(access_token))
                     .multipart(form)
                     .send()
                     .await
@@ -2348,14 +2463,15 @@ impl VaultwardenClient {
         let form = multipart::Form::new()
             .text("model", model_json)
             .part("data", part);
-        let resp = self
-            .http
-            .post(format!("{}/sends/file", ep.api_url))
-            .bearer_auth(access_token)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .post(format!("{}/sends/file", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2374,14 +2490,15 @@ impl VaultwardenClient {
         payload: &SendCreateUpdatePayload,
     ) -> Result<SendDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .put(format!("{}/sends/{id}", ep.api_url))
-            .bearer_auth(access_token)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/sends/{id}", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2399,13 +2516,14 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<SendDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .put(format!("{}/sends/{id}/remove-password", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .put(format!("{}/sends/{id}/remove-password", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2423,13 +2541,14 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = self
-            .http
-            .delete(format!("{}/sends/{id}", ep.api_url))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let resp = Self::with_bw_headers(
+            self.http
+                .delete(format!("{}/sends/{id}", ep.api_url))
+                .bearer_auth(access_token),
+        )
+        .send()
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2493,8 +2612,19 @@ fn extract_two_factor_meta(json: &Value) -> Option<Value> {
     }
 
     if let Some(webauthn_val) = providers2.get("7") {
-        if !webauthn_val.is_null() {
-            out.insert("webauthn".to_string(), webauthn_val.clone());
+        let parsed = match webauthn_val {
+            Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+            other => other.clone(),
+        };
+        if let Some(mut obj) = parsed.as_object().cloned() {
+            if !obj.contains_key("challenge") {
+                if let Some(pk) = obj.get("publicKey").and_then(|v| v.as_object()).cloned() {
+                    obj = pk;
+                }
+            }
+            if !obj.is_empty() {
+                out.insert("webauthn".to_string(), Value::Object(obj));
+            }
         }
     }
 
@@ -2620,5 +2750,52 @@ mod tests {
             VaultwardenClient::resolve_endpoints_with_policy("https://vault.bitwarden.com:8443", false).unwrap();
         assert_eq!(custom_port.region, ServerRegion::SelfHosted);
         assert_eq!(custom_port.api_url, "https://vault.bitwarden.com:8443/api");
+    }
+
+    #[test]
+    fn extract_two_factor_meta_handles_stringified_and_public_key_wrapped_webauthn() {
+        let raw_stringified = serde_json::json!({
+            "TwoFactorProviders2": {
+                "7": r#"{"publicKey":{"challenge":"str-chal","rpId":"vault.bitwarden.com","allowCredentials":[{"type":"public-key","id":"c1"}]}}"#
+            }
+        });
+        let meta1 = extract_two_factor_meta(&raw_stringified).unwrap();
+        assert_eq!(meta1["webauthn"]["challenge"], "str-chal");
+        assert_eq!(meta1["webauthn"]["rpId"], "vault.bitwarden.com");
+
+        let raw_obj = serde_json::json!({
+            "TwoFactorProviders2": {
+                "7": {
+                    "publicKey": {
+                        "challenge": "obj-chal",
+                        "rpId": "vault.bitwarden.eu"
+                    }
+                }
+            }
+        });
+        let meta2 = extract_two_factor_meta(&raw_obj).unwrap();
+        assert_eq!(meta2["webauthn"]["challenge"], "obj-chal");
+        assert_eq!(meta2["webauthn"]["rpId"], "vault.bitwarden.eu");
+    }
+
+    #[test]
+    fn token_response_resolves_user_decryption_options_key() {
+        let json = serde_json::json!({
+            "access_token": "tok-123",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "UserDecryptionOptions": {
+                "HasMasterPassword": true,
+                "MasterPasswordUnlock": {
+                    "Kdf": { "KdfType": 0, "Iterations": 600000 },
+                    "MasterKeyEncryptedUserKey": "2.fallbackKey==|mac=="
+                }
+            }
+        });
+        let parsed: TokenResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            parsed.resolved_protected_key().as_deref(),
+            Some("2.fallbackKey==|mac==")
+        );
     }
 }

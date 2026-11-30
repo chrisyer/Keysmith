@@ -108,9 +108,6 @@ pub fn set_main_window_compact(app: &AppHandle, compact: bool) {
 }
 
 pub fn emit_session_state(app: &AppHandle, state: &SessionState, reason: &str) {
-    if state.status != AuthStatus::Locked {
-        set_main_window_compact(app, false);
-    }
     let status = serde_json::to_value(state.status)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -531,14 +528,32 @@ pub(crate) fn build_webauthn_connector_url(
     if trimmed_challenge.is_empty() {
         return Err(CoreError::Validation("缺少 WebAuthn 验证参数".to_string()));
     }
-    let parsed_challenge: serde_json::Value = serde_json::from_str(trimmed_challenge)
+    let mut parsed_challenge: serde_json::Value = serde_json::from_str(trimmed_challenge)
         .map_err(|e| CoreError::Validation(format!("无效的 WebAuthn JSON 参数: {e}")))?;
     if !parsed_challenge.is_object() {
         return Err(CoreError::Validation("WebAuthn 参数格式无效".to_string()));
     }
+    if parsed_challenge.get("challenge").is_none() {
+        if let Some(pk) = parsed_challenge.get("publicKey").filter(|v| v.is_object()).cloned() {
+            parsed_challenge = pk;
+        }
+    }
+    if let Some(obj) = parsed_challenge.as_object_mut() {
+        if obj
+            .get("allowCredentials")
+            .map(|v| v.is_null())
+            .unwrap_or(true)
+        {
+            obj.insert(
+                "allowCredentials".to_string(),
+                serde_json::Value::Array(Vec::new()),
+            );
+        }
+    }
+    let normalized_challenge = parsed_challenge.to_string();
 
     let payload = serde_json::json!({
-        "data": trimmed_challenge,
+        "data": normalized_challenge,
         "headerText": header_text,
         "btnText": btn_text,
         "btnReturnText": btn_return_text,
@@ -3625,6 +3640,30 @@ mod ssh_config_tests {
         )
         .unwrap();
         assert!(bw_eu.starts_with("https://vault.bitwarden.eu/webauthn-mobile-connector.html?"));
+
+        // Unwraps publicKey wrapper and defaults missing allowCredentials to []
+        let wrapped = build_webauthn_connector_url(
+            "https://vault.bitwarden.com",
+            r#"{"publicKey":{"challenge":"wrapped-chal","rpId":"vault.bitwarden.com"}}"#,
+            "Key",
+            "Auth",
+            "Back",
+            false,
+        )
+        .unwrap();
+        let wrapped_url = Url::parse(&wrapped).unwrap();
+        let wrapped_b64 = wrapped_url
+            .query_pairs()
+            .find(|(k, _)| k == "data")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        let wrapped_payload: serde_json::Value =
+            serde_json::from_slice(&B64.decode(wrapped_b64).unwrap()).unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(wrapped_payload["data"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["challenge"], "wrapped-chal");
+        assert_eq!(inner["rpId"], "vault.bitwarden.com");
+        assert_eq!(inner["allowCredentials"], serde_json::json!([]));
     }
 
     #[test]

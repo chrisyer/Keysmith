@@ -1623,7 +1623,7 @@ export function SettingsModal() {
                       <div className="flex items-start gap-1.5 min-w-0">
                         <code
                           title={effectiveSshSocketPath}
-                          className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                          className="flex-1 min-w-0 font-mono-tabular text-[11px] leading-snug px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] break-all select-all"
                         >
                           {effectiveSshSocketPath}
                         </code>
@@ -2228,7 +2228,7 @@ export function SettingsModal() {
                           {b.detected && (
                             <code
                               title={b.manifestPath}
-                              className="block w-full font-mono-tabular text-[10.5px] text-[var(--text-muted)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                              className="block w-full font-mono-tabular text-[11px] leading-relaxed text-[var(--text-muted)] break-all select-all"
                             >
                               {b.manifestPath}
                             </code>
@@ -2252,10 +2252,10 @@ export function SettingsModal() {
                         <span className="text-[11px] text-[var(--text-secondary)]">
                           {dict.settings.browserSection.extensionIdLabel}
                         </span>
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex items-start gap-1.5 min-w-0">
                           <code
                             title={browserStatus.extensionId}
-                            className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2 py-1 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                            className="flex-1 min-w-0 font-mono-tabular text-[11px] leading-snug px-2 py-1 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] break-all select-all"
                           >
                             {browserStatus.extensionId}
                           </code>
@@ -2286,10 +2286,10 @@ export function SettingsModal() {
                           <span className="text-[11px] text-[var(--text-secondary)]">
                             {dict.settings.browserSection.extensionDirLabel}
                           </span>
-                          <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="flex items-start gap-1.5 min-w-0">
                             <code
                               title={browserStatus.extensionDir}
-                              className="flex-1 min-w-0 font-mono-tabular text-[10.5px] px-2 py-1 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-muted)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                              className="flex-1 min-w-0 font-mono-tabular text-[10.5px] leading-snug px-2 py-1 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-muted)] break-all select-all"
                             >
                               {browserStatus.extensionDir}
                             </code>
@@ -3472,10 +3472,10 @@ export function SettingsModal() {
                         </div>
                       )}
 
-                      <div className="pt-1 flex items-center gap-1.5 min-w-0">
+                      <div className="pt-1 flex items-start gap-1.5 min-w-0">
                         <code
                           title={local.targetPath}
-                          className="flex-1 min-w-0 font-mono-tabular text-[11px] px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                          className="flex-1 min-w-0 font-mono-tabular text-[11px] leading-snug px-2.5 py-1.5 rounded bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[var(--text-primary)] break-all select-all"
                         >
                           {local.targetPath}
                         </code>

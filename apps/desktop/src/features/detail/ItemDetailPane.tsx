@@ -1479,7 +1479,7 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
                   </div>
                   <code
                     title={`IdentityAgent "${socketVal}"`}
-                    className="block mt-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11px] text-[var(--text-primary)] overflow-x-auto whitespace-nowrap ks-scroll select-all"
+                    className="block mt-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] font-mono-tabular text-[11px] leading-relaxed text-[var(--text-primary)] break-all select-all"
                   >
                     IdentityAgent &quot;{socketVal}&quot;
                   </code>

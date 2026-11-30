@@ -109,6 +109,32 @@ function vaultNameFromPathOrFile(rawPathOrName: string): string {
   return base.replace(/\.kdbx$/i, '').replace(/\.keysmith$/i, '').trim();
 }
 
+function parseWebauthnManualResponse(raw: string): { token?: string; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  if (/^(keysmith|bitwarden|https?):\/\//i.test(trimmed)) {
+    try {
+      const normalized = trimmed.replace(/^(keysmith|bitwarden):\/\//i, 'https://');
+      const u = new URL(normalized);
+      const errParam = u.searchParams.get('error')?.trim();
+      if (errParam) return { error: errParam };
+      const dataParam = u.searchParams.get('data')?.trim();
+      if (dataParam) return { token: dataParam };
+    } catch {
+      // Fall through to raw query match
+    }
+  }
+  const qMatch = /[?&]data=([^&#]+)/i.exec(trimmed);
+  if (qMatch?.[1]) {
+    try {
+      return { token: decodeURIComponent(qMatch[1].replace(/\+/g, ' ')).trim() };
+    } catch {
+      return { token: qMatch[1].trim() };
+    }
+  }
+  return { token: trimmed };
+}
+
 function isNonLoopbackHttpUrl(raw: string): boolean {
   const trimmed = raw.trim();
   if (!/^http:\/\//i.test(trimmed)) return false;
@@ -223,6 +249,8 @@ export function AuthScreen() {
   const [emailSending, setEmailSending] = useState(false);
   const [emailSentOnce, setEmailSentOnce] = useState(false);
   const [webauthnBusy, setWebauthnBusy] = useState(false);
+  const [webauthnManualOpen, setWebauthnManualOpen] = useState(false);
+  const [webauthnManualInput, setWebauthnManualInput] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -512,6 +540,34 @@ export function AuthScreen() {
     allowInsecureHttp,
   };
 
+  const submitWebauthnToken = useCallback(
+    async (rawToken: string) => {
+      const token = rawToken.trim();
+      if (!token) return;
+      const creds = latestCloudCredsRef.current;
+      if (!creds.serverUrl || !creds.email || !creds.masterPassword) return;
+      setLoading(true);
+      setError(null);
+      try {
+        await login({
+          serverUrl: creds.serverUrl,
+          email: creds.email,
+          masterPassword: creds.masterPassword,
+          twoFactorCode: token,
+          twoFactorProvider: 7,
+          twoFactorRemember: creds.twoFactorRemember,
+          allowInsecureHttp: creds.allowInsecureHttp,
+        });
+        await refreshAll(getFilter());
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'WebAuthn authentication failed');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [getFilter, login, refreshAll],
+  );
+
   useEffect(() => {
     const unsub = tauriClient.onEvent('auth:webauthn_callback', (payload) => {
       setWebauthnBusy(false);
@@ -522,29 +578,10 @@ export function AuthScreen() {
       }
       const token = payload.token?.trim();
       if (!token) return;
-      const creds = latestCloudCredsRef.current;
-      if (!creds.serverUrl || !creds.email || !creds.masterPassword) return;
-      setLoading(true);
-      setError(null);
-      void login({
-        serverUrl: creds.serverUrl,
-        email: creds.email,
-        masterPassword: creds.masterPassword,
-        twoFactorCode: token,
-        twoFactorProvider: 7,
-        twoFactorRemember: creds.twoFactorRemember,
-        allowInsecureHttp: creds.allowInsecureHttp,
-      })
-        .then(() => refreshAll(getFilter()))
-        .catch((err) => {
-          setError(err instanceof Error ? err.message : 'WebAuthn authentication failed');
-        })
-        .finally(() => {
-          setLoading(false);
-        });
+      void submitWebauthnToken(token);
     });
     return unsub;
-  }, [getFilter, login, refreshAll]);
+  }, [submitWebauthnToken]);
 
   const handleCloudSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -564,7 +601,7 @@ export function AuthScreen() {
       }
     }
     if (tab === 'login' && twoFactorVisible && !recoveryMode && selected2faProvider === 7) {
-      await handleOpenWebauthn(false);
+      await handleOpenWebauthn(true);
       return;
     }
     setLoading(true);
@@ -616,12 +653,15 @@ export function AuthScreen() {
         const rawProviders = err.twoFactorProviders?.length ? err.twoFactorProviders : [0];
         const uniqueProviders = Array.from(new Set(rawProviders));
         const preferred =
-          [0, 7, 3, 1].find((p) => uniqueProviders.includes(p)) ?? uniqueProviders[0];
+          [250, 0, 7, 3, 1].find((p) => uniqueProviders.includes(p)) ?? uniqueProviders[0];
         setTwoFactorProviders(uniqueProviders);
         setTwoFactorMeta(err.twoFactorMeta ?? null);
         setSelected2faProvider(preferred);
         setRecoveryMode(false);
         setTwoFactorVisible(true);
+        setWebauthnBusy(false);
+        setWebauthnManualOpen(false);
+        setWebauthnManualInput('');
         setError(null);
         if (uniqueProviders.length === 1 && preferred === 1 && inTauri) {
           void tauriClient
@@ -2181,15 +2221,10 @@ export function AuthScreen() {
                     </div>
                   </>
                 ) : (
-                  <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] px-3 py-2.5 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-[12.5px] font-mono-tabular text-[var(--text-primary)] truncate">
-                        <Globe size={13} className="shrink-0 text-[var(--accent-primary)]" />
-                        <span className="truncate">{serverUrl}</span>
-                      </div>
-                      <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                        {dict.auth.regionOfficialHint}
-                      </p>
+                  <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-1.5 text-[12.5px] font-mono-tabular text-[var(--text-primary)]">
+                      <Globe size={13} className="shrink-0 text-[var(--accent-primary)]" />
+                      <span className="truncate">{serverUrl}</span>
                     </div>
                     <button
                       type="button"
@@ -2375,6 +2410,8 @@ export function AuthScreen() {
                       return dict.auth.twoFactorMethodYubikey;
                     case 7:
                       return dict.auth.twoFactorMethodWebauthn;
+                    case 250:
+                      return dict.auth.newDeviceOtpLabel;
                     case 2:
                     case 6:
                       return dict.auth.twoFactorMethodDuo;
@@ -2388,8 +2425,9 @@ export function AuthScreen() {
                   twoFactorMeta?.webauthn && typeof twoFactorMeta.webauthn === 'object',
                 );
                 const visibleMethods = twoFactorProviders.filter((p) =>
-                  [0, 1, 3, 7, 2, 6].includes(p),
+                  [0, 1, 3, 7, 2, 6, 250].includes(p),
                 );
+                const isNewDeviceOtp = selected2faProvider === 250;
 
                 return (
                   <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2.5">
@@ -2397,20 +2435,24 @@ export function AuthScreen() {
                       <span className="text-xs font-semibold text-[var(--text-primary)]">
                         {recoveryMode
                           ? dict.auth.twoFactorRecoveryCodeLabel
-                          : dict.auth.twoFactorCode}
+                          : isNewDeviceOtp
+                            ? dict.auth.newDeviceOtpLabel
+                            : dict.auth.twoFactorCode}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRecoveryMode((v) => !v);
-                          setError(null);
-                        }}
-                        className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
-                      >
-                        {recoveryMode
-                          ? dict.auth.twoFactorBackToCodeBtn
-                          : dict.auth.twoFactorUseRecoveryBtn}
-                      </button>
+                      {!isNewDeviceOtp && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRecoveryMode((v) => !v);
+                            setError(null);
+                          }}
+                          className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                        >
+                          {recoveryMode
+                            ? dict.auth.twoFactorBackToCodeBtn
+                            : dict.auth.twoFactorUseRecoveryBtn}
+                        </button>
+                      )}
                     </div>
 
                     {!recoveryMode && visibleMethods.length > 1 && (
@@ -2422,6 +2464,7 @@ export function AuthScreen() {
                             onClick={() => {
                               setSelected2faProvider(p);
                               setTwoFactorCode('');
+                              setWebauthnBusy(false);
                               setError(null);
                             }}
                             className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
@@ -2463,31 +2506,74 @@ export function AuthScreen() {
                         </p>
                         <button
                           type="button"
-                          disabled={webauthnBusy || loading || !webauthnAvailable}
-                          onClick={() => void handleOpenWebauthn(false)}
+                          disabled={loading || !webauthnAvailable}
+                          onClick={() => void handleOpenWebauthn(true)}
                           className="w-full py-2 px-3 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-semibold text-[var(--text-primary)] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-55"
                         >
-                          {webauthnBusy ? (
-                            <Loader2 size={14} className="animate-spin" />
-                          ) : (
-                            <Fingerprint size={14} className="text-[var(--accent-primary)]" />
-                          )}
+                          <Fingerprint size={14} className="text-[var(--accent-primary)] shrink-0" />
                           <span>
                             {webauthnBusy
-                              ? dict.auth.twoFactorWebauthnBusy
+                              ? dict.auth.twoFactorWebauthnReopenBtn
                               : dict.auth.twoFactorWebauthnBtn}
                           </span>
+                          <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
                         </button>
+                        {webauthnBusy && (
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)] px-1">
+                            <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                              <Loader2 size={12} className="animate-spin shrink-0 text-[var(--accent-primary)]" />
+                              <span className="truncate">{dict.auth.twoFactorWebauthnBusy}</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setWebauthnBusy(false)}
+                              className="text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                            >
+                              {dict.auth.twoFactorWebauthnCancelBtn}
+                            </button>
+                          </div>
+                        )}
                         {webauthnAvailable && (
-                          <button
-                            type="button"
-                            disabled={loading}
-                            onClick={() => void handleOpenWebauthn(true)}
-                            className="inline-flex items-center justify-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
-                          >
-                            <ExternalLink size={11} />
-                            <span>{dict.auth.twoFactorWebauthnExternalBtn}</span>
-                          </button>
+                          <div className="flex flex-col gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setWebauthnManualOpen((v) => !v)}
+                              className="self-start text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
+                            >
+                              {dict.auth.twoFactorWebauthnManualToggle}
+                            </button>
+                            {webauthnManualOpen && (
+                              <div className="flex flex-col gap-1.5">
+                                <textarea
+                                  rows={2}
+                                  value={webauthnManualInput}
+                                  onChange={(e) => setWebauthnManualInput(e.target.value)}
+                                  placeholder={dict.auth.twoFactorWebauthnManualPlaceholder}
+                                  spellCheck={false}
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[11.5px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none resize-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={loading || !webauthnManualInput.trim()}
+                                  onClick={() => {
+                                    setError(null);
+                                    const parsed = parseWebauthnManualResponse(webauthnManualInput);
+                                    if (parsed.error) {
+                                      setError(parsed.error);
+                                      return;
+                                    }
+                                    if (parsed.token) {
+                                      setWebauthnBusy(false);
+                                      void submitWebauthnToken(parsed.token);
+                                    }
+                                  }}
+                                  className="self-end px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-55 text-[11.5px] font-medium text-white cursor-pointer"
+                                >
+                                  {dict.auth.twoFactorWebauthnManualSubmit}
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         )}
                       </div>
                     ) : selected2faProvider === 2 || selected2faProvider === 6 ? (
@@ -2496,6 +2582,11 @@ export function AuthScreen() {
                       </p>
                     ) : (
                       <>
+                        {isNewDeviceOtp && (
+                          <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                            {dict.auth.newDeviceOtpHint}
+                          </p>
+                        )}
                         {selected2faProvider === 1 && (
                           <div className="flex items-center justify-between gap-2 text-[11px]">
                             <span className="text-[var(--text-secondary)] flex items-center gap-1 min-w-0 truncate">
@@ -2537,7 +2628,9 @@ export function AuthScreen() {
                             placeholder={
                               selected2faProvider === 3
                                 ? dict.auth.twoFactorYubikeyPlaceholder
-                                : '123456'
+                                : isNewDeviceOtp
+                                  ? '12345678'
+                                  : '123456'
                             }
                             className="w-full pl-9 pr-3 py-2 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[13px] font-mono-tabular text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                           />
@@ -2545,7 +2638,7 @@ export function AuthScreen() {
                       </>
                     )}
 
-                    {!recoveryMode && (
+                    {!recoveryMode && !isNewDeviceOtp && (
                       <label className="flex items-start gap-2 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none pt-0.5">
                         <input
                           type="checkbox"
