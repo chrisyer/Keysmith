@@ -68,13 +68,13 @@ _Keysmith is an independent, local-first desktop client, CLI, and browser extens
 
 ### Windows (Windows 10 / 11 x64)
 
-Download `Keysmith_0.2.0-alpha.2_x64-setup.exe` (NSIS) — or `.msi` on stable releases — from [GitHub Releases](https://github.com/chrisyer/Keysmith/releases/tag/v0.2.0-alpha.2) and run the installer.
+Download `Keysmith_0.2.0-alpha.3_x64-setup.exe` (NSIS) — or `.msi` on stable releases — from [GitHub Releases](https://github.com/chrisyer/Keysmith/releases/tag/v0.2.0-alpha.3) and run the installer.
 
 On launch, Keysmith extracts the browser extension to `%APPDATA%\dev.keysmith.desktop\browser-extension` and automatically registers Native Messaging for Chrome, Edge, Brave, Chromium, and Vivaldi.
 
 ### Linux (x64 · Debian/Ubuntu, Fedora/RHEL, AppImage)
 
-Download `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), or `.AppImage` packages from [GitHub Releases](https://github.com/chrisyer/Keysmith/releases/tag/v0.2.0-alpha.2), or install via the one-line script below:
+Download `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), or `.AppImage` packages from [GitHub Releases](https://github.com/chrisyer/Keysmith/releases/tag/v0.2.0-alpha.3), or install via the one-line script below:
 
 - **Secret Service + Polkit**: Stores unlock keys via Freedesktop Secret Service (`gnome-keyring` / `kwallet`) and verifies presence with Polkit (`dev.keysmith.desktop.unlock`, bundled in `/usr/share/polkit-1/actions/` for `.deb`/`.rpm`).
 - **Wayland & X11**: Supports clipboard auto-clear (`arboard` + `wl-copy`/`xclip`), screen lock & sleep auto-lock (`logind` + Freedesktop/GNOME/Cinnamon `ScreenSaver`), XDG Autostart (`~/.config/autostart/keysmith.desktop`), Auto-Type (`wtype`/`ydotool`/`xdotool`), TOTP QR screen scanning (`grim`/`import`/`spectacle`/`gnome-screenshot`/`scrot`), and automatic Chromium Native Messaging configuration under `$XDG_CONFIG_HOME` (`~/.config`).
@@ -88,16 +88,16 @@ Download `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), or `.AppImage` p
 #### Option 1: One-Line Installer (Verified via `SHA256SUMS.txt`)
 
 ```bash
-# Install v0.2.0-alpha.2 preview (Local Vault + KeePass .kdbx support)
-curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/v0.2.0-alpha.2/install.sh | KEYSMITH_VERSION=0.2.0-alpha.2 sh
+# Install v0.2.0-alpha.3 preview (Local Vault + KeePass .kdbx support)
+curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/v0.2.0-alpha.3/install.sh | KEYSMITH_VERSION=0.2.0-alpha.3 sh
 
 # Or omit KEYSMITH_VERSION to install the latest stable release (v0.1.8)
 curl -fsSL https://raw.githubusercontent.com/chrisyer/Keysmith/main/install.sh | sh
 ```
 
-> Inspect scripts before piping to `sh`. [`install.sh`](./install.sh) supports macOS (DMG → `/Applications`) and Linux (`AppImage` → `~/.local/bin/keysmith`), strictly requires a matching `SHA256SUMS.txt` checksum, and leaves macOS Gatekeeper approval under your control without automatic `xattr -cr`. (`KEYSMITH_VERSION=0.2.0-alpha.2` is needed for prereleases since GitHub `/releases/latest` points to the latest stable release.)
+> Inspect scripts before piping to `sh`. [`install.sh`](./install.sh) supports macOS (DMG → `/Applications`) and Linux (`AppImage` → `~/.local/bin/keysmith`), strictly requires a matching `SHA256SUMS.txt` checksum, and leaves macOS Gatekeeper approval under your control without automatic `xattr -cr`. (`KEYSMITH_VERSION=0.2.0-alpha.3` is needed for prereleases since GitHub `/releases/latest` points to the latest stable release.)
 
-#### Option 2: Homebrew Cask (`v0.2.0-alpha.2`)
+#### Option 2: Homebrew Cask (`v0.2.0-alpha.3`)
 
 ```bash
 brew tap chrisyer/keysmith https://github.com/chrisyer/Keysmith.git
