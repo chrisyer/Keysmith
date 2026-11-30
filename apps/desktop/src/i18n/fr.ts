@@ -592,6 +592,10 @@ export const fr = {
     syncNowBtn: 'Synchroniser',
     logoutRemoveBtn: 'Déconnecter et supprimer',
     confirmLogoutText: 'Se déconnecter et supprimer le cache local de ce compte ?',
+    removeAccountBtn: 'Supprimer le compte',
+    removeAccountConfirm:
+      'Retirer « {email} » de cet appareil et effacer son cache hors ligne local ? Les données sur le serveur cloud ne seront pas supprimées.',
+    accountRemovedToast: 'Compte retiré de cet appareil',
     addAccountBtn: 'Ajouter un compte',
     importTitle: 'Importer',
     exportTitle: 'Exporter',

@@ -5471,3 +5471,179 @@ async fn cloud_vault_export_keysmith_supports_independent_pw_keyfile_and_master_
     let fallback_doc = LocalVaultDocument::from_json_bytes(&fallback_dec.body_json, None).unwrap();
     assert_eq!(fallback_doc.items.len(), 2);
 }
+
+#[tokio::test]
+async fn cloud_account_remove_handles_inactive_local_fallback_and_missing() {
+    use keysmith_core::domain::{AccountMode, LocalVaultCreateInput};
+    use keysmith_core::storage::StoredPinUnlockRecord;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "keysmith_account_remove_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let app_data_dir = temp_dir.join("app_data");
+    std::fs::create_dir_all(&app_data_dir).unwrap();
+    let db_path = app_data_dir.join("keysmith.db");
+    let local_vault_path = temp_dir.join("personal-local.keysmith");
+
+    let storage = Storage::open(&db_path).unwrap();
+    let kdf = KdfConfig {
+        kdf: 0,
+        kdf_iterations: 5_000,
+        kdf_memory: None,
+        kdf_parallelism: None,
+    };
+
+    let make_acc = |id: &str, email: &str, active: bool| {
+        let mk = derive_master_key("AccountPass#2026", email, &kdf).unwrap();
+        let smk = stretch_master_key(&mk).unwrap();
+        let usk = UserSymmetricKey::generate();
+        let protected = protect_user_symmetric_key(&usk, &smk).unwrap();
+        let mut acc =
+            make_test_account(id, email, "https://vault.example.com", &kdf, protected);
+        acc.is_active = active;
+        (acc, usk)
+    };
+
+    let (acc1, _usk1) = make_acc("acc-one", "one@example.com", true);
+    let (acc2, usk2) = make_acc("acc-two", "two@example.com", false);
+    storage.upsert_account(&acc1).unwrap();
+    storage.upsert_account(&acc2).unwrap();
+
+    // Seed cached artifacts for acc-two
+    let bio = Arc::new(MockBiometricStore {
+        available: true,
+        keys: Mutex::new(HashMap::new()),
+    });
+    bio.save_unlock_key(&acc2.id, &*usk2.to_bytes()).unwrap();
+    storage
+        .upsert_two_factor_token(&acc2.server_url, &acc2.email, "two-factor-tok-2")
+        .unwrap();
+    storage
+        .set_app_setting(&format!("server_revision:{}", acc2.id), "rev-2")
+        .unwrap();
+    storage
+        .upsert_pin_unlock_record(&StoredPinUnlockRecord {
+            scope_key: format!("cloud:{}", acc2.id),
+            require_master_password_on_restart: false,
+            persistent_envelope_json: Some("{}".to_string()),
+            vault_encrypted_pin: None,
+            failed_attempts: 0,
+            updated_at: "2026-11-30T10:00:00Z".to_string(),
+        })
+        .unwrap();
+    let folder2 = FolderDto {
+        id: "folder-two".to_string(),
+        name: encode_vault_name("Two Folder", "folder", "#0572EC", &usk2).unwrap(),
+        revision_date: Some("2026-11-30T10:00:00Z".to_string()),
+    };
+    let (cipher2, _) = draft_to_cipher(
+        "cipher-two-1",
+        &ItemDraft {
+            vault_id: "folder-two".to_string(),
+            title: "Two Secret".to_string(),
+            category: ItemCategory::SecureNote,
+            notes: "secret".to_string(),
+            ..Default::default()
+        },
+        None,
+        None,
+        &usk2,
+    )
+    .unwrap();
+    storage
+        .replace_synced_vaults_clean(&acc2.id, &[folder2], &[])
+        .unwrap();
+    storage
+        .replace_synced_ciphers_clean(&acc2.id, &[cipher2])
+        .unwrap();
+
+    let core = AppCore::with_storage(
+        storage.clone(),
+        Arc::clone(&bio) as Arc<dyn BiometricKeyStore>,
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    core.session_unlock_password("AccountPass#2026")
+        .await
+        .unwrap();
+
+    // 1. Removing inactive cloud account while active cloud account is Unlocked preserves active session
+    let after_inactive = core.account_remove(&acc2.id, true).unwrap();
+    assert_eq!(after_inactive.mode, AccountMode::Cloud);
+    assert_eq!(after_inactive.status, AuthStatus::Unlocked);
+    assert_eq!(after_inactive.account_id, acc1.id);
+    assert_eq!(core.account_list().unwrap().len(), 1);
+    assert!(storage.load_account_by_id(&acc2.id).unwrap().is_none());
+    assert!(storage.list_vaults(&acc2.id).unwrap().is_empty());
+    assert!(storage.list_ciphers(&acc2.id).unwrap().is_empty());
+    assert!(storage
+        .get_two_factor_token(&acc2.server_url, &acc2.email)
+        .unwrap()
+        .is_none());
+    assert!(storage
+        .get_pin_unlock_record(&format!("cloud:{}", acc2.id))
+        .unwrap()
+        .is_none());
+    assert!(!bio.keys.lock().unwrap().contains_key(&acc2.id));
+
+    // 2. Re-add acc-two, enter Local Vault mode, and remove acc-two without disturbing Local mode
+    storage.upsert_account(&acc2).unwrap();
+    let local_ses = core
+        .local_vault_create(LocalVaultCreateInput {
+            target_path: local_vault_path.to_string_lossy().to_string(),
+            name: "Local Test Vault".to_string(),
+            master_password: "LocalPassword#2026".to_string(),
+            key_file_path: None,
+            generate_key_file_path: None,
+            kdf_iterations: Some(1),
+            kdf_memory_mib: Some(16),
+            kdf_parallelism: Some(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(local_ses.mode, AccountMode::Local);
+    assert_eq!(local_ses.status, AuthStatus::Unlocked);
+    let after_local_remove = core.account_remove(&acc2.id, true).unwrap();
+    assert_eq!(after_local_remove.mode, AccountMode::Local);
+    assert_eq!(after_local_remove.status, AuthStatus::Unlocked);
+    assert_eq!(
+        after_local_remove.local.as_ref().unwrap().vault_id,
+        local_ses.local.as_ref().unwrap().vault_id
+    );
+    assert!(storage.load_account_by_id(&acc2.id).unwrap().is_none());
+
+    // 3. Re-add acc-two (inactive), switch back to acc-one, unlock, then remove ACTIVE acc-one -> falls back to acc-two Locked
+    let mut acc2_inactive = acc2.clone();
+    acc2_inactive.is_active = false;
+    storage.upsert_account(&acc2_inactive).unwrap();
+    core.account_switch(&acc1.id).unwrap();
+    core.session_unlock_password("AccountPass#2026")
+        .await
+        .unwrap();
+    let fallback = core.account_remove(&acc1.id, true).unwrap();
+    assert_eq!(fallback.mode, AccountMode::Cloud);
+    assert_eq!(fallback.status, AuthStatus::Locked);
+    assert_eq!(fallback.account_id, acc2.id);
+    assert!(storage.load_account_by_id(&acc1.id).unwrap().is_none());
+
+    // 4. Removing last remaining cloud account transitions cleanly to Unauthenticated
+    let final_state = core.account_remove(&acc2.id, true).unwrap();
+    assert_eq!(final_state.mode, AccountMode::Cloud);
+    assert_eq!(final_state.status, AuthStatus::Unauthenticated);
+    assert!(core.account_list().unwrap().is_empty());
+
+    // 5. Missing and blank account IDs return clean errors
+    assert!(matches!(
+        core.account_remove("missing-id", true),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        core.account_remove("   ", true),
+        Err(CoreError::Validation(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

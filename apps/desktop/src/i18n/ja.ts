@@ -592,6 +592,10 @@ export const ja = {
     syncNowBtn: '今すぐ同期',
     logoutRemoveBtn: 'サインアウトして削除',
     confirmLogoutText: 'サインアウトしてこのアカウントのローカルキャッシュを削除しますか？',
+    removeAccountBtn: 'アカウントを削除',
+    removeAccountConfirm:
+      '「{email}」をこのデバイスから削除し、ローカルのオフラインキャッシュを消去しますか？サーバー上のクラウドデータは削除されません。',
+    accountRemovedToast: 'このデバイスからアカウントを削除しました',
     addAccountBtn: 'アカウントを追加',
     importTitle: 'インポート',
     exportTitle: 'エクスポート',

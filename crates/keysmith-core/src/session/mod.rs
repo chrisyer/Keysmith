@@ -661,6 +661,14 @@ impl AppCore {
         self.cloud.account_switch(account_id)
     }
 
+    pub fn account_remove(
+        &self,
+        account_id: &str,
+        clear_local_cache: bool,
+    ) -> Result<SessionState, CoreError> {
+        self.cloud.account_remove(account_id, clear_local_cache)
+    }
+
     // --- Session & Lock State Machine ---
 
     pub fn session_get_state(&self) -> SessionState {

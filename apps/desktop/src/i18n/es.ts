@@ -592,6 +592,10 @@ export const es = {
     syncNowBtn: 'Sincronizar ahora',
     logoutRemoveBtn: 'Cerrar sesión y eliminar',
     confirmLogoutText: '¿Cerrar sesión y borrar la caché local de esta cuenta?',
+    removeAccountBtn: 'Eliminar cuenta',
+    removeAccountConfirm:
+      '¿Quitar «{email}» de este dispositivo y borrar su caché local sin conexión? Los datos en el servidor en la nube no se eliminarán.',
+    accountRemovedToast: 'Cuenta eliminada de este dispositivo',
     addAccountBtn: 'Añadir cuenta',
     importTitle: 'Importar',
     exportTitle: 'Exportar',

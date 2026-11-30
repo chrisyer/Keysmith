@@ -592,7 +592,7 @@ export function LockScreen() {
               type="button"
               onClick={() => {
                 setConfirmRemove(false);
-                void logout(false);
+                void logout(true);
               }}
               className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-white font-medium cursor-pointer"
             >

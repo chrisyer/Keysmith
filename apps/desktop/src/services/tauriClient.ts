@@ -294,6 +294,7 @@ export interface KeysmithClient {
   }>;
   accountList(): Promise<AccountSummary[]>;
   accountSwitch(accountId: string): Promise<SessionState>;
+  accountRemove(accountId: string, clearLocalCache?: boolean): Promise<SessionState>;
 
   vaultList(): Promise<Vault[]>;
   vaultCreate(name: string, color?: string, icon?: string): Promise<Vault>;
@@ -665,6 +666,10 @@ class KeysmithTauriClient implements KeysmithClient {
 
   accountSwitch(accountId: string): Promise<SessionState> {
     return invokeCore<SessionState>('account_switch', { accountId });
+  }
+
+  accountRemove(accountId: string, clearLocalCache = true): Promise<SessionState> {
+    return invokeCore<SessionState>('account_remove', { accountId, clearLocalCache });
   }
 
   vaultList(): Promise<Vault[]> {
@@ -1431,6 +1436,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
   }
 
   private demoRememberedTwoFactor = false;
+  private demoRemovedAccountIds = new Set<string>();
 
   async authLogin(params: {
     serverUrl: string;
@@ -1449,6 +1455,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
       this.demoRememberedTwoFactor = true;
     }
     this.demoMasterPassword = params.masterPassword;
+    this.demoRemovedAccountIds.delete(this.session.accountId);
     this.session = {
       ...this.session,
       status: 'Unlocked',
@@ -1499,6 +1506,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
       throw new Error('Please enter a valid email and master password (min 12 characters)');
     }
     this.demoMasterPassword = params.masterPassword;
+    this.demoRemovedAccountIds.delete(this.session.accountId);
     this.session = {
       ...this.session,
       status: 'Unlocked',
@@ -1620,13 +1628,16 @@ class KeysmithPrototypeClient implements KeysmithClient {
   }
 
   async accountList(): Promise<AccountSummary[]> {
+    if (this.demoRemovedAccountIds.has(this.session.accountId)) {
+      return [];
+    }
     return [
       {
         id: this.session.accountId,
         email: this.session.email,
         displayName: this.session.displayName,
         serverUrl: this.session.serverUrl,
-        isActive: true,
+        isActive: !isLocalMode(this.session),
         kdfType: this.session.kdfType,
         lastSyncAt: this.session.lastSyncAt,
       },
@@ -1634,9 +1645,11 @@ class KeysmithPrototypeClient implements KeysmithClient {
   }
 
   async accountSwitch(accountId: string): Promise<SessionState> {
+    const resolvedId = accountId || DEMO_ACCOUNT_USER_ID;
+    this.demoRemovedAccountIds.delete(resolvedId);
     this.session = {
       ...this.session,
-      accountId: accountId || DEMO_ACCOUNT_USER_ID,
+      accountId: resolvedId,
       mode: 'cloud',
       local: undefined,
       email: this.session.email || 'demo@keysmith.app',
@@ -1646,6 +1659,26 @@ class KeysmithPrototypeClient implements KeysmithClient {
     };
     this.applyMockPinFields();
     this.emit('session:state_changed', { status: 'Locked', reason: 'account_switch' });
+    return structuredClone(this.session);
+  }
+
+  async accountRemove(accountId: string, clearLocalCache = true): Promise<SessionState> {
+    const trimmed = accountId.trim();
+    if (!trimmed) {
+      throw new Error('accountId cannot be empty');
+    }
+    this.demoRemovedAccountIds.add(trimmed);
+    const isActiveCloud = !isLocalMode(this.session) && this.session.accountId === trimmed;
+    if (isActiveCloud) {
+      if (clearLocalCache) {
+        this.hibpChecked = false;
+      }
+      this.session = { ...this.session, status: 'Unauthenticated' };
+      this.emit('session:state_changed', {
+        status: 'Unauthenticated',
+        reason: 'account_remove',
+      });
+    }
     return structuredClone(this.session);
   }
 

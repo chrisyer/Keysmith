@@ -47,6 +47,8 @@ export function Sidebar() {
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [accountMenuPos, setAccountMenuPos] = useState<{ left: number; top: number } | null>(null);
   const focusAccountOnOpenRef = useRef<'first' | 'last' | null>(null);
+  const [confirmRemoveKey, setConfirmRemoveKey] = useState<string | null>(null);
+  const [removingKey, setRemovingKey] = useState<string | null>(null);
 
   const [moreCategoriesOpen, setMoreCategoriesOpen] = useState(false);
 
@@ -103,6 +105,8 @@ export function Sidebar() {
   const lock = useSessionStore((s) => s.lock);
   const switchAccount = useSessionStore((s) => s.switchAccount);
   const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
+  const removeAccount = useSessionStore((s) => s.removeAccount);
+  const removeLocalProfile = useSessionStore((s) => s.removeLocalProfile);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
 
@@ -178,12 +182,17 @@ export function Sidebar() {
       setAccountMenuPos({ left: Math.round(left), top: Math.round(top) });
     }
     focusAccountOnOpenRef.current = focusTarget;
+    setConfirmRemoveKey(null);
     setAccountMenuOpen(true);
     void refreshSavedAccounts();
   };
 
   useEffect(() => {
-    if (!accountMenuOpen) return;
+    if (!accountMenuOpen) {
+      setConfirmRemoveKey(null);
+      setRemovingKey(null);
+      return;
+    }
     if (focusAccountOnOpenRef.current) {
       const target = focusAccountOnOpenRef.current;
       focusAccountOnOpenRef.current = null;
@@ -331,87 +340,223 @@ export function Sidebar() {
                 </div>
                 {localProfiles.map((prof) => {
                   const isActiveLocal = localMode && local?.vaultId === prof.vaultId;
+                  const rowKey = `local:${prof.vaultId}`;
+                  const isConfirming = confirmRemoveKey === rowKey;
+                  const isRemoving = removingKey === rowKey;
                   return (
-                    <button
-                      key={`local:${prof.vaultId}`}
-                      type="button"
-                      role="menuitem"
-                      onClick={async () => {
-                        setAccountMenuOpen(false);
-                        if (!isActiveLocal) {
-                          try {
-                            await switchLocalVault(prof.vaultId);
-                          } catch (err) {
-                            const msg = err instanceof Error ? err.message : String(err);
-                            showToast({ label: prof.displayName, text: msg, kind: 'warning' });
-                            setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
-                            startAddingAccount();
-                          }
-                        }
-                      }}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer ${
-                        isActiveLocal ? 'bg-[var(--bg-selected)]/65' : 'hover:bg-[var(--bg-hover)]'
-                      }`}
+                    <div
+                      key={rowKey}
+                      className={`group rounded-lg ${isActiveLocal ? 'bg-[var(--bg-selected)]/65' : ''}`}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <HardDrive size={11} className="text-[var(--accent-primary)] shrink-0" />
-                          <span className="font-medium text-[var(--text-primary)] truncate">
-                            {prof.displayName}
-                          </span>
-                          <span className="px-1 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[9px] font-medium shrink-0">
-                            {dict.localVault.localBadge}
-                          </span>
-                        </div>
-                        <div
-                          title={prof.targetPath}
-                          className="text-[10px] font-mono-tabular text-[var(--text-secondary)] truncate mt-0.5"
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={async () => {
+                            setAccountMenuOpen(false);
+                            if (!isActiveLocal) {
+                              try {
+                                await switchLocalVault(prof.vaultId);
+                              } catch (err) {
+                                const msg = err instanceof Error ? err.message : String(err);
+                                showToast({ label: prof.displayName, text: msg, kind: 'warning' });
+                                setPendingLocalAuthTarget({ kind: 'open_local', path: prof.targetPath });
+                                startAddingAccount();
+                              }
+                            }
+                          }}
+                          className={`flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer ${
+                            isActiveLocal ? '' : 'hover:bg-[var(--bg-hover)]'
+                          }`}
                         >
-                          {prof.targetPath}
-                        </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <HardDrive size={11} className="text-[var(--accent-primary)] shrink-0" />
+                              <span className="font-medium text-[var(--text-primary)] truncate">
+                                {prof.displayName}
+                              </span>
+                              <span className="px-1 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[9px] font-medium shrink-0">
+                                {dict.localVault.localBadge}
+                              </span>
+                            </div>
+                            <div
+                              title={prof.targetPath}
+                              className="text-[10px] font-mono-tabular text-[var(--text-secondary)] truncate mt-0.5"
+                            >
+                              {prof.targetPath}
+                            </div>
+                          </div>
+                          {isActiveLocal && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
+                        </button>
+                        <button
+                          type="button"
+                          title={dict.localVault.removeFromListTitle}
+                          aria-label={dict.localVault.removeFromListTitle}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmRemoveKey((cur) => (cur === rowKey ? null : rowKey));
+                          }}
+                          className="mr-1.5 p-1.5 rounded-md text-[var(--text-muted)] opacity-60 group-hover:opacity-100 focus-visible:opacity-100 hover:opacity-100 hover:bg-[var(--status-danger)]/10 hover:text-[var(--status-danger)] cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Trash2 size={12} />
+                        </button>
                       </div>
-                      {isActiveLocal && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
-                    </button>
+                      {isConfirming && (
+                        <div className="mx-1.5 mb-1.5 p-2 rounded-lg bg-[var(--status-danger)]/8 border border-[var(--status-danger)]/25 flex flex-col gap-1.5">
+                          <p className="text-[11px] text-[var(--status-danger)] leading-snug">
+                            {fmt(dict.localVault.removeFromListConfirm, { name: prof.displayName })}
+                          </p>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isRemoving}
+                              onClick={() => setConfirmRemoveKey(null)}
+                              className="px-2 py-0.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-[11px] text-[var(--text-secondary)] cursor-pointer disabled:opacity-50"
+                            >
+                              {dict.common.cancel}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRemoving}
+                              onClick={async () => {
+                                setRemovingKey(rowKey);
+                                try {
+                                  await removeLocalProfile(prof.vaultId);
+                                  showToast({
+                                    label: prof.displayName,
+                                    text: dict.localVault.removeFromRecentBtn,
+                                    kind: 'info',
+                                  });
+                                  if (isActiveLocal) {
+                                    setAccountMenuOpen(false);
+                                  }
+                                } catch (err) {
+                                  showToast({
+                                    label: prof.displayName,
+                                    text: err instanceof Error ? err.message : String(err),
+                                    kind: 'warning',
+                                  });
+                                } finally {
+                                  setRemovingKey(null);
+                                  setConfirmRemoveKey(null);
+                                }
+                              }}
+                              className="px-2 py-0.5 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-[11px] font-medium text-white cursor-pointer disabled:opacity-50"
+                            >
+                              {dict.common.confirm}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
                 {savedAccounts.map((acct) => {
                   const isActiveCloud = !localMode && acct.isActive;
+                  const rowKey = `cloud:${acct.id}`;
+                  const isConfirming = confirmRemoveKey === rowKey;
+                  const isRemoving = removingKey === rowKey;
                   return (
-                    <button
-                      key={acct.id}
-                      type="button"
-                      role="menuitem"
-                      onClick={async () => {
-                        setAccountMenuOpen(false);
-                        if (!isActiveCloud) {
-                          try {
-                            await switchAccount(acct.id);
-                          } catch (err) {
-                            showToast({
-                              label: acct.email,
-                              text: err instanceof Error ? err.message : String(err),
-                              kind: 'warning',
-                            });
-                          }
-                        }
-                      }}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer ${
-                        isActiveCloud ? 'bg-[var(--bg-selected)]/65' : 'hover:bg-[var(--bg-hover)]'
-                      }`}
+                    <div
+                      key={rowKey}
+                      className={`group rounded-lg ${isActiveCloud ? 'bg-[var(--bg-selected)]/65' : ''}`}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <Cloud size={11} className="text-[var(--text-secondary)] shrink-0" />
-                          <span className="font-medium text-[var(--text-primary)] truncate">
-                            {acct.email}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-[var(--text-secondary)] truncate mt-0.5">
-                          {acct.serverUrl}
-                        </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={async () => {
+                            setAccountMenuOpen(false);
+                            if (!isActiveCloud) {
+                              try {
+                                await switchAccount(acct.id);
+                              } catch (err) {
+                                showToast({
+                                  label: acct.email,
+                                  text: err instanceof Error ? err.message : String(err),
+                                  kind: 'warning',
+                                });
+                              }
+                            }
+                          }}
+                          className={`flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg focus-visible:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] text-left cursor-pointer ${
+                            isActiveCloud ? '' : 'hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <Cloud size={11} className="text-[var(--text-secondary)] shrink-0" />
+                              <span className="font-medium text-[var(--text-primary)] truncate">
+                                {acct.email}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-[var(--text-secondary)] truncate mt-0.5">
+                              {acct.serverUrl}
+                            </div>
+                          </div>
+                          {isActiveCloud && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
+                        </button>
+                        <button
+                          type="button"
+                          title={dict.settings.removeAccountBtn}
+                          aria-label={dict.settings.removeAccountBtn}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmRemoveKey((cur) => (cur === rowKey ? null : rowKey));
+                          }}
+                          className="mr-1.5 p-1.5 rounded-md text-[var(--text-muted)] opacity-60 group-hover:opacity-100 focus-visible:opacity-100 hover:opacity-100 hover:bg-[var(--status-danger)]/10 hover:text-[var(--status-danger)] cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Trash2 size={12} />
+                        </button>
                       </div>
-                      {isActiveCloud && <Check size={13} className="text-[var(--accent-primary)] shrink-0" />}
-                    </button>
+                      {isConfirming && (
+                        <div className="mx-1.5 mb-1.5 p-2 rounded-lg bg-[var(--status-danger)]/8 border border-[var(--status-danger)]/25 flex flex-col gap-1.5">
+                          <p className="text-[11px] text-[var(--status-danger)] leading-snug">
+                            {fmt(dict.settings.removeAccountConfirm, { email: acct.email })}
+                          </p>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isRemoving}
+                              onClick={() => setConfirmRemoveKey(null)}
+                              className="px-2 py-0.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-[11px] text-[var(--text-secondary)] cursor-pointer disabled:opacity-50"
+                            >
+                              {dict.common.cancel}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRemoving}
+                              onClick={async () => {
+                                setRemovingKey(rowKey);
+                                try {
+                                  await removeAccount(acct.id, true);
+                                  showToast({
+                                    label: acct.email,
+                                    text: dict.settings.accountRemovedToast,
+                                    kind: 'info',
+                                  });
+                                  if (isActiveCloud) {
+                                    setAccountMenuOpen(false);
+                                  }
+                                } catch (err) {
+                                  showToast({
+                                    label: acct.email,
+                                    text: err instanceof Error ? err.message : String(err),
+                                    kind: 'warning',
+                                  });
+                                } finally {
+                                  setRemovingKey(null);
+                                  setConfirmRemoveKey(null);
+                                }
+                              }}
+                              className="px-2 py-0.5 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-[11px] font-medium text-white cursor-pointer disabled:opacity-50"
+                            >
+                              {dict.common.confirm}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
                 <div className="my-1 border-t border-[var(--border-subtle)]" />

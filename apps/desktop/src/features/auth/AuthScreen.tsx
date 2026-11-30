@@ -188,6 +188,7 @@ export function AuthScreen() {
   const appSettings = useSessionStore((s) => s.appSettings);
   const cancelAddingAccount = useSessionStore((s) => s.cancelAddingAccount);
   const switchAccount = useSessionStore((s) => s.switchAccount);
+  const removeAccount = useSessionStore((s) => s.removeAccount);
   const login = useSessionStore((s) => s.login);
   const register = useSessionStore((s) => s.register);
   const createLocalVault = useSessionStore((s) => s.createLocalVault);
@@ -326,6 +327,7 @@ export function AuthScreen() {
 
   // Recent profile delete confirm
   const [confirmRemoveProfileId, setConfirmRemoveProfileId] = useState<string | null>(null);
+  const [confirmRemoveCloudAccountId, setConfirmRemoveCloudAccountId] = useState<string | null>(null);
   const [biometricQuickBusyId, setBiometricQuickBusyId] = useState<string | null>(null);
 
   const nonLoopbackHttp = isNonLoopbackHttpUrl(serverUrl);
@@ -1358,22 +1360,59 @@ export function AuthScreen() {
                       {dict.auth.savedAccountsQuickSwitch}:
                     </span>
                     {savedAccounts.map((acc) => (
-                      <button
+                      <div
                         key={acc.id}
-                        type="button"
-                        onClick={async () => {
-                          setError(null);
-                          try {
-                            await switchAccount(acc.id);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--bg-sidebar)] hover:bg-[var(--bg-selected)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--accent-primary)] cursor-pointer truncate max-w-[210px]"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] max-w-full"
                       >
-                        <Cloud size={11} className="shrink-0" />
-                        <span className="truncate">{acc.email}</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setError(null);
+                            try {
+                              await switchAccount(acc.id);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer truncate max-w-[190px]"
+                        >
+                          <Cloud size={11} className="shrink-0" />
+                          <span className="truncate">{acc.email}</span>
+                        </button>
+                        {confirmRemoveCloudAccountId === acc.id ? (
+                          <div className="flex items-center gap-1 shrink-0 pl-1 border-l border-[var(--border-subtle)]">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveCloudAccountId(null)}
+                              className="px-1.5 py-0.5 rounded text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                            >
+                              {dict.common.cancel}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmRemoveCloudAccountId(null);
+                                void removeAccount(acc.id, true).catch((err) => {
+                                  setError(err instanceof Error ? err.message : String(err));
+                                });
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-[var(--status-danger)] text-white text-[10.5px] font-medium cursor-pointer"
+                            >
+                              {dict.common.remove}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveCloudAccountId(acc.id)}
+                            title={dict.settings.removeAccountBtn}
+                            aria-label={dict.settings.removeAccountBtn}
+                            className="p-0.5 rounded hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer shrink-0"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        )}
+                      </div>
                     ))}
                   </div>
                 )}

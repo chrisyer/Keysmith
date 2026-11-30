@@ -61,6 +61,7 @@ interface SessionStore extends SessionState {
   refreshSessionState: () => Promise<void>;
   lock: (reason?: string) => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
+  removeAccount: (accountId: string, clearLocalCache?: boolean) => Promise<void>;
   switchLocalVault: (vaultId: string) => Promise<void>;
   updateProfile: (displayName: string) => Promise<{ rpId: string; userId: string; name: string; displayName: string }>;
   updatePreferences: (patch: SessionPreferencesPatch) => Promise<void>;
@@ -448,6 +449,28 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       localProfiles,
       addingAccount: false,
     });
+  },
+
+  removeAccount: async (accountId, clearLocalCache = true) => {
+    const prevKey = sessionIdentityKey(get());
+    const isRemovingActive = !isLocalMode(get()) && get().accountId === accountId;
+    const nextState = await tauriClient.accountRemove(accountId, clearLocalCache);
+    const [accounts, localProfiles] = await Promise.all([
+      tauriClient.accountList().catch(() => [] as AccountSummary[]),
+      tauriClient.localVaultListProfiles().catch(() => [] as LocalVaultProfile[]),
+    ]);
+    if (isRemovingActive || prevKey !== sessionIdentityKey(nextState)) {
+      useUiStore.getState().resetVaultContext();
+      sanitizeUiForSessionMode(nextState);
+      set({
+        ...normalizeSessionPatch(nextState),
+        savedAccounts: accounts,
+        localProfiles,
+        addingAccount: false,
+      });
+    } else {
+      set({ savedAccounts: accounts, localProfiles });
+    }
   },
 
   switchLocalVault: async (vaultId) => {

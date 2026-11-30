@@ -54,7 +54,6 @@ import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
 import type {
-  AccountSummary,
   BrowserIntegrationStatus,
   ImportPreviewResult,
   ImportSummary,
@@ -114,6 +113,7 @@ export function SettingsModal() {
   const mode = useSessionStore((s) => s.mode);
   const local = useSessionStore((s) => s.local);
   const localProfiles = useSessionStore((s) => s.localProfiles);
+  const savedAccounts = useSessionStore((s) => s.savedAccounts);
   const localMode = isLocalMode(mode);
   const email = useSessionStore((s) => s.email);
   const displayName = useSessionStore((s) => s.displayName);
@@ -147,6 +147,8 @@ export function SettingsModal() {
   const updateProfile = useSessionStore((s) => s.updateProfile);
   const switchAccount = useSessionStore((s) => s.switchAccount);
   const switchLocalVault = useSessionStore((s) => s.switchLocalVault);
+  const removeAccount = useSessionStore((s) => s.removeAccount);
+  const refreshSavedAccounts = useSessionStore((s) => s.refreshSavedAccounts);
   const startAddingAccount = useSessionStore((s) => s.startAddingAccount);
   const logout = useSessionStore((s) => s.logout);
   const setLocalTarget = useSessionStore((s) => s.setLocalTarget);
@@ -183,8 +185,6 @@ export function SettingsModal() {
   const [showAdhocFallbackOption, setShowAdhocFallbackOption] = useState(false);
   const [profileNameDraft, setProfileNameDraft] = useState(displayName);
   const contentScrollRef = useRef<HTMLDivElement>(null);
-
-  const [accounts, setAccounts] = useState<AccountSummary[]>([]);
 
   // 'global' | ShortcutActionId | null
   const [recordingTarget, setRecordingTarget] = useState<'global' | ShortcutActionId | null>(null);
@@ -245,6 +245,8 @@ export function SettingsModal() {
   const [confirmRestoreSnapId, setConfirmRestoreSnapId] = useState<string | null>(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [confirmRemoveLocalId, setConfirmRemoveLocalId] = useState<string | null>(null);
+  const [confirmRemoveCloudId, setConfirmRemoveCloudId] = useState<string | null>(null);
+  const [removingCloudId, setRemovingCloudId] = useState<string | null>(null);
   const [emergencyBusy, setEmergencyBusy] = useState(false);
   const [twoFactorDeviceRemembered, setTwoFactorDeviceRemembered] = useState(false);
   const [forgetting2faDevice, setForgetting2faDevice] = useState(false);
@@ -262,6 +264,10 @@ export function SettingsModal() {
     setPinDraft('');
     setPinConfirmDraft('');
     setPinError(null);
+    setConfirmLogout(false);
+    setConfirmRemoveLocalId(null);
+    setConfirmRemoveCloudId(null);
+    setRemovingCloudId(null);
   }, [open, tab, mode, local?.vaultId, email, serverUrl]);
 
   useEffect(() => {
@@ -527,19 +533,8 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (!open || tab !== 'sync') return;
-    let active = true;
-    void tauriClient
-      .accountList()
-      .then((list) => {
-        if (active) setAccounts(list);
-      })
-      .catch(() => {
-        if (active) setAccounts([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [open, tab]);
+    void refreshSavedAccounts();
+  }, [open, tab, refreshSavedAccounts]);
 
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -874,6 +869,10 @@ export function SettingsModal() {
         }
         if (confirmRemoveLocalId !== null) {
           setConfirmRemoveLocalId(null);
+          return true;
+        }
+        if (confirmRemoveCloudId !== null) {
+          setConfirmRemoveCloudId(null);
           return true;
         }
         if (confirmLogout) {
@@ -3669,7 +3668,7 @@ export function SettingsModal() {
                 }
               };
 
-              const totalSwitcherCount = accounts.length + localProfiles.length;
+              const totalSwitcherCount = savedAccounts.length + localProfiles.length;
 
               return (
               <div className="flex flex-col gap-3.5 text-[13px]">
@@ -4371,47 +4370,108 @@ export function SettingsModal() {
                           </div>
                         );
                       })}
-                      {accounts.map((acct) => {
+                      {savedAccounts.map((acct) => {
                         const isActiveCloud = !localMode && acct.isActive;
+                        const isConfirming = confirmRemoveCloudId === acct.id;
+                        const isRemoving = removingCloudId === acct.id;
                         return (
                           <div
                             key={acct.id}
-                            className="px-3 py-2 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex items-center justify-between gap-2"
+                            className="px-3 py-2 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] flex flex-col gap-2"
                           >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <Cloud size={12} className="text-[var(--text-muted)] shrink-0" />
-                                <span className="font-medium text-[var(--text-primary)] truncate">
-                                  {acct.email}
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <Cloud size={12} className="text-[var(--text-muted)] shrink-0" />
+                                  <span className="font-medium text-[var(--text-primary)] truncate">
+                                    {acct.email}
+                                  </span>
+                                </div>
+                                <div className="text-xs text-[var(--text-muted)] truncate mt-0.5">
+                                  {acct.serverUrl}
+                                </div>
+                              </div>
+                              {isActiveCloud ? (
+                                <span className="px-2.5 py-0.5 rounded-full bg-[var(--bg-selected)] text-[var(--accent-primary)] text-xs font-medium shrink-0">
+                                  {dict.settings.currentActive}
                                 </span>
-                              </div>
-                              <div className="text-xs text-[var(--text-muted)] truncate mt-0.5">
-                                {acct.serverUrl}
-                              </div>
+                              ) : (
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      setSettingsOpen(false);
+                                      try {
+                                        await switchAccount(acct.id);
+                                      } catch (err) {
+                                        showToast({
+                                          label: acct.email,
+                                          text: err instanceof Error ? err.message : String(err),
+                                          kind: 'warning',
+                                        });
+                                      }
+                                    }}
+                                    className="px-3 py-1.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
+                                  >
+                                    {dict.settings.switchBtn}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title={dict.settings.removeAccountBtn}
+                                    aria-label={dict.settings.removeAccountBtn}
+                                    onClick={() =>
+                                      setConfirmRemoveCloudId((cur) => (cur === acct.id ? null : acct.id))
+                                    }
+                                    className="p-1.5 rounded-md border border-[var(--status-danger)]/35 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
+                              )}
                             </div>
-                            {isActiveCloud ? (
-                              <span className="px-2.5 py-0.5 rounded-full bg-[var(--bg-selected)] text-[var(--accent-primary)] text-xs font-medium shrink-0">
-                                {dict.settings.currentActive}
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  setSettingsOpen(false);
-                                  try {
-                                    await switchAccount(acct.id);
-                                  } catch (err) {
-                                    showToast({
-                                      label: acct.email,
-                                      text: err instanceof Error ? err.message : String(err),
-                                      kind: 'warning',
-                                    });
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
-                              >
-                                {dict.settings.switchBtn}
-                              </button>
+                            {isConfirming && (
+                              <div className="p-2 rounded-md bg-[var(--status-danger)]/8 border border-[var(--status-danger)]/25 flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs text-[var(--status-danger)] flex-1 min-w-[200px] leading-snug">
+                                  {fmt(dict.settings.removeAccountConfirm, { email: acct.email })}
+                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={isRemoving}
+                                    onClick={() => setConfirmRemoveCloudId(null)}
+                                    className="px-2.5 py-1 rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
+                                  >
+                                    {dict.common.cancel}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isRemoving}
+                                    onClick={async () => {
+                                      setRemovingCloudId(acct.id);
+                                      try {
+                                        await removeAccount(acct.id, true);
+                                        setConfirmRemoveCloudId(null);
+                                        showToast({
+                                          label: acct.email,
+                                          text: dict.settings.accountRemovedToast,
+                                          kind: 'info',
+                                        });
+                                      } catch (err) {
+                                        showToast({
+                                          label: acct.email,
+                                          text: err instanceof Error ? err.message : String(err),
+                                          kind: 'warning',
+                                        });
+                                      } finally {
+                                        setRemovingCloudId(null);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
+                                  >
+                                    {dict.common.confirm}
+                                  </button>
+                                </div>
+                              </div>
                             )}
                           </div>
                         );
@@ -4465,7 +4525,7 @@ export function SettingsModal() {
                             if (localMode && local) {
                               void removeLocalProfile(local.vaultId);
                             } else {
-                              void logout(false);
+                              void logout(true);
                             }
                           }}
                           className="px-3 py-1.5 rounded-lg bg-[var(--status-danger)] hover:opacity-90 text-xs font-medium text-white cursor-pointer shrink-0 whitespace-nowrap"

@@ -592,6 +592,10 @@ export const zhTW = {
     syncNowBtn: '立即同步',
     logoutRemoveBtn: '登出並移除此帳戶',
     confirmLogoutText: '確認登出並清除此帳戶的本機離線快取？',
+    removeAccountBtn: '移除帳戶',
+    removeAccountConfirm:
+      '將「{email}」從此裝置移除並清除本機離線快取？雲端伺服器上的資料不會被刪除。',
+    accountRemovedToast: '已從此裝置移除此帳戶',
     addAccountBtn: '新增帳戶',
     importTitle: '匯入資料',
     exportTitle: '匯出資料',

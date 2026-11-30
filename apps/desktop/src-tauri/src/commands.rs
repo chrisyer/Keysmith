@@ -866,6 +866,33 @@ pub async fn account_switch(
     Ok(session)
 }
 
+#[tauri::command]
+pub async fn account_remove(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    clear_local_cache: Option<bool>,
+) -> Result<SessionState, CoreError> {
+    let before = state.core.session_get_state();
+    let removing_active =
+        before.mode == AccountMode::Cloud && before.account_id == account_id.trim();
+    if removing_active {
+        crate::ipc_socket::clear_ssh_approval_cache();
+        destroy_floating_windows_and_wipe(&app);
+    }
+    let core = Arc::clone(&state.core);
+    let clear_cache = clear_local_cache.unwrap_or(true);
+    let session = run_blocking(move || core.account_remove(&account_id, clear_cache)).await??;
+    if removing_active {
+        emit_session_state(&app, &session, "account_remove");
+        let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+        apply_window_preferences(&app, &session);
+        let _ = update_global_shortcut(&app, &session.quick_access_shortcut);
+        poke_signalr(&state);
+    }
+    Ok(session)
+}
+
 // --- Session ---
 
 #[tauri::command]
@@ -3049,11 +3076,28 @@ pub async fn local_vault_remove_profile(
     state: State<'_, AppState>,
     vault_id: String,
 ) -> Result<(), CoreError> {
+    let before = state.core.session_get_state();
+    let normalized_id = vault_id.trim().to_ascii_lowercase();
+    let removing_active = before.mode == AccountMode::Local
+        && before
+            .local
+            .as_ref()
+            .map(|l| l.vault_id.eq_ignore_ascii_case(&normalized_id))
+            .unwrap_or(false);
+    if removing_active {
+        crate::ipc_socket::clear_ssh_approval_cache();
+        destroy_floating_windows_and_wipe(&app);
+    }
     let core = Arc::clone(&state.core);
     run_blocking(move || core.local_vault_remove_profile(&vault_id)).await??;
-    let next_state = state.core.session_get_state();
-    emit_session_state(&app, &next_state, "local_remove_profile");
-    let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+    if removing_active {
+        let next_state = state.core.session_get_state();
+        emit_session_state(&app, &next_state, "local_remove_profile");
+        let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());
+        apply_window_preferences(&app, &next_state);
+        let _ = update_global_shortcut(&app, &next_state.quick_access_shortcut);
+        poke_signalr(&state);
+    }
     Ok(())
 }
 

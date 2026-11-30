@@ -279,4 +279,38 @@ describe('Local Vault client, error codes, and store mode isolation', () => {
 
     await useSessionStore.getState().removeLocalProfile(localId);
   });
+
+  it('removes cloud accounts safely in both local mode and active cloud mode', async () => {
+    const created = await useSessionStore.getState().createLocalVault({
+      targetPath: '/tmp/remove-cloud-test.keysmith',
+      name: 'Remove Cloud Test Vault',
+      masterPassword: 'CorrectHorseBatteryStaple!',
+      kdfIterations: 4,
+      kdfMemoryMib: 64,
+      kdfParallelism: 4,
+    });
+    const localId = created.local!.vaultId;
+    const beforeAccounts = await tauriClient.accountList();
+    expect(beforeAccounts.length).toBeGreaterThan(0);
+    const cloudId = beforeAccounts[0]!.id;
+
+    // Removing a saved cloud account while in Local Vault mode preserves the active local session
+    await useSessionStore.getState().removeAccount(cloudId, true);
+    expect(useSessionStore.getState().mode).toBe('local');
+    expect(useSessionStore.getState().status).toBe('Unlocked');
+    expect(useSessionStore.getState().local?.vaultId).toBe(localId);
+    expect(useSessionStore.getState().savedAccounts.some((a) => a.id === cloudId)).toBe(false);
+
+    // Switch back to the cloud account and unlock, then remove the active cloud account -> Unauthenticated
+    await useSessionStore.getState().switchAccount(cloudId);
+    await useSessionStore.getState().unlockWithPassword('CorrectHorseBatteryStaple!');
+    expect(useSessionStore.getState().mode).toBe('cloud');
+    expect(useSessionStore.getState().status).toBe('Unlocked');
+
+    await useSessionStore.getState().removeAccount(cloudId, true);
+    expect(useSessionStore.getState().status).toBe('Unauthenticated');
+    expect(useSessionStore.getState().savedAccounts).toEqual([]);
+
+    await useSessionStore.getState().removeLocalProfile(localId);
+  });
 });

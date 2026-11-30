@@ -1208,6 +1208,7 @@ pub fn run() {
             commands::auth_logout,
             commands::account_list,
             commands::account_switch,
+            commands::account_remove,
             commands::session_get_state,
             commands::session_update_preferences,
             commands::session_unlock_password,

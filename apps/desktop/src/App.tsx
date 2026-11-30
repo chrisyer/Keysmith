@@ -162,6 +162,7 @@ function MainWorkspaceApp() {
     const unsubState = tauriClient.onEvent('session:state_changed', ({ status, reason }) => {
       if (
         reason === 'account_switch' ||
+        reason === 'account_remove' ||
         reason === 'local_switch' ||
         reason === 'local_remove_profile' ||
         reason === 'logout'

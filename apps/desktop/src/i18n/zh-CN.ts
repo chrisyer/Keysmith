@@ -592,6 +592,10 @@ export const zhCN = {
     syncNowBtn: '立即同步',
     logoutRemoveBtn: '退出并移除当前账户',
     confirmLogoutText: '确认退出并清除此账户的本地离线缓存？',
+    removeAccountBtn: '移除账户',
+    removeAccountConfirm:
+      '将「{email}」从此设备移除并清除本地离线缓存？云端服务器上的数据不会被删除。',
+    accountRemovedToast: '已从此设备移除该账户',
     addAccountBtn: '添加账户',
     importTitle: '导入',
     exportTitle: '导出',

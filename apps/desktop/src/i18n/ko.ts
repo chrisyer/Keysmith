@@ -592,6 +592,10 @@ export const ko = {
     syncNowBtn: '지금 동기화',
     logoutRemoveBtn: '로그아웃 및 계정 삭제',
     confirmLogoutText: '로그아웃하고 이 계정의 로컬 캐시 데이터를 삭제할까요?',
+    removeAccountBtn: '계정 삭제',
+    removeAccountConfirm:
+      '"{email}" 계정을 이 기기에서 제거하고 로컬 오프라인 캐시를 삭제할까요? 서버의 클라우드 데이터는 삭제되지 않습니다.',
+    accountRemovedToast: '이 기기에서 계정을 제거했습니다',
     addAccountBtn: '계정 추가',
     importTitle: '가져오기',
     exportTitle: '내보내기',

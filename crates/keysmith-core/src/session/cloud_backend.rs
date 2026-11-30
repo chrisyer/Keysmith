@@ -1236,6 +1236,56 @@ impl CloudBackend {
         self.storage.delete_two_factor_token(&server_url, &email)
     }
 
+    fn purge_cloud_account_storage(
+        &self,
+        id: &str,
+        server_url: &str,
+        email: &str,
+        clear_local_cache: bool,
+    ) -> Result<(), CoreError> {
+        let _ = self.biometric.delete_unlock_key(id);
+        let _ = self
+            .storage
+            .delete_app_setting(&format!("server_revision:{id}"));
+        let _ = self
+            .storage
+            .delete_app_setting(&format!("allow_insecure_http:{id}"));
+        if clear_local_cache {
+            let _ = self.storage.delete_two_factor_token(server_url, email);
+        }
+        self.storage.clear_account_data(id, clear_local_cache)?;
+        if let Ok(mut guard) = self.write_state() {
+            guard.ephemeral_pins.remove(&format!("cloud:{id}"));
+            guard.refresh_pin_status(&self.storage);
+        }
+        Ok(())
+    }
+
+    fn activate_next_cloud_account_or_clear_mode(&self) -> Result<(), CoreError> {
+        // If another account remains saved locally, switch to it in Locked state
+        if let Some(next_acc) = self.storage.load_primary_account()? {
+            let next_active = self.storage.set_active_account(&next_acc.id)?;
+            let _ = self.storage.set_app_setting("last_active_mode", "cloud");
+            self.sync_insecure_origin_policy(&next_active.id, &next_active.server_url);
+            let pending = self.storage.count_pending_dirty(&next_active.id)?;
+            let next_rev = self
+                .storage
+                .get_all_app_settings()
+                .ok()
+                .and_then(|m| m.get(&format!("server_revision:{}", next_active.id)).cloned())
+                .filter(|s| !s.trim().is_empty());
+            let mut guard = self.write_state()?;
+            guard.sync_status.last_sync_at = next_active.last_sync_at.clone().unwrap_or_default();
+            guard.sync_status.pending_count = pending;
+            guard.last_server_revision = next_rev;
+            guard.account = Some(next_active);
+            guard.refresh_pin_status(&self.storage);
+        } else {
+            let _ = self.storage.delete_app_setting("last_active_mode");
+        }
+        Ok(())
+    }
+
     pub async fn auth_logout(&self, clear_local_cache: bool) -> Result<(), CoreError> {
         self.require_cloud()?;
         let account_info = {
@@ -1261,41 +1311,10 @@ impl CloudBackend {
         };
 
         if let Some((id, server_url, email)) = account_info {
-            let _ = self.biometric.delete_unlock_key(&id);
-            let _ = self
-                .storage
-                .delete_app_setting(&format!("server_revision:{id}"));
-            let _ = self
-                .storage
-                .delete_app_setting(&format!("allow_insecure_http:{id}"));
-            if clear_local_cache {
-                let _ = self.storage.delete_two_factor_token(&server_url, &email);
-            }
-            self.storage.clear_account_data(&id, clear_local_cache)?;
-            if let Ok(mut guard) = self.write_state() {
-                guard.ephemeral_pins.remove(&format!("cloud:{id}"));
-                guard.refresh_pin_status(&self.storage);
-            }
+            self.purge_cloud_account_storage(&id, &server_url, &email, clear_local_cache)?;
         }
 
-        // If another account remains saved locally, switch to it in Locked state
-        if let Some(next_acc) = self.storage.load_primary_account()? {
-            let next_active = self.storage.set_active_account(&next_acc.id)?;
-            self.sync_insecure_origin_policy(&next_active.id, &next_active.server_url);
-            let pending = self.storage.count_pending_dirty(&next_active.id)?;
-            let next_rev = self
-                .storage
-                .get_all_app_settings()
-                .ok()
-                .and_then(|m| m.get(&format!("server_revision:{}", next_active.id)).cloned())
-                .filter(|s| !s.trim().is_empty());
-            let mut guard = self.write_state()?;
-            guard.sync_status.last_sync_at = next_active.last_sync_at.clone().unwrap_or_default();
-            guard.sync_status.pending_count = pending;
-            guard.last_server_revision = next_rev;
-            guard.account = Some(next_active);
-            guard.refresh_pin_status(&self.storage);
-        }
+        self.activate_next_cloud_account_or_clear_mode()?;
         Ok(())
     }
 
@@ -1362,6 +1381,63 @@ impl CloudBackend {
         };
         guard.refresh_pin_status(&self.storage);
         Ok(build_session_state(&guard, self.biometric.is_available()))
+    }
+
+    pub fn account_remove(
+        &self,
+        account_id: &str,
+        clear_local_cache: bool,
+    ) -> Result<SessionState, CoreError> {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation("accountId 不能为空".to_string()));
+        }
+        let target = self
+            .storage
+            .load_account_by_id(trimmed)?
+            .ok_or_else(|| CoreError::NotFound("目标账户不存在".to_string()))?;
+
+        let is_active_cloud = {
+            let mut guard = self.write_state()?;
+            let active = guard.mode == AccountMode::Cloud
+                && guard.account.as_ref().map(|a| a.id.as_str()) == Some(target.id.as_str());
+            if active {
+                guard.unlocked = None;
+                guard.account = None;
+                guard.local_info = None;
+                guard.mode = AccountMode::Cloud;
+                guard.last_server_revision = None;
+                guard.sync_status = SyncStatus {
+                    state: SyncStateKind::Idle,
+                    pending_count: 0,
+                    last_sync_at: String::new(),
+                    message: None,
+                    signalr_connected: false,
+                };
+            }
+            active
+        };
+
+        self.purge_cloud_account_storage(
+            &target.id,
+            &target.server_url,
+            &target.email,
+            clear_local_cache,
+        )?;
+
+        if is_active_cloud {
+            self.activate_next_cloud_account_or_clear_mode()?;
+        }
+
+        let guard = self.read_state()?;
+        if guard.mode == AccountMode::Local {
+            Ok(super::local_backend::build_local_session_state(
+                &guard,
+                self.biometric.is_available(),
+            ))
+        } else {
+            Ok(build_session_state(&guard, self.biometric.is_available()))
+        }
     }
 
     // --- Session & Lock State Machine ---
