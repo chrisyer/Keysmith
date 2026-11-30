@@ -4890,7 +4890,7 @@ async fn official_bitwarden_headers_new_device_otp_and_captcha_flow() {
             let first_line = head.lines().next().unwrap_or("");
             let lower_head = head.to_ascii_lowercase();
             let has_bw_headers = lower_head.contains("bitwarden-client-name: desktop")
-                && lower_head.contains("bitwarden-client-version: 2026.11.0")
+                && lower_head.contains("bitwarden-client-version: 2026.11.1")
                 && lower_head.contains("device-type:");
 
             let (status, resp_body) = if first_line.starts_with("POST /identity/accounts/prelogin") {

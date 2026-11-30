@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use reqwest::{multipart, redirect::Policy, Client, StatusCode};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -42,24 +41,50 @@ pub struct ServerConfigDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreloginKdfSettingsDto {
+    #[serde(alias = "KdfType")]
+    pub kdf_type: u8,
+    #[serde(alias = "Iterations")]
+    pub iterations: u32,
+    #[serde(default, alias = "Memory")]
+    pub memory: Option<u32>,
+    #[serde(default, alias = "Parallelism")]
+    pub parallelism: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreloginResponse {
-    #[serde(alias = "Kdf")]
-    pub kdf: u8,
-    #[serde(alias = "KdfIterations")]
-    pub kdf_iterations: u32,
+    #[serde(default, alias = "Kdf")]
+    pub kdf: Option<u8>,
+    #[serde(default, alias = "KdfIterations")]
+    pub kdf_iterations: Option<u32>,
     #[serde(default, alias = "KdfMemory")]
     pub kdf_memory: Option<u32>,
     #[serde(default, alias = "KdfParallelism")]
     pub kdf_parallelism: Option<u32>,
+    #[serde(default, alias = "KdfSettings")]
+    pub kdf_settings: Option<PreloginKdfSettingsDto>,
+    #[serde(default, alias = "Salt")]
+    pub salt: Option<String>,
 }
 
 impl From<PreloginResponse> for KdfConfig {
     fn from(r: PreloginResponse) -> Self {
-        Self {
-            kdf: r.kdf,
-            kdf_iterations: r.kdf_iterations,
-            kdf_memory: r.kdf_memory,
-            kdf_parallelism: r.kdf_parallelism,
+        if let Some(settings) = r.kdf_settings {
+            Self {
+                kdf: settings.kdf_type,
+                kdf_iterations: settings.iterations,
+                kdf_memory: settings.memory.or(r.kdf_memory),
+                kdf_parallelism: settings.parallelism.or(r.kdf_parallelism),
+            }
+        } else {
+            Self {
+                kdf: r.kdf.unwrap_or(0),
+                kdf_iterations: r.kdf_iterations.unwrap_or(0),
+                kdf_memory: r.kdf_memory,
+                kdf_parallelism: r.kdf_parallelism,
+            }
         }
     }
 }
@@ -969,7 +994,7 @@ fn classify_official_bitwarden_cloud(parsed: &url::Url) -> Option<ServerRegion> 
 }
 
 const BITWARDEN_CLIENT_NAME: &str = "desktop";
-const BITWARDEN_CLIENT_VERSION: &str = "2026.11.0";
+const BITWARDEN_CLIENT_VERSION: &str = "2026.11.1";
 
 fn bitwarden_desktop_device_type() -> &'static str {
     #[cfg(target_os = "macos")]
@@ -983,6 +1008,33 @@ fn bitwarden_desktop_device_type() -> &'static str {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         "8"
+    }
+}
+
+fn bitwarden_desktop_user_agent() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        concat!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Keysmith/",
+            env!("CARGO_PKG_VERSION"),
+            " Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        concat!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Keysmith/",
+            env!("CARGO_PKG_VERSION"),
+            " Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        concat!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Keysmith/",
+            env!("CARGO_PKG_VERSION"),
+            " Chrome/131.0.0.0 Safari/537.36"
+        )
     }
 }
 
@@ -1133,7 +1185,7 @@ impl VaultwardenClient {
 
     pub fn new() -> Self {
         let http = Client::builder()
-            .user_agent(concat!("Keysmith/", env!("CARGO_PKG_VERSION"), " (Tauri)"))
+            .user_agent(bitwarden_desktop_user_agent())
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -1437,7 +1489,8 @@ impl VaultwardenClient {
         let email = normalize_email(email);
         let resp = Self::with_bw_headers(
             self.http
-                .post(format!("{}/accounts/prelogin", ep.identity_url)),
+                .post(format!("{}/accounts/prelogin", ep.identity_url))
+                .header("Accept", "application/json"),
         )
         .json(&serde_json::json!({ "email": email }))
         .send()
@@ -1487,7 +1540,6 @@ impl VaultwardenClient {
     ) -> Result<TokenResponse, CoreError> {
         let ep = Self::resolve_endpoints_with_policy(server_url, allow_insecure_http)?;
         let normalized = normalize_email(email);
-        let auth_email = URL_SAFE_NO_PAD.encode(normalized.as_bytes());
 
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "password".to_string()),
@@ -1519,7 +1571,7 @@ impl VaultwardenClient {
         let resp = Self::with_bw_headers(
             self.http
                 .post(format!("{}/connect/token", ep.identity_url))
-                .header("Auth-Email", auth_email)
+                .header("Accept", "application/json")
                 .form(&form),
         )
         .send()
@@ -1700,6 +1752,7 @@ impl VaultwardenClient {
         let resp = Self::with_bw_headers(
             self.http
                 .post(format!("{}/connect/token", ep.identity_url))
+                .header("Accept", "application/json")
                 .form(&form),
         )
         .send()
@@ -2797,5 +2850,183 @@ mod tests {
             parsed.resolved_protected_key().as_deref(),
             Some("2.fallbackKey==|mac==")
         );
+    }
+
+    #[test]
+    fn prelogin_response_parses_flat_dual_and_kdf_settings_only_payloads() {
+        let flat: PreloginResponse = serde_json::from_value(serde_json::json!({
+            "kdf": 0,
+            "kdfIterations": 1_000_000,
+            "kdfMemory": null,
+            "kdfParallelism": null
+        }))
+        .unwrap();
+        let flat_cfg: KdfConfig = flat.into();
+        assert_eq!(flat_cfg.kdf, 0);
+        assert_eq!(flat_cfg.kdf_iterations, 1_000_000);
+        assert_eq!(flat_cfg.kdf_memory, None);
+        assert_eq!(flat_cfg.kdf_parallelism, None);
+        assert!(flat_cfg.validate().is_ok());
+
+        let dual: PreloginResponse = serde_json::from_value(serde_json::json!({
+            "kdf": 0,
+            "kdfIterations": 600_000,
+            "kdfMemory": null,
+            "kdfParallelism": null,
+            "kdfSettings": {
+                "kdfType": 0,
+                "iterations": 1_000_000,
+                "memory": null,
+                "parallelism": null
+            },
+            "salt": "user@example.com"
+        }))
+        .unwrap();
+        assert_eq!(dual.salt.as_deref(), Some("user@example.com"));
+        let dual_cfg: KdfConfig = dual.into();
+        assert_eq!(dual_cfg.kdf, 0);
+        assert_eq!(dual_cfg.kdf_iterations, 1_000_000);
+        assert!(dual_cfg.validate().is_ok());
+
+        let settings_only_camel: PreloginResponse = serde_json::from_value(serde_json::json!({
+            "kdfSettings": {
+                "kdfType": 1,
+                "iterations": 3,
+                "memory": 64,
+                "parallelism": 4
+            },
+            "salt": "user@example.com"
+        }))
+        .unwrap();
+        let camel_cfg: KdfConfig = settings_only_camel.into();
+        assert_eq!(camel_cfg.kdf, 1);
+        assert_eq!(camel_cfg.kdf_iterations, 3);
+        assert_eq!(camel_cfg.kdf_memory, Some(64));
+        assert_eq!(camel_cfg.kdf_parallelism, Some(4));
+        assert!(camel_cfg.validate().is_ok());
+
+        let settings_only_pascal: PreloginResponse = serde_json::from_value(serde_json::json!({
+            "KdfSettings": {
+                "KdfType": 1,
+                "Iterations": 6,
+                "Memory": 32,
+                "Parallelism": 4
+            },
+            "Salt": "user@example.com"
+        }))
+        .unwrap();
+        assert_eq!(settings_only_pascal.salt.as_deref(), Some("user@example.com"));
+        let pascal_cfg: KdfConfig = settings_only_pascal.into();
+        assert_eq!(pascal_cfg.kdf, 1);
+        assert_eq!(pascal_cfg.kdf_iterations, 6);
+        assert_eq!(pascal_cfg.kdf_memory, Some(32));
+        assert_eq!(pascal_cfg.kdf_parallelism, Some(4));
+        assert!(pascal_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn bitwarden_desktop_user_agent_matches_webview_shape() {
+        let ua = bitwarden_desktop_user_agent();
+        assert!(ua.contains("Mozilla/5.0"));
+        assert!(ua.contains("Keysmith/"));
+        assert!(ua.contains("Chrome/"));
+    }
+
+    #[tokio::test]
+    async fn prelogin_and_login_send_expected_headers_without_auth_email() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "unexpected EOF before HTTP headers");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len: usize = headers_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+
+                let body_resp = if headers_str.starts_with("POST /identity/accounts/prelogin ") {
+                    r#"{"kdf":0,"kdfIterations":1000000,"kdfMemory":null,"kdfParallelism":null,"kdfSettings":{"kdfType":0,"iterations":1000000,"memory":null,"parallelism":null},"salt":"user@example.com"}"#
+                } else if headers_str.starts_with("POST /identity/connect/token ") {
+                    r#"{"access_token":"tok-abc","expires_in":3600,"token_type":"Bearer"}"#
+                } else {
+                    panic!("unexpected request: {headers_str}");
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_resp.len(),
+                    body_resp
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                captured.push(headers_str);
+            }
+            captured
+        });
+
+        let client = VaultwardenClient::new();
+        let cfg = client
+            .prelogin_with_policy(&base_url, "user@example.com", false)
+            .await
+            .unwrap();
+        assert_eq!(cfg.kdf_iterations, 1_000_000);
+
+        let tok = client
+            .login_password_with_policy(&base_url, "user@example.com", "hash==", "dev-id-1", None, false)
+            .await
+            .unwrap();
+        assert_eq!(tok.access_token, "tok-abc");
+
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 2);
+
+        let prelogin_hdrs = captured[0].to_ascii_lowercase();
+        assert!(prelogin_hdrs.contains("accept: application/json\r\n"));
+        assert!(prelogin_hdrs.contains("bitwarden-client-name: desktop\r\n"));
+        assert!(prelogin_hdrs.contains(&format!(
+            "bitwarden-client-version: {}\r\n",
+            BITWARDEN_CLIENT_VERSION
+        )));
+        assert!(prelogin_hdrs.contains(&format!(
+            "device-type: {}\r\n",
+            bitwarden_desktop_device_type()
+        )));
+        assert!(prelogin_hdrs.contains(&format!(
+            "user-agent: {}\r\n",
+            bitwarden_desktop_user_agent().to_ascii_lowercase()
+        )));
+
+        let token_hdrs = captured[1].to_ascii_lowercase();
+        assert!(token_hdrs.contains("accept: application/json\r\n"));
+        assert!(!token_hdrs.contains("auth-email:"));
     }
 }
