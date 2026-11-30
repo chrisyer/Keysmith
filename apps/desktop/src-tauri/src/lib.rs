@@ -989,6 +989,10 @@ fn spawn_auto_sync_loop(
     });
 }
 
+fn load_tauri_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default()
@@ -1331,8 +1335,26 @@ pub fn run() {
             commands::save_export_file,
             commands::save_export_file_to_downloads,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building Keysmith Tauri application");
+        .build(load_tauri_context())
+        .unwrap_or_else(|err| {
+            let msg = format!("error while building Keysmith Tauri application: {err}");
+            if let Some(dir) = crate::ipc_socket::resolve_app_data_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let log_path = dir.join("startup-error.log");
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let line = format!("[unix:{ts}] {msg}\n");
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+            }
+            eprintln!("{msg}");
+            panic!("{msg}");
+        });
 
     app.run(|app_handle, event| {
         match event {
@@ -1382,4 +1404,25 @@ pub fn run() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn updater_plugin_config_deserializes_from_tauri_context() {
+        let ctx = super::load_tauri_context();
+        let updater_cfg = ctx
+            .config()
+            .plugins
+            .0
+            .get("updater")
+            .expect("plugins.updater must exist in tauri.conf.json");
+        let parsed: serde_json::Result<tauri_plugin_updater::Config> =
+            serde_json::from_value(updater_cfg.clone());
+        assert!(
+            parsed.is_ok(),
+            "plugins.updater failed to deserialize: {:?}",
+            parsed.err()
+        );
+    }
 }
