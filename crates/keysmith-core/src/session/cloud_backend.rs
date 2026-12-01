@@ -17,8 +17,9 @@ use crate::crypto::{
     stretch_master_key, unprotect_user_symmetric_key, KdfConfig, UserSymmetricKey,
 };
 use crate::domain::codec::{
-    cipher_to_item, collection_to_vault, decode_send_dto, draft_to_cipher, encode_send_payload,
-    encode_vault_meta, encode_vault_name, folder_to_vault, new_uuid,
+    cipher_to_item, collection_to_vault, decode_send_dto, draft_to_cipher,
+    draft_to_keysmith_envelope_cipher, encode_send_payload, encode_vault_meta, encode_vault_name,
+    folder_to_vault, new_uuid,
 };
 use crate::domain::{
     format_size_bytes, AccountMode, AccountProfileResponse, AccountSummary, AppSettings,
@@ -2390,6 +2391,202 @@ impl CloudBackend {
         }
     }
 
+    fn server_stripped_ssh_key(
+        local: &CipherDto,
+        remote: &CipherDto,
+        usk: &UserSymmetricKey,
+    ) -> bool {
+        if local.cipher_type != 5 {
+            return false;
+        }
+        let has_non_empty = |s: Option<&str>| {
+            s.and_then(|enc| {
+                if enc.trim().is_empty() {
+                    None
+                } else {
+                    usk.decrypt_string(enc).ok()
+                }
+            })
+            .is_some_and(|plain| !plain.trim().is_empty())
+        };
+        let local_had_material = local
+            .ssh_key
+            .as_ref()
+            .is_some_and(|s| has_non_empty(s.private_key.as_deref()) || has_non_empty(s.public_key.as_deref()));
+        if !local_had_material {
+            return false;
+        }
+        let remote_has_material = remote
+            .ssh_key
+            .as_ref()
+            .is_some_and(|s| has_non_empty(s.private_key.as_deref()) || has_non_empty(s.public_key.as_deref()));
+        !remote_has_material
+    }
+
+    fn is_unsupported_cipher_type_err(err: &CoreError) -> bool {
+        let lower = err.to_string().to_ascii_lowercase();
+        !lower.contains("(401")
+            && !lower.contains("(403")
+            && !lower.contains("(404")
+            && (lower.contains("(400")
+                || lower.contains("(422")
+                || lower.contains("invalid cipher type")
+                || lower.contains("unsupported cipher"))
+    }
+
+    fn item_detail_to_draft(item: &ItemDetail) -> ItemDraft {
+        ItemDraft {
+            id: Some(item.id.clone()),
+            vault_id: item.vault_id.clone(),
+            title: item.title.clone(),
+            favorite: item.favorite,
+            category: item.payload.category,
+            subtitle: item.payload.subtitle.clone(),
+            icon: item.payload.icon.clone(),
+            tags: item.payload.tags.clone(),
+            urls: item.payload.urls.clone(),
+            sections: item.payload.sections.clone(),
+            passkeys: item.payload.passkeys.clone(),
+            notes: item.payload.notes.clone(),
+            password_history: item.payload.password_history.clone(),
+            watchtower: item.payload.watchtower,
+            archived: item.payload.archived,
+            reprompt: item.payload.reprompt,
+            sso_provider: item.payload.sso_provider.clone(),
+            linked_item_ids: item.payload.linked_item_ids.clone(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_remote_mutation_with_ssh_fallback(
+        &self,
+        account: &mut StoredAccount,
+        draft: &ItemDraft,
+        prev_item: Option<&ItemDetail>,
+        local_cipher: CipherDto,
+        local_item: ItemDetail,
+        remote_result: Result<CipherDto, CoreError>,
+        usk: &UserSymmetricKey,
+        encrypted_for: &str,
+        is_create: bool,
+    ) -> Result<(CipherDto, ItemDetail, Option<&'static str>, bool), CoreError> {
+        let default_dirty = if is_create { "create" } else { "update" };
+        match remote_result {
+            Ok(mut remote) => {
+                Self::preserve_local_fido2_if_stripped(&local_cipher, &mut remote);
+                if Self::server_stripped_ssh_key(&local_cipher, &remote, usk) {
+                    eprintln!(
+                        "[keysmith] warning: remote server stripped sshKey on cipher_type=5 ({}); falling back to Keysmith v1 envelope",
+                        remote.id
+                    );
+                    let (env_cipher, env_item) = draft_to_keysmith_envelope_cipher(
+                        &remote.id,
+                        draft,
+                        Some(&remote),
+                        prev_item,
+                        usk,
+                    )?;
+                    let client = self.client.clone();
+                    let server_url = account.server_url.clone();
+                    let remote_id = remote.id.clone();
+                    let env_clone = env_cipher.clone();
+                    let enc_for_owned = encrypted_for.to_string();
+                    match self
+                        .with_fresh_token(account, move |tok| {
+                            let client = client.clone();
+                            let server_url = server_url.clone();
+                            let remote_id = remote_id.clone();
+                            let env_cipher = env_clone.clone();
+                            let enc_for = enc_for_owned.clone();
+                            async move {
+                                client
+                                    .update_cipher(&server_url, &tok, &remote_id, &env_cipher, &enc_for)
+                                    .await
+                            }
+                        })
+                        .await
+                    {
+                        Ok(updated_remote) => {
+                            let item = cipher_to_item(&updated_remote, usk).unwrap_or(env_item);
+                            return Ok((updated_remote, item, None, true));
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[keysmith] warning: sshKey fallback update failed, keeping local envelope pending sync: {err}"
+                            );
+                            return Ok((env_cipher, env_item, Some("update"), false));
+                        }
+                    }
+                }
+                let mut item = local_item;
+                match cipher_to_item(&remote, usk) {
+                    Ok(decoded) => item = decoded,
+                    Err(_) => item.id = remote.id.clone(),
+                }
+                Ok((remote, item, None, true))
+            }
+            Err(err)
+                if local_cipher.cipher_type == 5 && Self::is_unsupported_cipher_type_err(&err) =>
+            {
+                eprintln!(
+                    "[keysmith] warning: remote rejected cipher_type=5 ({err}); retrying with Keysmith v1 envelope"
+                );
+                let prev_c = if is_create { None } else { Some(&local_cipher) };
+                let (env_cipher, env_item) = draft_to_keysmith_envelope_cipher(
+                    &local_cipher.id,
+                    draft,
+                    prev_c,
+                    prev_item,
+                    usk,
+                )?;
+                let client = self.client.clone();
+                let server_url = account.server_url.clone();
+                let env_clone = env_cipher.clone();
+                let enc_for_owned = encrypted_for.to_string();
+                let target_id = env_cipher.id.clone();
+                let retry_res = self
+                    .with_fresh_token(account, move |tok| {
+                        let client = client.clone();
+                        let server_url = server_url.clone();
+                        let env_cipher = env_clone.clone();
+                        let target_id = target_id.clone();
+                        let enc_for = enc_for_owned.clone();
+                        async move {
+                            if is_create {
+                                client
+                                    .create_cipher(&server_url, &tok, &env_cipher, &enc_for)
+                                    .await
+                            } else {
+                                client
+                                    .update_cipher(&server_url, &tok, &target_id, &env_cipher, &enc_for)
+                                    .await
+                            }
+                        }
+                    })
+                    .await;
+                match retry_res {
+                    Ok(updated_remote) => {
+                        let item = cipher_to_item(&updated_remote, usk).unwrap_or(env_item);
+                        Ok((updated_remote, item, None, true))
+                    }
+                    Err(e2) => {
+                        eprintln!(
+                            "[keysmith] warning: Keysmith v1 envelope fallback failed, queued offline {default_dirty}: {e2}"
+                        );
+                        Ok((env_cipher, env_item, Some(default_dirty), false))
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[keysmith] remote {}_cipher failed, queued offline {default_dirty}: {err}",
+                    if is_create { "create" } else { "update" }
+                );
+                Ok((local_cipher, local_item, Some(default_dirty), false))
+            }
+        }
+    }
+
     pub async fn item_create(&self, draft: ItemDraft) -> Result<ItemDetail, CoreError> {
         let local_id = new_uuid();
         let (mut account, mut cipher, mut item, usk) = {
@@ -2415,7 +2612,7 @@ impl CloudBackend {
             let server_url = account.server_url.clone();
             let cipher_clone = cipher.clone();
             let encrypted_for = account.id.clone();
-            match self
+            let res = self
                 .with_fresh_token(&mut account, move |tok| {
                     let client = client.clone();
                     let server_url = server_url.clone();
@@ -2427,24 +2624,25 @@ impl CloudBackend {
                             .await
                     }
                 })
-                .await
-            {
-                Ok(mut remote) => {
-                    Self::preserve_local_fido2_if_stripped(&cipher, &mut remote);
-                    cipher = remote;
-                    match cipher_to_item(&cipher, &usk) {
-                        Ok(decoded) => item = decoded,
-                        Err(_) => item.id = cipher.id.clone(),
-                    }
-                    dirty_op = None;
-                    synced_remotely = true;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[keysmith] remote create_cipher failed, queued offline create: {err}"
-                    );
-                }
-            }
+                .await;
+            let encrypted_for = account.id.clone();
+            let (next_c, next_it, next_dirty, next_synced) = self
+                .resolve_remote_mutation_with_ssh_fallback(
+                    &mut account,
+                    &draft,
+                    None,
+                    cipher,
+                    item,
+                    res,
+                    &usk,
+                    &encrypted_for,
+                    true,
+                )
+                .await?;
+            cipher = next_c;
+            item = next_it;
+            dirty_op = next_dirty;
+            synced_remotely = next_synced;
         }
 
         self.storage.upsert_cipher(&account.id, &cipher, dirty_op)?;
@@ -2465,7 +2663,7 @@ impl CloudBackend {
     }
 
     pub async fn item_update(&self, id: &str, draft: ItemDraft) -> Result<ItemDetail, CoreError> {
-        let (mut account, mut cipher, mut item, was_offline_create, prev_revision_date, eff_usk) = {
+        let (mut account, mut cipher, mut item, prev_item, was_offline_create, prev_revision_date, eff_usk) = {
             let guard = self.read_state()?;
             guard.require_cloud()?;
             let acc = guard
@@ -2481,14 +2679,15 @@ impl CloudBackend {
                 .working
                 .items
                 .get(id)
-                .ok_or_else(|| CoreError::NotFound("条目不存在".to_string()))?;
+                .ok_or_else(|| CoreError::NotFound("条目不存在".to_string()))?
+                .clone();
             let prev_cipher = cloud.ciphers.get(id);
             let prev_rev = prev_cipher.and_then(|c| c.revision_date.clone());
             let eff_usk = prev_cipher
                 .and_then(|c| c.organization_id.as_ref())
                 .and_then(|oid| cloud.org_keys.get(oid))
                 .unwrap_or(&cloud.usk);
-            let (c, it) = draft_to_cipher(id, &draft, prev_cipher, Some(prev_item), eff_usk)?;
+            let (c, it) = draft_to_cipher(id, &draft, prev_cipher, Some(&prev_item), eff_usk)?;
 
             let pending_create = self
                 .storage
@@ -2499,7 +2698,7 @@ impl CloudBackend {
                 .as_deref()
                 == Some("create");
 
-            (acc, c, it, pending_create, prev_rev, eff_usk.clone())
+            (acc, c, it, prev_item, pending_create, prev_rev, eff_usk.clone())
         };
 
         let mut dirty_op = Some(if was_offline_create { "create" } else { "update" });
@@ -2530,22 +2729,24 @@ impl CloudBackend {
                     }
                 })
                 .await;
-            match res {
-                Ok(mut remote) => {
-                    Self::preserve_local_fido2_if_stripped(&cipher, &mut remote);
-                    cipher = remote;
-                    if let Ok(decoded) = cipher_to_item(&cipher, &eff_usk) {
-                        item = decoded;
-                    }
-                    dirty_op = None;
-                    synced_remotely = true;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[keysmith] remote update_cipher failed, queued offline update: {err}"
-                    );
-                }
-            }
+            let encrypted_for = account.id.clone();
+            let (next_c, next_it, next_dirty, next_synced) = self
+                .resolve_remote_mutation_with_ssh_fallback(
+                    &mut account,
+                    &draft,
+                    Some(&prev_item),
+                    cipher,
+                    item,
+                    res,
+                    &eff_usk,
+                    &encrypted_for,
+                    was_offline_create,
+                )
+                .await?;
+            cipher = next_c;
+            item = next_it;
+            dirty_op = next_dirty;
+            synced_remotely = next_synced;
         }
 
         // Preserve base server revision_date when queuing an offline update so sync_now detects true conflicts accurately
@@ -3177,6 +3378,61 @@ impl CloudBackend {
         Ok(())
     }
 
+    async fn ensure_remote_ssh_or_envelope(
+        &self,
+        account: &mut StoredAccount,
+        local_dto: &CipherDto,
+        remote: CipherDto,
+        encrypted_for: &str,
+    ) -> Result<CipherDto, CoreError> {
+        let usk_opt = self.read_state().ok().and_then(|g| {
+            let unlocked = g.unlocked.as_ref()?;
+            let cloud = unlocked.backend.cloud().ok()?;
+            Some(
+                local_dto
+                    .organization_id
+                    .as_ref()
+                    .and_then(|oid| cloud.org_keys.get(oid))
+                    .unwrap_or(&cloud.usk)
+                    .clone(),
+            )
+        });
+        let Some(usk) = usk_opt else {
+            return Ok(remote);
+        };
+        if !Self::server_stripped_ssh_key(local_dto, &remote, &usk) {
+            return Ok(remote);
+        }
+        eprintln!(
+            "[keysmith sync] remote stripped sshKey on cipher_type=5 ({}); falling back to Keysmith v1 envelope",
+            remote.id
+        );
+        let decoded = cipher_to_item(local_dto, &usk)?;
+        let draft = Self::item_detail_to_draft(&decoded);
+        let (env_cipher, _) =
+            draft_to_keysmith_envelope_cipher(&remote.id, &draft, Some(&remote), Some(&decoded), &usk)?;
+        let client = self.client.clone();
+        let server_url = account.server_url.clone();
+        let remote_id = remote.id.clone();
+        let env_clone = env_cipher.clone();
+        let enc_for_owned = encrypted_for.to_string();
+        let updated_remote = self
+            .with_fresh_token(account, move |tok| {
+                let client = client.clone();
+                let server_url = server_url.clone();
+                let remote_id = remote_id.clone();
+                let env_cipher = env_clone.clone();
+                let enc_for = enc_for_owned.clone();
+                async move {
+                    client
+                        .update_cipher(&server_url, &tok, &remote_id, &env_cipher, &enc_for)
+                        .await
+                }
+            })
+            .await?;
+        Ok(updated_remote)
+    }
+
     async fn push_recreate_cipher(
         &self,
         account: &mut StoredAccount,
@@ -3188,7 +3444,7 @@ impl CloudBackend {
         let server_url = account.server_url.clone();
         let dto_clone = dto.clone();
         let encrypted_for_owned = encrypted_for.to_string();
-        let mut remote = self
+        let remote_res = self
             .with_fresh_token(account, move |tok| {
                 let client = client.clone();
                 let server_url = server_url.clone();
@@ -3200,8 +3456,46 @@ impl CloudBackend {
                         .await
                 }
             })
-            .await?;
+            .await;
+
+        let mut remote = match remote_res {
+            Ok(r) => r,
+            Err(e) if dto.cipher_type == 5 && Self::is_unsupported_cipher_type_err(&e) => {
+                let usk_opt = self.read_state().ok().and_then(|g| {
+                    g.unlocked
+                        .as_ref()
+                        .and_then(|u| u.backend.cloud().ok())
+                        .map(|c| c.usk.clone())
+                });
+                let Some(usk) = usk_opt else {
+                    return Err(e);
+                };
+                let decoded = cipher_to_item(dto, &usk)?;
+                let draft = Self::item_detail_to_draft(&decoded);
+                let (env_cipher, _) =
+                    draft_to_keysmith_envelope_cipher(&dto.id, &draft, None, Some(&decoded), &usk)?;
+                let client = self.client.clone();
+                let server_url = account.server_url.clone();
+                let enc_for_owned = encrypted_for.to_string();
+                self.with_fresh_token(account, move |tok| {
+                    let client = client.clone();
+                    let server_url = server_url.clone();
+                    let env_cipher = env_cipher.clone();
+                    let enc_for = enc_for_owned.clone();
+                    async move {
+                        client
+                            .create_cipher(&server_url, &tok, &env_cipher, &enc_for)
+                            .await
+                    }
+                })
+                .await?
+            }
+            Err(e) => return Err(e),
+        };
         Self::preserve_local_fido2_if_stripped(dto, &mut remote);
+        let remote = self
+            .ensure_remote_ssh_or_envelope(account, dto, remote, encrypted_for)
+            .await?;
         self.storage.delete_cipher_row(old_id)?;
         self.storage.upsert_cipher(&account.id, &remote, None)?;
         Ok(())
@@ -3614,8 +3908,23 @@ impl CloudBackend {
                         {
                             Ok(mut remote) => {
                                 Self::preserve_local_fido2_if_stripped(&dto, &mut remote);
-                                self.storage.upsert_cipher(&account.id, &remote, None)?;
-                                actually_pushed = true;
+                                match self
+                                    .ensure_remote_ssh_or_envelope(
+                                        account,
+                                        &dto,
+                                        remote,
+                                        &encrypted_for,
+                                    )
+                                    .await
+                                {
+                                    Ok(final_remote) => {
+                                        self.storage.upsert_cipher(&account.id, &final_remote, None)?;
+                                        actually_pushed = true;
+                                    }
+                                    Err(e2) => {
+                                        push_errors.push(format!("SSH 密钥回退同步失败: {e2}"));
+                                    }
+                                }
                             }
                             Err(e) if crate::protocol::is_not_found_or_missing_cipher_err(&e) => {
                                 match self

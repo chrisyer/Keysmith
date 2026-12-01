@@ -167,3 +167,12 @@ pub fn ssh_fingerprint_from_public(public_key_openssh: &str) -> Option<String> {
     let pk = ssh_key::PublicKey::from_openssh(public_key_openssh.trim()).ok()?;
     Some(pk.fingerprint(HashAlg::Sha256).to_string())
 }
+
+/// Derive OpenSSH public key string and SHA-256 fingerprint from an unencrypted OpenSSH private key.
+pub fn ssh_public_from_private(private_key_openssh: &str) -> Option<(String, String)> {
+    let pk = PrivateKey::from_openssh(private_key_openssh.trim()).ok()?;
+    let pub_key = pk.public_key();
+    let pub_str = pub_key.to_openssh().ok()?;
+    let fp = pub_key.fingerprint(HashAlg::Sha256).to_string();
+    Some((pub_str, fp))
+}

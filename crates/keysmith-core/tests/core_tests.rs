@@ -5818,6 +5818,82 @@ fn native_ssh_key_cipher_type_5_codec_and_bitwarden_json_roundtrip() {
     let reimported = parse_import_payload("bitwarden_json", &content, false).unwrap();
     assert_eq!(reimported.items.len(), 1);
     assert_eq!(reimported.items[0].1.category, ItemCategory::SshKey);
+
+    // 4. Native SSH create with passphrase + omitted public key/fingerprint still emits non-null
+    //    sshKey fields and decodes passphrase back into sections[0] (not "自定义字段")
+    let kp_only_priv = ssh_generate_ed25519(Some("auto-derived@host")).unwrap();
+    let priv_only_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        category: ItemCategory::SshKey,
+        title: "Auto Derived SSH".to_string(),
+        sections: vec![ItemSection {
+            id: "sec-1".to_string(),
+            title: String::new(),
+            fields: vec![
+                ItemField {
+                    id: "f-pub".to_string(),
+                    label: "公钥".to_string(),
+                    field_type: FieldType::SshPublicKey,
+                    value: String::new(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: None,
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-priv".to_string(),
+                    label: "私钥".to_string(),
+                    field_type: FieldType::SshPrivateKey,
+                    value: kp_only_priv.private_key_openssh.clone(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: None,
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-pass".to_string(),
+                    label: "密钥口令".to_string(),
+                    field_type: FieldType::Password,
+                    value: "ssh-pass-secret".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-fp".to_string(),
+                    label: "指纹".to_string(),
+                    field_type: FieldType::Text,
+                    value: String::new(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: None,
+                    linked_id: None,
+                },
+            ],
+        }],
+        ..Default::default()
+    };
+    let (derived_cipher, derived_item) =
+        draft_to_cipher("cipher-ssh-privonly", &priv_only_draft, None, None, &usk).unwrap();
+    let derived_ssh = derived_cipher.ssh_key.as_ref().unwrap();
+    assert!(derived_ssh.private_key.is_some());
+    assert!(derived_ssh.public_key.is_some());
+    assert!(derived_ssh.key_fingerprint.is_some());
+    assert_eq!(derived_item.payload.sections.len(), 1);
+    assert!(derived_item.payload.sections[0].title.is_empty());
+    assert!(derived_item.payload.sections[0]
+        .fields
+        .iter()
+        .any(|f| f.field_type == FieldType::SshPublicKey && f.value == kp_only_priv.public_key));
+    assert!(derived_item.payload.sections[0]
+        .fields
+        .iter()
+        .any(|f| f.field_type == FieldType::SshPrivateKey && f.value == kp_only_priv.private_key_openssh));
+    assert!(derived_item.payload.sections[0]
+        .fields
+        .iter()
+        .any(|f| f.field_type == FieldType::Password && f.value == "ssh-pass-secret"));
 }
 
 #[tokio::test]
@@ -6253,4 +6329,279 @@ async fn cli_session_key_export_and_unlock_across_fresh_app_core() {
         .is_err());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn cloud_ssh_key_create_falls_back_when_server_strips_ssh_key_or_rejects_type_5() {
+    use keysmith_core::ssh::ssh_generate_ed25519;
+
+    #[derive(Clone, Copy)]
+    enum ServerBehavior {
+        StripSshKeyOnType5,
+        RejectType5With400,
+    }
+
+    async fn run_case(behavior: ServerBehavior) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let kdf = KdfConfig {
+            kdf: 0,
+            kdf_iterations: 5_000,
+            kdf_memory: None,
+            kdf_parallelism: None,
+        };
+        let mk = derive_master_key("SshFallback#2026", "ssh@example.com", &kdf).unwrap();
+        let smk = stretch_master_key(&mk).unwrap();
+        let usk = UserSymmetricKey::generate();
+        let protected_key = protect_user_symmetric_key(&usk, &smk).unwrap();
+        let (_, enc_priv) = keysmith_core::crypto::generate_rsa_keypair(&usk).unwrap();
+        let srv_protected = protected_key.clone();
+        let srv_priv = enc_priv.clone();
+
+        let stored_remote_ciphers: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let stored_clone = Arc::clone(&stored_remote_ciphers);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos + 4]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("Content-Length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let split_at = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..split_at]).to_string();
+                let body = String::from_utf8_lossy(&buf[split_at..]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+
+                let (status, resp_body) = if first_line.starts_with("POST /api/ciphers") {
+                    let mut req_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let req_type = req_val.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+                    match (behavior, req_type) {
+                        (ServerBehavior::StripSshKeyOnType5, 5) => {
+                            // Simulate Vaultwarden < 1.33 discarding `sshKey` and returning `sshKey: null`
+                            let stripped = serde_json::json!({
+                                "id": "remote-ssh-stripped-1",
+                                "type": 5,
+                                "name": req_val.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                                "notes": req_val.get("notes").cloned().unwrap_or(serde_json::Value::Null),
+                                "favorite": false,
+                                "fields": req_val.get("fields").cloned().unwrap_or_else(|| serde_json::json!([])),
+                                "sshKey": serde_json::Value::Null,
+                                "revisionDate": "2026-12-01T10:00:00.000Z"
+                            });
+                            *stored_clone.lock().unwrap() = vec![stripped.clone()];
+                            ("200 OK", stripped.to_string())
+                        }
+                        (ServerBehavior::RejectType5With400, 5) => (
+                            "400 Bad Request",
+                            serde_json::json!({ "message": "Invalid cipher type" }).to_string(),
+                        ),
+                        _ => {
+                            req_val["id"] = serde_json::json!("remote-ssh-envelope-1");
+                            req_val["revisionDate"] = serde_json::json!("2026-12-01T10:00:01.000Z");
+                            *stored_clone.lock().unwrap() = vec![req_val.clone()];
+                            ("200 OK", req_val.to_string())
+                        }
+                    }
+                } else if first_line.starts_with("PUT /api/ciphers/") {
+                    let mut req_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let id_part = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .trim_start_matches("/api/ciphers/");
+                    req_val["id"] = serde_json::json!(id_part);
+                    req_val["revisionDate"] = serde_json::json!("2026-12-01T10:00:02.000Z");
+                    *stored_clone.lock().unwrap() = vec![req_val.clone()];
+                    ("200 OK", req_val.to_string())
+                } else if first_line.starts_with("GET /api/sync") {
+                    let ciphers = stored_clone.lock().unwrap().clone();
+                    let payload = serde_json::json!({
+                        "profile": {
+                            "id": "acc-ssh-fallback",
+                            "email": "ssh@example.com",
+                            "name": "SSH User",
+                            "key": srv_protected,
+                            "privateKey": srv_priv
+                        },
+                        "folders": [],
+                        "collections": [],
+                        "ciphers": ciphers,
+                    });
+                    ("200 OK", payload.to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let storage = Storage::open_in_memory().unwrap();
+        let mut acc = make_test_account(
+            "acc-ssh-fallback",
+            "ssh@example.com",
+            &base_url,
+            &kdf,
+            protected_key,
+        );
+        acc.encrypted_private_key = Some(enc_priv);
+        acc.access_token = Some("tok-ssh".to_string());
+        acc.refresh_token = Some("ref-ssh".to_string());
+        storage.upsert_account(&acc).unwrap();
+        storage
+            .set_app_setting("allow_insecure_http:acc-ssh-fallback", "true")
+            .unwrap();
+
+        let core = AppCore::with_storage(
+            storage,
+            Arc::new(MockBiometricStore::default()),
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+        core.session_unlock_password("SshFallback#2026")
+            .await
+            .unwrap();
+
+        let kp = ssh_generate_ed25519(Some("prod@server")).unwrap();
+        let created = core
+            .item_create(ItemDraft {
+                vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+                category: ItemCategory::SshKey,
+                title: "Prod Server SSH".to_string(),
+                sections: vec![ItemSection {
+                    id: "sec-1".to_string(),
+                    title: String::new(),
+                    fields: vec![
+                        ItemField {
+                            id: "f-pub".to_string(),
+                            label: "公钥".to_string(),
+                            field_type: FieldType::SshPublicKey,
+                            value: kp.public_key.clone(),
+                            sensitive: false,
+                            copyable: true,
+                            purpose: None,
+                            linked_id: None,
+                        },
+                        ItemField {
+                            id: "f-priv".to_string(),
+                            label: "私钥".to_string(),
+                            field_type: FieldType::SshPrivateKey,
+                            value: kp.private_key_openssh.clone(),
+                            sensitive: true,
+                            copyable: true,
+                            purpose: None,
+                            linked_id: None,
+                        },
+                        ItemField {
+                            id: "f-pass".to_string(),
+                            label: "密钥口令".to_string(),
+                            field_type: FieldType::Password,
+                            value: "ssh-pass-2026".to_string(),
+                            sensitive: true,
+                            copyable: true,
+                            purpose: Some(FieldPurpose::Password),
+                            linked_id: None,
+                        },
+                        ItemField {
+                            id: "f-fp".to_string(),
+                            label: "指纹".to_string(),
+                            field_type: FieldType::Text,
+                            value: kp.fingerprint_sha256.clone(),
+                            sensitive: false,
+                            copyable: true,
+                            purpose: None,
+                            linked_id: None,
+                        },
+                    ],
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let verify_ssh_item = |it: &keysmith_core::domain::ItemDetail| {
+            assert_eq!(it.payload.category, ItemCategory::SshKey);
+            let all_f: Vec<&ItemField> = it
+                .payload
+                .sections
+                .iter()
+                .flat_map(|s| s.fields.iter())
+                .collect();
+            assert_eq!(
+                all_f
+                    .iter()
+                    .find(|f| f.field_type == FieldType::SshPublicKey)
+                    .map(|f| f.value.as_str()),
+                Some(kp.public_key.as_str())
+            );
+            assert_eq!(
+                all_f
+                    .iter()
+                    .find(|f| f.field_type == FieldType::SshPrivateKey)
+                    .map(|f| f.value.as_str()),
+                Some(kp.private_key_openssh.as_str())
+            );
+            assert_eq!(
+                all_f
+                    .iter()
+                    .find(|f| f.field_type == FieldType::Password)
+                    .map(|f| f.value.as_str()),
+                Some("ssh-pass-2026")
+            );
+            assert_eq!(
+                all_f
+                    .iter()
+                    .find(|f| f.value.starts_with("SHA256:"))
+                    .map(|f| f.value.as_str()),
+                Some(kp.fingerprint_sha256.as_str())
+            );
+        };
+
+        verify_ssh_item(&created);
+
+        // Full server sync must preserve all SSH key fields (server received Keysmith v1 envelope)
+        core.sync_now().await.unwrap();
+        let synced = core.item_get(&created.id).unwrap().unwrap();
+        verify_ssh_item(&synced);
+
+        server_task.abort();
+    }
+
+    run_case(ServerBehavior::StripSshKeyOnType5).await;
+    run_case(ServerBehavior::RejectType5With400).await;
 }

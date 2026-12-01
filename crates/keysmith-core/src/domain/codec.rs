@@ -320,6 +320,78 @@ fn is_multiline_label(label: &str) -> bool {
     )
 }
 
+fn is_ssh_passphrase_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "密钥口令"
+            | "金鑰密碼"
+            | "短语密码"
+            | "密码"
+            | "passphrase"
+            | "key passphrase"
+            | "ssh passphrase"
+            | "パスフレーズ"
+            | "암호문"
+            | "phrase secrète"
+            | "frase de paso"
+    )
+}
+
+fn encode_native_ssh_key_dto(
+    all_fields: &[&ItemField],
+    consumed: &mut [bool],
+    usk: &UserSymmetricKey,
+) -> Result<CipherSshKeyDto, CoreError> {
+    let priv_key = take_native_field(all_fields, consumed, |f| {
+        f.field_type == FieldType::SshPrivateKey
+    })
+    .map(|f| f.value.as_str())
+    .unwrap_or("");
+    let raw_pub_key = take_native_field(all_fields, consumed, |f| {
+        f.field_type == FieldType::SshPublicKey
+    })
+    .map(|f| f.value.as_str())
+    .unwrap_or("");
+    let fp_field = take_native_field(all_fields, consumed, |f| {
+        f.id.starts_with("f-ssh-fp-")
+            || f.label == "指纹"
+            || f.label == "指紋"
+            || f.label.to_ascii_lowercase().contains("fingerprint")
+    })
+    .map(|f| f.value.trim().to_string())
+    .unwrap_or_default();
+
+    let (derived_pub, derived_fp) =
+        if raw_pub_key.trim().is_empty() && !priv_key.trim().is_empty() {
+            crate::ssh::ssh_public_from_private(priv_key)
+                .map(|(p, f)| (Some(p), Some(f)))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+
+    let effective_pub = derived_pub.as_deref().unwrap_or(raw_pub_key);
+    let computed_fp = if !fp_field.is_empty() {
+        fp_field
+    } else if let Some(fp) = derived_fp {
+        fp
+    } else if !effective_pub.trim().is_empty() {
+        crate::ssh::ssh_fingerprint_from_public(effective_pub).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // Always emit non-null encrypted strings for all three `sshKey` fields because Bitwarden /
+    // Vaultwarden servers discard or reject `sshKey` payloads containing null members.
+    Ok(CipherSshKeyDto {
+        private_key: Some(usk.encrypt_string(priv_key)?),
+        public_key: Some(usk.encrypt_string(effective_pub)?),
+        key_fingerprint: Some(usk.encrypt_string(&computed_fp)?),
+        extra: Default::default(),
+    })
+}
+
 fn take_native_field<'a>(
     all_fields: &[&'a ItemField],
     consumed: &mut [bool],
@@ -900,14 +972,18 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                 _ => {
                     let sensitive = cf.field_type == 1;
                     let is_recovery = is_recovery_codes_label(&effective_label);
-                    let is_multiline = value.contains('\n')
-                        || value.contains('\r')
-                        || is_recovery
-                        || is_multiline_label(&effective_label);
+                    let is_ssh_pass = cipher.cipher_type == 5 && is_ssh_passphrase_label(&effective_label);
+                    let is_multiline = !is_ssh_pass
+                        && (value.contains('\n')
+                            || value.contains('\r')
+                            || is_recovery
+                            || is_multiline_label(&effective_label));
                     ItemField {
                         id: format!("f-bw-{}-{idx}", cipher.id),
                         label: effective_label,
-                        field_type: if is_multiline {
+                        field_type: if is_ssh_pass {
+                            FieldType::Password
+                        } else if is_multiline {
                             FieldType::Multiline
                         } else if sensitive {
                             FieldType::Password
@@ -915,10 +991,12 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                             FieldType::Text
                         },
                         value,
-                        sensitive,
+                        sensitive: sensitive || is_ssh_pass,
                         copyable: true,
                         purpose: if is_recovery {
                             Some(FieldPurpose::RecoveryCodes)
+                        } else if is_ssh_pass {
+                            Some(FieldPurpose::Password)
                         } else {
                             None
                         },
@@ -927,7 +1005,11 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
                 }
             };
             let is_recovery = item_field.purpose == Some(FieldPurpose::RecoveryCodes);
-            if is_recovery && sections.first().is_some_and(|s| s.title.is_empty()) {
+            let is_ssh_pass =
+                cipher.cipher_type == 5 && item_field.purpose == Some(FieldPurpose::Password);
+            if (is_recovery || is_ssh_pass)
+                && sections.first().is_some_and(|s| s.title.is_empty())
+            {
                 sections[0].fields.push(item_field);
             } else {
                 custom.push(item_field);
@@ -1068,14 +1150,22 @@ fn build_fido2_credentials_dto(
     Ok(synced_fido2)
 }
 
-/// Encode an `ItemDraft` into a `CipherDto` for local storage and Vaultwarden upload.
-pub fn draft_to_cipher(
+struct PreparedItemContext {
+    title: String,
+    now: String,
+    created_at: String,
+    folder_id: Option<String>,
+    clean_sso: Option<String>,
+    clean_linked: Vec<String>,
+    payload: ItemPayload,
+    item: ItemDetail,
+}
+
+fn prepare_item_context(
     id: &str,
     draft: &ItemDraft,
-    prev_cipher: Option<&CipherDto>,
     prev_item: Option<&ItemDetail>,
-    usk: &UserSymmetricKey,
-) -> Result<(CipherDto, ItemDetail), CoreError> {
+) -> PreparedItemContext {
     let now = Utc::now().to_rfc3339();
     let title = if draft.title.trim().is_empty() {
         "未命名条目".to_string()
@@ -1157,7 +1247,7 @@ pub fn draft_to_cipher(
         sections: draft.sections.clone(),
         passkeys: draft.passkeys.clone(),
         notes: draft.notes.clone(),
-        password_history: next_history.clone(),
+        password_history: next_history,
         watchtower: draft.watchtower,
         archived: draft.archived,
         reprompt: draft.reprompt,
@@ -1181,6 +1271,106 @@ pub fn draft_to_cipher(
         deleted_at: prev_item.and_then(|p| p.deleted_at.clone()),
         payload: payload.clone(),
     };
+
+    PreparedItemContext {
+        title,
+        now,
+        created_at,
+        folder_id,
+        clean_sso,
+        clean_linked,
+        payload,
+        item,
+    }
+}
+
+fn encode_keysmith_envelope_from_context(
+    id: &str,
+    draft: &ItemDraft,
+    prev_cipher: Option<&CipherDto>,
+    usk: &UserSymmetricKey,
+    ctx: PreparedItemContext,
+) -> Result<(CipherDto, ItemDetail), CoreError> {
+    let payload_json = serde_json::to_string(&ctx.payload)
+        .map_err(|e| CoreError::Internal(format!("序列化 ItemPayload 失败: {e}")))?;
+
+    let bw_type = target_bw_cipher_type(draft.category);
+    let mut cipher = prev_cipher.cloned().unwrap_or_else(|| CipherDto {
+        id: id.to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        cipher_type: bw_type,
+        name: None,
+        notes: None,
+        favorite: false,
+        login: None,
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: None,
+        fields: Vec::new(),
+        password_history: Vec::new(),
+        attachments: Vec::new(),
+        reprompt: Some(0),
+        revision_date: None,
+        creation_date: Some(ctx.created_at),
+        deleted_date: None,
+        extra: Default::default(),
+    });
+
+    cipher.id = id.to_string();
+    cipher.folder_id = ctx.folder_id;
+    cipher.cipher_type = bw_type;
+    cipher.favorite = draft.favorite;
+    cipher.reprompt = Some(if draft.reprompt { 1 } else { 0 });
+    cipher.name = Some(usk.encrypt_string(&ctx.title)?);
+    cipher.notes = Some(usk.encrypt_string(&payload_json)?);
+    if bw_type == 4 {
+        cipher.secure_note = None;
+        cipher.identity = Some(CipherIdentityDto::default());
+    } else {
+        cipher.secure_note = Some(CipherSecureNoteDto { note_type: 0 });
+        cipher.identity = None;
+    }
+    cipher.login = None;
+    cipher.card = None;
+    cipher.ssh_key = None;
+    cipher.fields.clear();
+    cipher.revision_date = Some(ctx.now);
+
+    Ok((cipher, ctx.item))
+}
+
+/// Encode an `ItemDraft` unconditionally into a Keysmith Schema v1 envelope cipher (`type = 2` / `4`).
+/// Used as a compatibility fallback when a remote Bitwarden/Vaultwarden server rejects or strips native `sshKey`.
+pub fn draft_to_keysmith_envelope_cipher(
+    id: &str,
+    draft: &ItemDraft,
+    prev_cipher: Option<&CipherDto>,
+    prev_item: Option<&ItemDetail>,
+    usk: &UserSymmetricKey,
+) -> Result<(CipherDto, ItemDetail), CoreError> {
+    let ctx = prepare_item_context(id, draft, prev_item);
+    encode_keysmith_envelope_from_context(id, draft, prev_cipher, usk, ctx)
+}
+
+/// Encode an `ItemDraft` into a `CipherDto` for local storage and Vaultwarden upload.
+pub fn draft_to_cipher(
+    id: &str,
+    draft: &ItemDraft,
+    prev_cipher: Option<&CipherDto>,
+    prev_item: Option<&ItemDetail>,
+    usk: &UserSymmetricKey,
+) -> Result<(CipherDto, ItemDetail), CoreError> {
+    let ctx = prepare_item_context(id, draft, prev_item);
+    let now = ctx.now.clone();
+    let created_at = ctx.created_at.clone();
+    let folder_id = ctx.folder_id.clone();
+    let clean_sso = ctx.clean_sso.clone();
+    let clean_linked = ctx.clean_linked.clone();
+    let title = ctx.title.clone();
+    let next_history = ctx.payload.password_history.clone();
 
     // Preserve native Bitwarden cipher structure when updating an existing non-Keysmith cipher
     // (unless Keysmith-only metadata like `archived` is toggled, or keep native if unchanged)
@@ -1393,33 +1583,7 @@ pub fn draft_to_cipher(
                     next.identity = Some(identity);
                 }
                 5 => {
-                    let mut ssh = next.ssh_key.take().unwrap_or_default();
-                    let priv_key = take_native_field(&all_fields, &mut consumed, |f| {
-                        f.field_type == FieldType::SshPrivateKey
-                    })
-                    .map(|f| f.value.as_str())
-                    .unwrap_or("");
-                    let pub_key = take_native_field(&all_fields, &mut consumed, |f| {
-                        f.field_type == FieldType::SshPublicKey
-                    })
-                    .map(|f| f.value.as_str())
-                    .unwrap_or("");
-                    let fp_field = take_native_field(&all_fields, &mut consumed, |f| {
-                        f.id.starts_with("f-ssh-fp-")
-                            || f.label == "指纹"
-                            || f.label.to_ascii_lowercase().contains("fingerprint")
-                    })
-                    .map(|f| f.value.trim().to_string())
-                    .unwrap_or_default();
-                    let computed_fp = if fp_field.is_empty() && !pub_key.trim().is_empty() {
-                        crate::ssh::ssh_fingerprint_from_public(pub_key).unwrap_or_default()
-                    } else {
-                        fp_field
-                    };
-                    ssh.private_key = enc_opt(usk, priv_key)?;
-                    ssh.public_key = enc_opt(usk, pub_key)?;
-                    ssh.key_fingerprint = enc_opt(usk, &computed_fp)?;
-                    next.ssh_key = Some(ssh);
+                    next.ssh_key = Some(encode_native_ssh_key_dto(&all_fields, &mut consumed, usk)?);
                 }
                 _ => {}
             }
@@ -1546,28 +1710,7 @@ pub fn draft_to_cipher(
             .flat_map(|s| s.fields.iter())
             .collect();
         let mut consumed = vec![false; all_fields.len()];
-        let priv_key = take_native_field(&all_fields, &mut consumed, |f| {
-            f.field_type == FieldType::SshPrivateKey
-        })
-        .map(|f| f.value.as_str())
-        .unwrap_or("");
-        let pub_key = take_native_field(&all_fields, &mut consumed, |f| {
-            f.field_type == FieldType::SshPublicKey
-        })
-        .map(|f| f.value.as_str())
-        .unwrap_or("");
-        let fp_field = take_native_field(&all_fields, &mut consumed, |f| {
-            f.id.starts_with("f-ssh-fp-")
-                || f.label == "指纹"
-                || f.label.to_ascii_lowercase().contains("fingerprint")
-        })
-        .map(|f| f.value.trim().to_string())
-        .unwrap_or_default();
-        let computed_fp = if fp_field.is_empty() && !pub_key.trim().is_empty() {
-            crate::ssh::ssh_fingerprint_from_public(pub_key).unwrap_or_default()
-        } else {
-            fp_field
-        };
+        let ssh_key = encode_native_ssh_key_dto(&all_fields, &mut consumed, usk)?;
         let meta_fields = collect_unconsumed_native_fields(
             &all_fields,
             &consumed,
@@ -1588,12 +1731,7 @@ pub fn draft_to_cipher(
             secure_note: None,
             card: None,
             identity: None,
-            ssh_key: Some(CipherSshKeyDto {
-                private_key: enc_opt(usk, priv_key)?,
-                public_key: enc_opt(usk, pub_key)?,
-                key_fingerprint: enc_opt(usk, &computed_fp)?,
-                extra: Default::default(),
-            }),
+            ssh_key: Some(ssh_key),
             fields: meta_fields,
             password_history: Vec::new(),
             attachments: Vec::new(),
@@ -1607,55 +1745,7 @@ pub fn draft_to_cipher(
         return Ok((cipher, canonical_item));
     }
 
-    // Keysmith Schema v1 envelope
-    let payload_json = serde_json::to_string(&payload)
-        .map_err(|e| CoreError::Internal(format!("序列化 ItemPayload 失败: {e}")))?;
-
-    let bw_type = target_bw_cipher_type(draft.category);
-    let mut cipher = prev_cipher.cloned().unwrap_or_else(|| CipherDto {
-        id: id.to_string(),
-        organization_id: None,
-        folder_id: None,
-        collection_ids: Vec::new(),
-        cipher_type: bw_type,
-        name: None,
-        notes: None,
-        favorite: false,
-        login: None,
-        secure_note: None,
-        card: None,
-        identity: None,
-        ssh_key: None,
-        fields: Vec::new(),
-        password_history: Vec::new(),
-        attachments: Vec::new(),
-        reprompt: Some(0),
-        revision_date: None,
-        creation_date: Some(created_at.clone()),
-        deleted_date: None,
-        extra: Default::default(),
-    });
-
-    cipher.id = id.to_string();
-    cipher.folder_id = folder_id;
-    cipher.cipher_type = bw_type;
-    cipher.favorite = draft.favorite;
-    cipher.reprompt = Some(if draft.reprompt { 1 } else { 0 });
-    cipher.name = Some(usk.encrypt_string(&title)?);
-    cipher.notes = Some(usk.encrypt_string(&payload_json)?);
-    if bw_type == 4 {
-        cipher.secure_note = None;
-        cipher.identity = Some(CipherIdentityDto::default());
-    } else {
-        cipher.secure_note = Some(CipherSecureNoteDto { note_type: 0 });
-        cipher.identity = None;
-    }
-    cipher.login = None;
-    cipher.card = None;
-    cipher.ssh_key = None;
-    cipher.revision_date = Some(now);
-
-    Ok((cipher, item))
+    encode_keysmith_envelope_from_context(id, draft, prev_cipher, usk, ctx)
 }
 
 pub fn new_uuid() -> String {
