@@ -81,7 +81,7 @@ export function AboutContent({ autoCheckUpdate = false }: AboutContentProps) {
     }
   }, [autoCheckUpdate, handleCheckUpdate]);
 
-  const versionText = updateInfo ? `v${updateInfo.currentVersion}` : 'v0.2.0-alpha.9';
+  const versionText = updateInfo ? `v${updateInfo.currentVersion}` : 'v0.2.0-alpha.10';
 
   return (
     <div className="flex flex-col gap-4 text-[13px]">
