@@ -71,7 +71,17 @@ jobs:
         run: |
           cd apps/desktop
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            npx tauri build --target "${{ matrix.target }}" --bundles app --config '{"bundle":{"createUpdaterArtifacts":true}}'
+            trap 'rm -f src-tauri/tauri.ci-updater.conf.json' EXIT
+            node -e '
+              const fs = require("fs");
+              const cfg = { bundle: { createUpdaterArtifacts: true } };
+              const pubkey = (process.env.KEYSMITH_UPDATER_PUBKEY || "").trim();
+              if (pubkey) {
+                cfg.plugins = { updater: { pubkey } };
+              }
+              fs.writeFileSync("src-tauri/tauri.ci-updater.conf.json", JSON.stringify(cfg));
+            '
+            npx tauri build --target "${{ matrix.target }}" --bundles app --config src-tauri/tauri.ci-updater.conf.json
           else
             npx tauri build --target "${{ matrix.target }}" --bundles app
           fi
@@ -176,7 +186,17 @@ jobs:
           VERSION="${{ steps.meta.outputs.version }}"
           EXTRA_ARGS=()
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            EXTRA_ARGS=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+            trap 'rm -f src-tauri/tauri.ci-updater.conf.json' EXIT
+            node -e '
+              const fs = require("fs");
+              const cfg = { bundle: { createUpdaterArtifacts: true } };
+              const pubkey = (process.env.KEYSMITH_UPDATER_PUBKEY || "").trim();
+              if (pubkey) {
+                cfg.plugins = { updater: { pubkey } };
+              }
+              fs.writeFileSync("src-tauri/tauri.ci-updater.conf.json", JSON.stringify(cfg));
+            '
+            EXTRA_ARGS=(--config src-tauri/tauri.ci-updater.conf.json)
           fi
           if [[ "$VERSION" == *-* ]]; then
             # WiX MSI rejects SemVer prerelease identifiers like -alpha.1; ship NSIS for prereleases.
@@ -330,7 +350,17 @@ jobs:
         run: |
           cd apps/desktop
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            npx tauri build --bundles deb,rpm,appimage --config '{"bundle":{"createUpdaterArtifacts":true}}'
+            trap 'rm -f src-tauri/tauri.ci-updater.conf.json' EXIT
+            node -e '
+              const fs = require("fs");
+              const cfg = { bundle: { createUpdaterArtifacts: true } };
+              const pubkey = (process.env.KEYSMITH_UPDATER_PUBKEY || "").trim();
+              if (pubkey) {
+                cfg.plugins = { updater: { pubkey } };
+              }
+              fs.writeFileSync("src-tauri/tauri.ci-updater.conf.json", JSON.stringify(cfg));
+            '
+            npx tauri build --bundles deb,rpm,appimage --config src-tauri/tauri.ci-updater.conf.json
           else
             npx tauri build --bundles deb,rpm,appimage
           fi

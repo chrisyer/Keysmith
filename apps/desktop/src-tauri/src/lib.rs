@@ -1424,5 +1424,18 @@ mod tests {
             "plugins.updater failed to deserialize: {:?}",
             parsed.err()
         );
+        let parsed = parsed.unwrap();
+        let pubkey = parsed.pubkey.trim();
+        assert!(!pubkey.is_empty(), "plugins.updater.pubkey must be non-empty");
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(pubkey)
+            .expect("plugins.updater.pubkey must be valid base64");
+        let decoded_str =
+            std::str::from_utf8(&decoded).expect("plugins.updater.pubkey must decode to UTF-8");
+        assert!(
+            decoded_str.starts_with("untrusted comment:"),
+            "plugins.updater.pubkey must start with 'untrusted comment:', got: {decoded_str}"
+        );
     }
 }

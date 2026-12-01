@@ -2834,7 +2834,7 @@ pub fn app_quit(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
-fn resolve_updater_pubkey() -> Option<String> {
+fn resolve_updater_pubkey(app: &AppHandle) -> Option<String> {
     option_env!("KEYSMITH_UPDATER_PUBKEY")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2844,6 +2844,17 @@ fn resolve_updater_pubkey() -> Option<String> {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            app.config()
+                .plugins
+                .0
+                .get("updater")
+                .and_then(|v| v.get("pubkey"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         })
 }
 
@@ -2866,7 +2877,7 @@ pub async fn app_check_update_info(app: AppHandle) -> Result<AppUpdateInfo, Core
     match check_github_latest_release("chrisyer/Keysmith", &current).await {
         Ok(mut info) => {
             if info.update_available {
-                if let Some(pubkey) = resolve_updater_pubkey() {
+                if let Some(pubkey) = resolve_updater_pubkey(&app) {
                     if let Ok(endpoint) = resolve_updater_endpoint(info.latest_version.as_deref()) {
                         #[cfg(desktop)]
                         {
@@ -2911,7 +2922,7 @@ pub async fn app_install_update(
     #[cfg(desktop)]
     {
         use tauri_plugin_updater::UpdaterExt;
-        let pubkey = resolve_updater_pubkey().ok_or_else(|| {
+        let pubkey = resolve_updater_pubkey(&app).ok_or_else(|| {
             CoreError::Validation(
                 "当前构建未配置自动更新签名公钥，请前往 GitHub Releases 手动下载更新".to_string(),
             )
