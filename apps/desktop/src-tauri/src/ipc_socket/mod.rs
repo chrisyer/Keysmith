@@ -635,7 +635,9 @@ use autofill_rpc::{
 use passkey_rpc::{
     rpc_passkey_assert, rpc_passkey_create, rpc_passkey_list_for_rp, rpc_passkey_match,
 };
-use ssh::{resolve_peer_process_label, rpc_ssh_sign_ed25519, spawn_embedded_ssh_agent};
+use ssh::rpc_ssh_sign_ed25519;
+#[cfg(unix)]
+use ssh::{resolve_peer_process_label, spawn_embedded_ssh_agent};
 use vault_rpc::{
     rpc_clipboard_copy, rpc_generate, rpc_generate_masked_email, rpc_get, rpc_item_trash,
     rpc_item_update_quick, rpc_resolve_secret_ref, rpc_totp,

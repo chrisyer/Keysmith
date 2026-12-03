@@ -1,4 +1,5 @@
 use super::passkey_rpc::{passkey_eligible_for_get_request, validate_passkey_origin_and_tab};
+#[cfg(unix)]
 use super::ssh::format_peer_process_label;
 use super::vault_rpc::sanitize_rpc_item_value;
 use super::*;
