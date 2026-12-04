@@ -14,6 +14,11 @@ use crate::domain::{
     VaultMetaJson, WatchtowerFlags, DEFAULT_PERSONAL_VAULT_ID, ITEM_SCHEMA_V1, VAULT_SCHEMA_V1,
 };
 use crate::error::CoreError;
+use crate::passkey::{
+    decode_credential_id_bytes, is_bitwarden_credential_id, is_unpadded_b64u,
+    normalize_bitwarden_credential_id, normalize_bitwarden_key_value,
+    normalize_bitwarden_user_handle, COSE_ALG_EDDSA, COSE_ALG_ES256,
+};
 use crate::protocol::{
     CipherDto, CipherFido2CredentialDto, CipherFieldDto, CipherIdentityDto, CipherLoginDto,
     CipherLoginUriDto, CipherPasswordHistoryDto, CipherSecureNoteDto, CipherSshKeyDto,
@@ -463,8 +468,20 @@ fn collect_unconsumed_native_fields(
     Ok(fields)
 }
 
+/// Unwrap a cipher's per-cipher symmetric key (`cipher.key` / `cipher.extra["key"]`) if present and valid.
+pub fn decrypt_cipher_key(
+    cipher: &CipherDto,
+    base_key: &UserSymmetricKey,
+) -> Option<UserSymmetricKey> {
+    let key_enc = cipher.cipher_key_enc()?;
+    let raw = decrypt_bytes_authenticated(key_enc, base_key.enc_key(), base_key.mac_key()).ok()?;
+    UserSymmetricKey::from_bytes(&raw).ok()
+}
+
 /// Decode a Bitwarden/Vaultwarden Cipher (either `keysmith.item.v1` or native Bitwarden type 1/2/3/4).
-pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<ItemDetail, CoreError> {
+pub fn cipher_to_item(cipher: &CipherDto, base_key: &UserSymmetricKey) -> Result<ItemDetail, CoreError> {
+    let per_cipher_key = decrypt_cipher_key(cipher, base_key);
+    let usk = per_cipher_key.as_ref().unwrap_or(base_key);
     let title = {
         let dec = dec_opt(usk, cipher.name.as_deref());
         if dec.trim().is_empty() {
@@ -1071,7 +1088,9 @@ pub fn cipher_to_item(cipher: &CipherDto, usk: &UserSymmetricKey) -> Result<Item
 }
 
 fn is_keysmith_envelope_cipher(cipher: &CipherDto, usk: &UserSymmetricKey) -> bool {
-    let notes_dec = dec_opt(usk, cipher.notes.as_deref());
+    let per_cipher_key = decrypt_cipher_key(cipher, usk);
+    let eff_key = per_cipher_key.as_ref().unwrap_or(usk);
+    let notes_dec = dec_opt(eff_key, cipher.notes.as_deref());
     serde_json::from_str::<ItemPayload>(&notes_dec)
         .map(|p| p.schema == ITEM_SCHEMA_V1)
         .unwrap_or(false)
@@ -1089,22 +1108,55 @@ fn build_fido2_credentials_dto(
     passkeys: &[PasskeyCredential],
     existing: Vec<CipherFido2CredentialDto>,
 ) -> Result<Vec<CipherFido2CredentialDto>, CoreError> {
-    let mut existing_by_id: std::collections::HashMap<String, CipherFido2CredentialDto> =
-        std::collections::HashMap::new();
-    for (idx, f2) in existing.into_iter().enumerate() {
-        let decoded_id = dec_opt_or_plain(usk, f2.credential_id.as_deref());
-        let eff_id = if decoded_id.is_empty() {
-            format!("fido2-{idx}")
-        } else {
-            decoded_id
-        };
-        existing_by_id.insert(eff_id, f2);
+    struct ExistingEntry {
+        eff_id: String,
+        norm_id: String,
+        raw_bytes: Option<Vec<u8>>,
+        dto: Option<CipherFido2CredentialDto>,
     }
+
+    let mut existing_entries: Vec<ExistingEntry> = existing
+        .into_iter()
+        .enumerate()
+        .map(|(idx, f2)| {
+            let decoded_id = dec_opt_or_plain(usk, f2.credential_id.as_deref());
+            let eff_id = if decoded_id.is_empty() {
+                format!("fido2-{idx}")
+            } else {
+                decoded_id
+            };
+            let norm_id = normalize_bitwarden_credential_id(&eff_id);
+            let raw_bytes = decode_credential_id_bytes(&eff_id)
+                .ok()
+                .filter(|b| !b.is_empty());
+            ExistingEntry {
+                eff_id,
+                norm_id,
+                raw_bytes,
+                dto: Some(f2),
+            }
+        })
+        .collect();
 
     let mut synced_fido2 = Vec::with_capacity(passkeys.len());
     for pk in passkeys {
         let normalized_pk_creation = crate::protocol::normalize_utc_millis_iso(&pk.created_at);
-        if let Some(mut prev) = existing_by_id.remove(&pk.credential_id) {
+        let pk_norm_id = normalize_bitwarden_credential_id(&pk.credential_id);
+        let pk_raw_bytes = decode_credential_id_bytes(&pk.credential_id)
+            .ok()
+            .filter(|b| !b.is_empty());
+
+        let matched = existing_entries
+            .iter_mut()
+            .find(|entry| {
+                entry.dto.is_some()
+                    && (entry.eff_id == pk.credential_id
+                        || (!pk_norm_id.is_empty() && entry.norm_id == pk_norm_id)
+                        || (pk_raw_bytes.is_some() && entry.raw_bytes == pk_raw_bytes))
+            })
+            .and_then(|entry| entry.dto.take());
+
+        if let Some(mut prev) = matched {
             prev.counter = enc_opt(usk, &pk.sign_count.to_string())?;
             let repaired_creation = prev
                 .creation_date
@@ -1114,6 +1166,35 @@ fn build_fido2_credentials_dto(
                 .map(|s| crate::protocol::normalize_utc_millis_iso(&s))
                 .unwrap_or(normalized_pk_creation);
             prev.creation_date = Some(repaired_creation);
+
+            if let Some(raw_cid) = prev.credential_id.as_deref() {
+                let dec_cid = dec_opt_or_plain(usk, Some(raw_cid));
+                if !dec_cid.trim().is_empty() && !is_bitwarden_credential_id(&dec_cid) {
+                    let norm_cid = normalize_bitwarden_credential_id(&dec_cid);
+                    if norm_cid != dec_cid && is_bitwarden_credential_id(&norm_cid) {
+                        prev.credential_id = enc_opt(usk, &norm_cid)?;
+                    }
+                }
+            }
+            if let Some(raw_uh) = prev.user_handle.as_deref() {
+                let dec_uh = dec_opt_or_plain(usk, Some(raw_uh));
+                if !dec_uh.trim().is_empty() && !is_unpadded_b64u(&dec_uh) {
+                    let norm_uh = normalize_bitwarden_user_handle(&dec_uh);
+                    if norm_uh != dec_uh && is_unpadded_b64u(&norm_uh) {
+                        prev.user_handle = enc_opt(usk, &norm_uh)?;
+                    }
+                }
+            }
+            if let Some(raw_kv) = prev.key_value.as_deref() {
+                let dec_kv = dec_opt_or_plain(usk, Some(raw_kv));
+                if !dec_kv.trim().is_empty() && !is_unpadded_b64u(&dec_kv) {
+                    let norm_kv = normalize_bitwarden_key_value(&dec_kv, pk.algorithm);
+                    if norm_kv != dec_kv && is_unpadded_b64u(&norm_kv) {
+                        prev.key_value = enc_opt(usk, &norm_kv)?;
+                    }
+                }
+            }
+
             synced_fido2.push(prev);
         } else {
             let alg_name = match pk.algorithm {
@@ -1126,16 +1207,19 @@ fn build_fido2_credentials_dto(
                 -257 => "RSA",
                 _ => "P-256",
             };
+            let norm_cid = normalize_bitwarden_credential_id(&pk.credential_id);
+            let norm_kv = normalize_bitwarden_key_value(&pk.private_key_pkcs8, pk.algorithm);
+            let norm_uh = normalize_bitwarden_user_handle(&pk.user_handle);
             synced_fido2.push(CipherFido2CredentialDto {
-                credential_id: enc_opt(usk, &pk.credential_id)?,
+                credential_id: enc_opt(usk, &norm_cid)?,
                 key_type: enc_opt(usk, "public-key")?,
                 key_algorithm: enc_opt(usk, alg_name)?,
                 key_curve: enc_opt(usk, curve_name)?,
-                key_value: enc_opt(usk, &pk.private_key_pkcs8)?,
+                key_value: enc_opt(usk, &norm_kv)?,
                 rp_id: enc_opt(usk, &pk.rp_id)?,
                 rp_name: enc_opt(usk, &pk.rp_name)?,
                 counter: enc_opt(usk, &pk.sign_count.to_string())?,
-                user_handle: enc_opt(usk, &pk.user_handle)?,
+                user_handle: enc_opt(usk, &norm_uh)?,
                 user_name: enc_opt(usk, &pk.user_name)?,
                 user_display_name: enc_opt(usk, &pk.user_display_name)?,
                 discoverable: enc_opt(
@@ -1148,6 +1232,103 @@ fn build_fido2_credentials_dto(
         }
     }
     Ok(synced_fido2)
+}
+
+fn is_enc_string(s: &str) -> bool {
+    let t = s.trim();
+    (t.starts_with("2.") || t.starts_with("0.")) && t.contains('|')
+}
+
+/// Normalize legacy Keysmith-encoded `fido2Credentials` fields on a Login cipher so official
+/// Bitwarden clients (including Bitwarden iOS `bitwarden-fido` SDK) can parse them cleanly.
+/// Returns `Ok(true)` if any field was modified.
+pub fn repair_cipher_fido2_for_bitwarden(
+    cipher: &mut CipherDto,
+    base_key: &UserSymmetricKey,
+) -> Result<bool, CoreError> {
+    if cipher.cipher_type != 1
+        || cipher.deleted_date.is_some()
+        || cipher.extra.get("edit").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return Ok(false);
+    }
+
+    let per_cipher_key = decrypt_cipher_key(cipher, base_key);
+    if cipher.cipher_key_enc().is_some() && per_cipher_key.is_none() {
+        return Ok(false);
+    }
+    let eff_key = per_cipher_key.as_ref().unwrap_or(base_key);
+
+    let Some(login) = cipher.login.as_mut() else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+    for cred in &mut login.fido2_credentials {
+        if let Some(raw) = cred.user_handle.as_deref() {
+            if is_enc_string(raw) {
+                if let Ok(plain) = eff_key.decrypt_string(raw) {
+                    if !plain.trim().is_empty() && !is_unpadded_b64u(&plain) {
+                        let fixed = normalize_bitwarden_user_handle(&plain);
+                        if fixed != plain.as_str() && is_unpadded_b64u(&fixed) {
+                            cred.user_handle = Some(eff_key.encrypt_string(&fixed)?);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(raw) = cred.credential_id.as_deref() {
+            if is_enc_string(raw) {
+                if let Ok(plain) = eff_key.decrypt_string(raw) {
+                    if !plain.trim().is_empty() && !is_bitwarden_credential_id(&plain) {
+                        let fixed = normalize_bitwarden_credential_id(&plain);
+                        if fixed != plain.as_str() && is_bitwarden_credential_id(&fixed) {
+                            cred.credential_id = Some(eff_key.encrypt_string(&fixed)?);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(raw) = cred.key_value.as_deref() {
+            if is_enc_string(raw) {
+                if let Ok(plain) = eff_key.decrypt_string(raw) {
+                    if !plain.trim().is_empty() && !is_unpadded_b64u(&plain) {
+                        let alg_str = dec_opt_or_plain(eff_key, cred.key_algorithm.as_deref())
+                            .to_ascii_lowercase();
+                        let curve_str = dec_opt_or_plain(eff_key, cred.key_curve.as_deref())
+                            .to_ascii_lowercase();
+                        let alg = if alg_str.contains("eddsa") || curve_str.contains("ed25519") {
+                            COSE_ALG_EDDSA
+                        } else {
+                            COSE_ALG_ES256
+                        };
+                        let fixed = normalize_bitwarden_key_value(&plain, alg);
+                        if fixed != plain.as_str() && is_unpadded_b64u(&fixed) {
+                            cred.key_value = Some(eff_key.encrypt_string(&fixed)?);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(raw) = cred.creation_date.as_deref() {
+            if is_enc_string(raw) {
+                if let Ok(plain) = eff_key.decrypt_string(raw) {
+                    if !plain.trim().is_empty() {
+                        cred.creation_date = Some(crate::protocol::normalize_utc_millis_iso(&plain));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(changed)
 }
 
 struct PreparedItemContext {
@@ -1319,13 +1500,16 @@ fn encode_keysmith_envelope_from_context(
         extra: Default::default(),
     });
 
+    let per_cipher_key = prev_cipher.and_then(|p| decrypt_cipher_key(p, usk));
+    let eff_key = per_cipher_key.as_ref().unwrap_or(usk);
+
     cipher.id = id.to_string();
     cipher.folder_id = ctx.folder_id;
     cipher.cipher_type = bw_type;
     cipher.favorite = draft.favorite;
     cipher.reprompt = Some(if draft.reprompt { 1 } else { 0 });
-    cipher.name = Some(usk.encrypt_string(&ctx.title)?);
-    cipher.notes = Some(usk.encrypt_string(&payload_json)?);
+    cipher.name = Some(eff_key.encrypt_string(&ctx.title)?);
+    cipher.notes = Some(eff_key.encrypt_string(&payload_json)?);
     if bw_type == 4 {
         cipher.secure_note = None;
         cipher.identity = Some(CipherIdentityDto::default());
@@ -1376,6 +1560,9 @@ pub fn draft_to_cipher(
     // (unless Keysmith-only metadata like `archived` is toggled, or keep native if unchanged)
     if let Some(prev) = prev_cipher {
         if !is_keysmith_envelope_cipher(prev, usk) && prev.cipher_type != 2 && !draft.archived {
+            let base_usk = usk;
+            let per_cipher_key = decrypt_cipher_key(prev, base_usk);
+            let usk = per_cipher_key.as_ref().unwrap_or(base_usk);
             let mut next = prev.clone();
             next.folder_id = folder_id;
             next.favorite = draft.favorite;
@@ -1606,7 +1793,7 @@ pub fn draft_to_cipher(
                 })
                 .collect::<Result<Vec<_>, CoreError>>()?;
 
-            let canonical_item = cipher_to_item(&next, usk)?;
+            let canonical_item = cipher_to_item(&next, base_usk)?;
             return Ok((next, canonical_item));
         }
     }

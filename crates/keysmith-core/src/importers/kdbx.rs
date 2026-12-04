@@ -19,8 +19,9 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::passkey::{
-    decode_b64u_or_b64, decode_credential_id_bytes, encode_b64u, normalize_rp_id, COSE_ALG_EDDSA,
-    COSE_ALG_ES256, KEYSMITH_AAGUID_STR,
+    decode_b64u_or_b64, decode_credential_id_bytes, encode_b64u, normalize_bitwarden_credential_id,
+    normalize_bitwarden_user_handle, normalize_rp_id, COSE_ALG_EDDSA, COSE_ALG_ES256,
+    KEYSMITH_AAGUID_STR,
 };
 
 use super::{new_id, ParsedImportData};
@@ -842,14 +843,10 @@ fn extract_kdbx_passkeys(
 
     let user_handle = entry
         .get(KPEX_PASSKEY_USER_HANDLE)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+        .map(normalize_bitwarden_user_handle)
+        .unwrap_or_default();
 
-    let credential_id = match decode_credential_id_bytes(cred_id_raw) {
-        Ok(raw_bytes) if !raw_bytes.is_empty() => encode_b64u(&raw_bytes),
-        _ => cred_id_raw.to_string(),
-    };
+    let credential_id = normalize_bitwarden_credential_id(cred_id_raw);
 
     let backed_up = entry
         .get(KPEX_PASSKEY_FLAG_BE)

@@ -192,7 +192,7 @@ impl CloudBackend {
         self.require_cloud()?;
         let _sync_guard = self.sync_lock.lock().await;
 
-        let (mut account, usk_opt) = {
+        let (mut account, usk_opt, org_keys) = {
             let mut guard = self.write_state()?;
             guard.require_cloud()?;
             let acc = guard
@@ -201,15 +201,18 @@ impl CloudBackend {
                 .ok_or_else(|| CoreError::InvalidState("请先登录".to_string()))?;
             guard.sync_status.state = SyncStateKind::Syncing;
             guard.sync_status.message = None;
-            let usk_opt = guard
+            let cloud_opt = guard
                 .unlocked
                 .as_ref()
-                .and_then(|u| u.backend.cloud().ok())
-                .map(|c| c.usk.clone());
-            (acc, usk_opt)
+                .and_then(|u| u.backend.cloud().ok());
+            let usk_opt = cloud_opt.map(|c| c.usk.clone());
+            let org_keys = cloud_opt
+                .map(|c| c.org_keys.clone())
+                .unwrap_or_default();
+            (acc, usk_opt, org_keys)
         };
 
-        match self.sync_now_inner(&mut account, usk_opt).await {
+        match self.sync_now_inner(&mut account, usk_opt, org_keys).await {
             Ok(status) => Ok(status),
             Err(err) => {
                 let pending_count = self
@@ -230,6 +233,7 @@ impl CloudBackend {
         &self,
         account: &mut StoredAccount,
         usk_opt: Option<UserSymmetricKey>,
+        org_keys: HashMap<String, UserSymmetricKey>,
     ) -> Result<SyncStatus, CoreError> {
         let client = self.client.clone();
         let server_url = account.server_url.clone();
@@ -440,6 +444,18 @@ impl CloudBackend {
             if let Some(org_id) = dto.organization_id.as_deref() {
                 if !remote_org_ids.contains(org_id) {
                     dto.organization_id = None;
+                }
+            }
+
+            if matches!(sc.dirty_op.as_deref(), Some("create") | Some("update")) {
+                if let Some(usk) = &usk_opt {
+                    let base_key = match dto.organization_id.as_deref() {
+                        Some(oid) => org_keys.get(oid),
+                        None => Some(usk),
+                    };
+                    if let Some(bk) = base_key {
+                        let _ = repair_cipher_fido2_for_bitwarden(&mut dto, bk);
+                    }
                 }
             }
 
@@ -752,6 +768,69 @@ impl CloudBackend {
                 .await
             {
                 sync_resp = fresh;
+            }
+        }
+
+        if let Some(usk) = &usk_opt {
+            let still_dirty_ids: HashSet<String> = self
+                .storage
+                .list_ciphers(&account.id)?
+                .into_iter()
+                .filter(|c| c.dirty_op.is_some())
+                .map(|c| c.id)
+                .collect();
+
+            for c in &mut sync_resp.ciphers {
+                if still_dirty_ids.contains(&c.id) {
+                    continue;
+                }
+                let base_key = match c.organization_id.as_deref() {
+                    Some(oid) => {
+                        let Some(ok) = org_keys.get(oid) else {
+                            continue;
+                        };
+                        ok
+                    }
+                    None => usk,
+                };
+                let mut repaired = c.clone();
+                if repair_cipher_fido2_for_bitwarden(&mut repaired, base_key).unwrap_or(false) {
+                    let client = self.client.clone();
+                    let server_url = account.server_url.clone();
+                    let id_owned = repaired.id.clone();
+                    let repaired_clone = repaired.clone();
+                    let enc_for_owned = encrypted_for.clone();
+                    match self
+                        .with_fresh_token(account, move |tok| {
+                            let client = client.clone();
+                            let server_url = server_url.clone();
+                            let id = id_owned.clone();
+                            let dto = repaired_clone.clone();
+                            let encrypted_for = enc_for_owned.clone();
+                            async move {
+                                client
+                                    .update_cipher(&server_url, &tok, &id, &dto, &encrypted_for)
+                                    .await
+                            }
+                        })
+                        .await
+                    {
+                        Ok(mut updated_remote) => {
+                            Self::preserve_local_fido2_if_stripped(&repaired, &mut updated_remote);
+                            eprintln!(
+                                "[keysmith sync] repaired Bitwarden FIDO2 credential encoding for cipher {}",
+                                updated_remote.id
+                            );
+                            *c = updated_remote;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[keysmith sync] best-effort FIDO2 repair skipped for cipher {}: {e}",
+                                c.id
+                            );
+                        }
+                    }
+                }
             }
         }
 

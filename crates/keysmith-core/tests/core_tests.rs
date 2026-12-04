@@ -6605,3 +6605,605 @@ async fn cloud_ssh_key_create_falls_back_when_server_strips_ssh_key_or_rejects_t
     run_case(ServerBehavior::StripSshKeyOnType5).await;
     run_case(ServerBehavior::RejectType5With400).await;
 }
+
+#[test]
+fn passkey_bitwarden_ios_sdk_format_compat() {
+    use keysmith_core::domain::codec::repair_cipher_fido2_for_bitwarden;
+    use keysmith_core::passkey::{
+        assert_passkey_credential, create_passkey_credential, decode_b64u_or_b64,
+        decode_credential_id_bytes, encode_b64u, is_bitwarden_credential_id, is_unpadded_b64u,
+        PasskeyAssertParams, PasskeyCreateParams,
+    };
+    use p256::pkcs8::DecodePrivateKey;
+
+    let raw_user_bytes = [0xfb, 0xff, 0xfe, 0x3f, 0xef, 0xbf, 0x3f, 0x01];
+    let expected_user_b64u = "-__-P--_PwE";
+    let legacy_user_std_b64 = "+//+P++/PwE=";
+    assert_eq!(encode_b64u(&raw_user_bytes), expected_user_b64u);
+    assert_eq!(B64.encode(raw_user_bytes), legacy_user_std_b64);
+
+    // 1. Newly created passkey must encode user_handle with strict unpadded Base64URL
+    let created = create_passkey_credential(&PasskeyCreateParams {
+        origin: "https://example.com".to_string(),
+        rp_id: "example.com".to_string(),
+        rp_name: "Example".to_string(),
+        user_id_b64u: expected_user_b64u.to_string(),
+        user_name: "alice@example.com".to_string(),
+        user_display_name: "Alice".to_string(),
+        challenge_b64u: encode_b64u(&[0x11; 16]),
+        pub_key_cred_params: vec![-7],
+        discoverable: true,
+        cross_origin: false,
+        authenticator_attachment: None,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(created.credential.user_handle, expected_user_b64u);
+    assert!(is_unpadded_b64u(&created.credential.user_handle));
+
+    // 2. draft_to_cipher writes Bitwarden-SDK-compatible FIDO2 DTO fields
+    let usk = UserSymmetricKey::from_bytes(&[41u8; 64]).unwrap();
+    let draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Example Login".to_string(),
+        category: ItemCategory::Login,
+        urls: vec![ItemUrl {
+            id: "u-1".to_string(),
+            uri: "https://example.com".to_string(),
+            label: None,
+            match_rule: UrlMatchRule::Domain,
+        }],
+        passkeys: vec![created.credential.clone()],
+        ..Default::default()
+    };
+    let (cipher, _) = draft_to_cipher("c-bw-compat-1", &draft, None, None, &usk).unwrap();
+    let f2 = &cipher.login.as_ref().unwrap().fido2_credentials[0];
+    let dec_uh = usk
+        .decrypt_string(f2.user_handle.as_deref().unwrap())
+        .unwrap()
+        .to_string();
+    let dec_cid = usk
+        .decrypt_string(f2.credential_id.as_deref().unwrap())
+        .unwrap()
+        .to_string();
+    let dec_kv = usk
+        .decrypt_string(f2.key_value.as_deref().unwrap())
+        .unwrap()
+        .to_string();
+    let cdate = f2.creation_date.as_deref().unwrap();
+    assert_eq!(dec_uh, expected_user_b64u);
+    assert!(is_unpadded_b64u(&dec_uh));
+    assert!(is_bitwarden_credential_id(&dec_cid));
+    assert!(is_unpadded_b64u(&dec_kv));
+    assert!(p256::SecretKey::from_pkcs8_der(&decode_b64u_or_b64(&dec_kv).unwrap()).is_ok());
+    assert!(!cdate.starts_with("2.") && !cdate.starts_with("0."));
+    assert!(chrono::DateTime::parse_from_rfc3339(cdate).is_ok());
+
+    // 3. Non-16-byte raw Base64URL credential_id (e.g. KDBX import) encodes as b64.<b64u> and round-trips
+    let raw_32_bytes = [0xabu8; 32];
+    let raw_32_b64u = encode_b64u(&raw_32_bytes);
+    let mut kdbx_pk = created.credential.clone();
+    kdbx_pk.credential_id = raw_32_b64u.clone();
+    let kdbx_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "KDBX Passkey".to_string(),
+        category: ItemCategory::Login,
+        passkeys: vec![kdbx_pk],
+        ..Default::default()
+    };
+    let (kdbx_cipher, _) =
+        draft_to_cipher("c-kdbx-compat", &kdbx_draft, None, None, &usk).unwrap();
+    let kdbx_cid = usk
+        .decrypt_string(
+            kdbx_cipher.login.as_ref().unwrap().fido2_credentials[0]
+                .credential_id
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap()
+        .to_string();
+    assert_eq!(kdbx_cid, format!("b64.{raw_32_b64u}"));
+    assert!(is_bitwarden_credential_id(&kdbx_cid));
+
+    let kdbx_decoded = cipher_to_item(&kdbx_cipher, &usk).unwrap();
+    assert_eq!(
+        decode_credential_id_bytes(&kdbx_decoded.payload.passkeys[0].credential_id).unwrap(),
+        raw_32_bytes
+    );
+    let (_, assertion) = assert_passkey_credential(
+        &kdbx_decoded.payload.passkeys[0],
+        &PasskeyAssertParams {
+            origin: "https://example.com".to_string(),
+            rp_id: "example.com".to_string(),
+            challenge_b64u: encode_b64u(b"kdbx-assert-chal"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(assertion["id"], raw_32_b64u);
+
+    // 4. repair_cipher_fido2_for_bitwarden repairs legacy Standard Base64 fields idempotently
+    let pkcs8_der = decode_b64u_or_b64(&created.credential.private_key_pkcs8).unwrap();
+    let kv_std_b64 = B64.encode(&pkcs8_der);
+    let mut legacy_cipher = CipherDto {
+        id: "c-legacy-fido".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: vec![],
+        cipher_type: 1,
+        name: Some(usk.encrypt_string("Legacy FIDO").unwrap()),
+        notes: None,
+        favorite: false,
+        login: Some(CipherLoginDto {
+            username: Some(usk.encrypt_string("alice@example.com").unwrap()),
+            password: None,
+            totp: None,
+            uris: vec![],
+            fido2_credentials: vec![CipherFido2CredentialDto {
+                credential_id: Some(usk.encrypt_string(&raw_32_b64u).unwrap()),
+                key_type: Some(usk.encrypt_string("public-key").unwrap()),
+                key_algorithm: Some(usk.encrypt_string("ECDSA").unwrap()),
+                key_curve: Some(usk.encrypt_string("P-256").unwrap()),
+                key_value: Some(usk.encrypt_string(&kv_std_b64).unwrap()),
+                rp_id: Some(usk.encrypt_string("example.com").unwrap()),
+                rp_name: Some(usk.encrypt_string("Example").unwrap()),
+                counter: Some(usk.encrypt_string("0").unwrap()),
+                user_handle: Some(usk.encrypt_string(legacy_user_std_b64).unwrap()),
+                user_name: Some(usk.encrypt_string("alice@example.com").unwrap()),
+                user_display_name: Some(usk.encrypt_string("Alice").unwrap()),
+                discoverable: Some(usk.encrypt_string("true").unwrap()),
+                creation_date: Some(usk.encrypt_string("2026-12-01T10:00:00Z").unwrap()),
+                extra: Default::default(),
+            }],
+            extra: Default::default(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: None,
+        fields: vec![],
+        password_history: vec![],
+        attachments: vec![],
+        reprompt: Some(0),
+        revision_date: None,
+        creation_date: None,
+        deleted_date: None,
+        extra: Default::default(),
+    };
+
+    assert!(repair_cipher_fido2_for_bitwarden(&mut legacy_cipher, &usk).unwrap());
+    let repaired_f2 = &legacy_cipher.login.as_ref().unwrap().fido2_credentials[0];
+    let rep_uh = usk
+        .decrypt_string(repaired_f2.user_handle.as_deref().unwrap())
+        .unwrap()
+        .to_string();
+    let rep_cid = usk
+        .decrypt_string(repaired_f2.credential_id.as_deref().unwrap())
+        .unwrap()
+        .to_string();
+    let rep_kv = usk
+        .decrypt_string(repaired_f2.key_value.as_deref().unwrap())
+        .unwrap()
+        .to_string();
+    let rep_cdate = repaired_f2.creation_date.as_deref().unwrap();
+    assert_eq!(rep_uh, expected_user_b64u);
+    assert_eq!(rep_cid, format!("b64.{raw_32_b64u}"));
+    assert!(is_bitwarden_credential_id(&rep_cid));
+    assert!(is_unpadded_b64u(&rep_kv));
+    assert!(p256::SecretKey::from_pkcs8_der(&decode_b64u_or_b64(&rep_kv).unwrap()).is_ok());
+    assert_eq!(rep_cdate, "2026-12-01T10:00:00.000Z");
+
+    assert!(!repair_cipher_fido2_for_bitwarden(&mut legacy_cipher, &usk).unwrap());
+}
+
+#[test]
+fn cipher_per_cipher_key_roundtrip_and_fido2_update() {
+    use keysmith_core::domain::codec::repair_cipher_fido2_for_bitwarden;
+    use keysmith_core::passkey::{
+        create_passkey_credential, encode_b64u, is_unpadded_b64u, PasskeyCreateParams,
+    };
+
+    let usk = UserSymmetricKey::from_bytes(&[51u8; 64]).unwrap();
+    let per_cipher_key = UserSymmetricKey::generate();
+    let cipher_key_enc =
+        encrypt_bytes(&*per_cipher_key.to_bytes(), usk.enc_key(), usk.mac_key()).unwrap();
+
+    let created = create_passkey_credential(&PasskeyCreateParams {
+        origin: "https://auth.example.com".to_string(),
+        rp_id: "example.com".to_string(),
+        rp_name: "Example".to_string(),
+        user_id_b64u: "-__-P--_PwE".to_string(),
+        user_name: "bob@example.com".to_string(),
+        user_display_name: "Bob".to_string(),
+        challenge_b64u: encode_b64u(b"per-cipher-chal"),
+        pub_key_cred_params: vec![-7],
+        discoverable: true,
+        cross_origin: false,
+        authenticator_attachment: None,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut extra = serde_json::Map::new();
+    extra.insert("key".to_string(), serde_json::Value::String(cipher_key_enc));
+
+    let mut cipher = CipherDto {
+        id: "cipher-per-key-1".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: vec![],
+        cipher_type: 1,
+        name: Some(per_cipher_key.encrypt_string("Example Per-Key").unwrap()),
+        notes: None,
+        favorite: false,
+        login: Some(CipherLoginDto {
+            username: Some(per_cipher_key.encrypt_string("bob@example.com").unwrap()),
+            password: Some(per_cipher_key.encrypt_string("PerKeyPass#1").unwrap()),
+            totp: None,
+            uris: vec![CipherLoginUriDto {
+                uri: Some(per_cipher_key.encrypt_string("https://example.com").unwrap()),
+                uri_match: Some(0),
+                extra: Default::default(),
+            }],
+            fido2_credentials: vec![CipherFido2CredentialDto {
+                credential_id: Some(
+                    per_cipher_key
+                        .encrypt_string(&created.credential.credential_id)
+                        .unwrap(),
+                ),
+                key_type: Some(per_cipher_key.encrypt_string("public-key").unwrap()),
+                key_algorithm: Some(per_cipher_key.encrypt_string("ECDSA").unwrap()),
+                key_curve: Some(per_cipher_key.encrypt_string("P-256").unwrap()),
+                key_value: Some(
+                    per_cipher_key
+                        .encrypt_string(&created.credential.private_key_pkcs8)
+                        .unwrap(),
+                ),
+                rp_id: Some(per_cipher_key.encrypt_string("example.com").unwrap()),
+                rp_name: Some(per_cipher_key.encrypt_string("Example").unwrap()),
+                counter: Some(per_cipher_key.encrypt_string("0").unwrap()),
+                user_handle: Some(per_cipher_key.encrypt_string("+//+P++/PwE=").unwrap()),
+                user_name: Some(per_cipher_key.encrypt_string("bob@example.com").unwrap()),
+                user_display_name: Some(per_cipher_key.encrypt_string("Bob").unwrap()),
+                discoverable: Some(per_cipher_key.encrypt_string("true").unwrap()),
+                creation_date: Some("2026-12-01T10:00:00.000Z".to_string()),
+                extra: Default::default(),
+            }],
+            extra: Default::default(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: None,
+        fields: vec![],
+        password_history: vec![],
+        attachments: vec![],
+        reprompt: Some(0),
+        revision_date: Some("2026-12-01T10:00:00.000Z".to_string()),
+        creation_date: Some("2026-12-01T10:00:00.000Z".to_string()),
+        deleted_date: None,
+        extra,
+    };
+
+    // 1. cipher_to_item unwraps per-cipher key cleanly
+    let decoded = cipher_to_item(&cipher, &usk).unwrap();
+    assert_eq!(decoded.title, "Example Per-Key");
+    assert_eq!(decoded.payload.passkeys.len(), 1);
+    assert_eq!(decoded.payload.passkeys[0].rp_id, "example.com");
+    let all_fields: Vec<&ItemField> = decoded
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .collect();
+    assert_eq!(
+        all_fields
+            .iter()
+            .find(|f| f.purpose == Some(FieldPurpose::Username))
+            .map(|f| f.value.as_str()),
+        Some("bob@example.com")
+    );
+    assert_eq!(
+        all_fields
+            .iter()
+            .find(|f| f.purpose == Some(FieldPurpose::Password))
+            .map(|f| f.value.as_str()),
+        Some("PerKeyPass#1")
+    );
+
+    // 2. repair_cipher_fido2_for_bitwarden heals using per_cipher_key (without corrupting with usk)
+    let mut cipher_to_repair = cipher.clone();
+    assert!(repair_cipher_fido2_for_bitwarden(&mut cipher_to_repair, &usk).unwrap());
+    let repaired_uh_enc = cipher_to_repair.login.as_ref().unwrap().fido2_credentials[0]
+        .user_handle
+        .as_deref()
+        .unwrap();
+    assert!(usk.decrypt_string(repaired_uh_enc).is_err());
+    assert_eq!(
+        per_cipher_key
+            .decrypt_string(repaired_uh_enc)
+            .unwrap()
+            .as_str(),
+        "-__-P--_PwE"
+    );
+    assert!(!repair_cipher_fido2_for_bitwarden(&mut cipher_to_repair, &usk).unwrap());
+
+    // 3. draft_to_cipher preserves per-cipher key encryption and heals FIDO2 userHandle
+    let mut upd_draft = decoded.to_draft();
+    upd_draft.title = "Example Per-Key Updated".to_string();
+    for sec in &mut upd_draft.sections {
+        for f in &mut sec.fields {
+            if f.purpose == Some(FieldPurpose::Password) {
+                f.value = "PerKeyPass#2".to_string();
+            }
+        }
+    }
+    let (updated_cipher, updated_item) =
+        draft_to_cipher(&decoded.id, &upd_draft, Some(&cipher), Some(&decoded), &usk).unwrap();
+    assert!(updated_cipher.cipher_key_enc().is_some());
+    assert_eq!(updated_item.title, "Example Per-Key Updated");
+    assert!(usk
+        .decrypt_string(updated_cipher.name.as_deref().unwrap())
+        .is_err());
+    assert_eq!(
+        per_cipher_key
+            .decrypt_string(updated_cipher.name.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        "Example Per-Key Updated"
+    );
+    let upd_login = updated_cipher.login.as_ref().unwrap();
+    assert!(usk
+        .decrypt_string(upd_login.password.as_deref().unwrap())
+        .is_err());
+    assert_eq!(
+        per_cipher_key
+            .decrypt_string(upd_login.password.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        "PerKeyPass#2"
+    );
+    let upd_uh = per_cipher_key
+        .decrypt_string(upd_login.fido2_credentials[0].user_handle.as_deref().unwrap())
+        .unwrap()
+        .to_string();
+    assert_eq!(upd_uh, "-__-P--_PwE");
+    assert!(is_unpadded_b64u(&upd_uh));
+
+    // Mutate cipher slightly to ensure no unused mut warning if needed
+    cipher.favorite = true;
+}
+
+#[tokio::test]
+async fn sync_auto_heals_legacy_standard_b64_fido2_user_handle() {
+    use keysmith_core::passkey::{
+        create_passkey_credential, encode_b64u, is_bitwarden_credential_id, PasskeyCreateParams,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let kdf = KdfConfig {
+        kdf: 0,
+        kdf_iterations: 5_000,
+        kdf_memory: None,
+        kdf_parallelism: None,
+    };
+    let mk = derive_master_key("FidoHeal#2026", "fidoheal@example.com", &kdf).unwrap();
+    let smk = stretch_master_key(&mk).unwrap();
+    let usk = UserSymmetricKey::generate();
+    let protected = protect_user_symmetric_key(&usk, &smk).unwrap();
+
+    let created = create_passkey_credential(&PasskeyCreateParams {
+        origin: "https://example.com".to_string(),
+        rp_id: "example.com".to_string(),
+        rp_name: "Example".to_string(),
+        user_id_b64u: "-__-P--_PwE".to_string(),
+        user_name: "alice@example.com".to_string(),
+        user_display_name: "Alice".to_string(),
+        challenge_b64u: encode_b64u(b"heal-sync-chal"),
+        pub_key_cred_params: vec![-7],
+        discoverable: true,
+        cross_origin: false,
+        authenticator_attachment: None,
+        ..Default::default()
+    })
+    .unwrap();
+    let unprefixed_32_cid = encode_b64u(&[0xcdu8; 32]);
+
+    let legacy_remote_cipher = CipherDto {
+        id: "cipher-fido-heal-1".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: vec![],
+        cipher_type: 1,
+        name: Some(usk.encrypt_string("Example Passkey").unwrap()),
+        notes: None,
+        favorite: false,
+        login: Some(CipherLoginDto {
+            username: Some(usk.encrypt_string("alice@example.com").unwrap()),
+            password: None,
+            totp: None,
+            uris: vec![CipherLoginUriDto {
+                uri: Some(usk.encrypt_string("https://example.com").unwrap()),
+                uri_match: Some(0),
+                extra: Default::default(),
+            }],
+            fido2_credentials: vec![CipherFido2CredentialDto {
+                credential_id: Some(usk.encrypt_string(&unprefixed_32_cid).unwrap()),
+                key_type: Some(usk.encrypt_string("public-key").unwrap()),
+                key_algorithm: Some(usk.encrypt_string("ECDSA").unwrap()),
+                key_curve: Some(usk.encrypt_string("P-256").unwrap()),
+                key_value: Some(
+                    usk.encrypt_string(&created.credential.private_key_pkcs8)
+                        .unwrap(),
+                ),
+                rp_id: Some(usk.encrypt_string("example.com").unwrap()),
+                rp_name: Some(usk.encrypt_string("Example").unwrap()),
+                counter: Some(usk.encrypt_string("0").unwrap()),
+                user_handle: Some(usk.encrypt_string("+//+P++/PwE=").unwrap()),
+                user_name: Some(usk.encrypt_string("alice@example.com").unwrap()),
+                user_display_name: Some(usk.encrypt_string("Alice").unwrap()),
+                discoverable: Some(usk.encrypt_string("true").unwrap()),
+                creation_date: Some("2026-12-04T09:00:00.000Z".to_string()),
+                extra: Default::default(),
+            }],
+            extra: Default::default(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: None,
+        fields: vec![],
+        password_history: vec![],
+        attachments: vec![],
+        reprompt: Some(0),
+        revision_date: Some("2026-12-04T09:00:00.000Z".to_string()),
+        creation_date: Some("2026-12-04T09:00:00.000Z".to_string()),
+        deleted_date: None,
+        extra: Default::default(),
+    };
+
+    let remote_ciphers = Arc::new(Mutex::new(vec![legacy_remote_cipher]));
+    let put_payloads: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let ciphers_srv = Arc::clone(&remote_ciphers);
+    let puts_srv = Arc::clone(&put_payloads);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let ciphers_c = Arc::clone(&ciphers_srv);
+            let puts_c = Arc::clone(&puts_srv);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let h_end = pos + 4;
+                            header_end = Some(h_end);
+                            let headers = String::from_utf8_lossy(&raw[..h_end]);
+                            let clen = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(h_end + clen);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if raw.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let body_str = header_end
+                    .and_then(|h| std::str::from_utf8(&raw[h..]).ok())
+                    .unwrap_or("{}");
+
+                let (status, body) = if first_line.starts_with("GET /api/accounts/revision-date") {
+                    ("200 OK", "2026-12-04T09:05:00Z".to_string())
+                } else if first_line.starts_with("GET /api/sync") {
+                    let list = ciphers_c.lock().unwrap().clone();
+                    let payload = serde_json::json!({
+                        "profile": { "id": "acc-fido-heal", "email": "fidoheal@example.com" },
+                        "folders": [],
+                        "collections": [],
+                        "ciphers": list,
+                    });
+                    ("200 OK", payload.to_string())
+                } else if first_line.starts_with("PUT /api/ciphers/") {
+                    let mut val: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                    puts_c.lock().unwrap().push(val.clone());
+                    let id_part = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .trim_start_matches("/api/ciphers/");
+                    val["id"] = serde_json::json!(id_part);
+                    val["revisionDate"] = serde_json::json!("2026-12-04T09:05:00.000Z");
+                    let dto: CipherDto = serde_json::from_value(val).unwrap();
+                    *ciphers_c.lock().unwrap() = vec![dto.clone()];
+                    ("200 OK", serde_json::to_string(&dto).unwrap())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let storage = Storage::open_in_memory().unwrap();
+    let mut acc = make_test_account(
+        "acc-fido-heal",
+        "fidoheal@example.com",
+        &base_url,
+        &kdf,
+        protected,
+    );
+    acc.access_token = Some("tok-fido-heal".to_string());
+    storage.upsert_account(&acc).unwrap();
+
+    let core = AppCore::with_storage(
+        storage,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    core.session_unlock_password("FidoHeal#2026").await.unwrap();
+
+    // First sync pulls legacy cipher and automatically pushes repaired FIDO2 encoding
+    core.sync_now().await.unwrap();
+    let puts = put_payloads.lock().unwrap().clone();
+    assert_eq!(puts.len(), 1);
+    let f2_json = &puts[0]["login"]["fido2Credentials"][0];
+    let healed_uh = usk
+        .decrypt_string(f2_json["userHandle"].as_str().unwrap())
+        .unwrap()
+        .to_string();
+    let healed_cid = usk
+        .decrypt_string(f2_json["credentialId"].as_str().unwrap())
+        .unwrap()
+        .to_string();
+    assert_eq!(healed_uh, "-__-P--_PwE");
+    assert_eq!(healed_cid, format!("b64.{unprefixed_32_cid}"));
+    assert!(is_bitwarden_credential_id(&healed_cid));
+
+    let synced_item = core.item_get("cipher-fido-heal-1").unwrap().unwrap();
+    assert_eq!(synced_item.payload.passkeys.len(), 1);
+    assert_eq!(synced_item.payload.passkeys[0].user_handle, "-__-P--_PwE");
+
+    // Second sync must be a no-op (0 additional PUTs)
+    core.sync_now().await.unwrap();
+    assert_eq!(put_payloads.lock().unwrap().len(), 1);
+
+    server_task.abort();
+}

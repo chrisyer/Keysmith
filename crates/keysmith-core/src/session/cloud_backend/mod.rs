@@ -17,9 +17,9 @@ use crate::crypto::{
     stretch_master_key, unprotect_user_symmetric_key, KdfConfig, UserSymmetricKey,
 };
 use crate::domain::codec::{
-    cipher_to_item, collection_to_vault, decode_send_dto, draft_to_cipher,
+    cipher_to_item, collection_to_vault, decode_send_dto, decrypt_cipher_key, draft_to_cipher,
     draft_to_keysmith_envelope_cipher, encode_send_payload, encode_vault_meta, encode_vault_name,
-    folder_to_vault, new_uuid,
+    folder_to_vault, new_uuid, repair_cipher_fido2_for_bitwarden,
 };
 use crate::domain::{
     format_size_bytes, AccountMode, AccountProfileResponse, AccountSummary, AppSettings,

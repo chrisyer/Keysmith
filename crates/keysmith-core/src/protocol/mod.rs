@@ -495,6 +495,18 @@ pub struct CipherDto {
     pub extra: Map<String, Value>,
 }
 
+impl CipherDto {
+    /// Return the encrypted per-cipher symmetric key (`key` / `Key`) if present and non-empty.
+    pub fn cipher_key_enc(&self) -> Option<&str> {
+        self.extra
+            .get("key")
+            .or_else(|| self.extra.get("Key"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 pub(crate) fn normalize_utc_millis_iso(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -569,11 +581,7 @@ impl CipherCreateUpdatePayload {
             cipher_type: c.cipher_type,
             folder_id: c.folder_id.clone(),
             organization_id: c.organization_id.clone(),
-            key: c
-                .extra
-                .get("key")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+            key: c.cipher_key_enc().map(str::to_string),
             encrypted_for: resolved_encrypted_for,
             name: Some(c.name.clone().unwrap_or_default()),
             notes: c.notes.clone(),

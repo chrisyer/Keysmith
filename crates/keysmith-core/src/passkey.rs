@@ -359,6 +359,98 @@ fn decode_ed25519_signing_key(encoded: &str) -> Result<ed25519_dalek::SigningKey
     Err(CoreError::Crypto("解析 Ed25519 PKCS#8 私钥失败".to_string()))
 }
 
+/// Returns true if `input` is non-empty canonical unpadded Base64URL (`A-Za-z0-9-_`) acceptable to Bitwarden SDK.
+pub fn is_unpadded_b64u(input: &str) -> bool {
+    !input.is_empty()
+        && input
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && URL_SAFE_NO_PAD.decode(input).is_ok()
+}
+
+/// Returns true if `raw` matches Bitwarden SDK's accepted `credentialId` format (hyphenated UUID or `b64.<unpadded-b64u>`).
+pub fn is_bitwarden_credential_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("b64.") {
+        return is_unpadded_b64u(rest);
+    }
+    trimmed.len() == 36 && trimmed.contains('-') && Uuid::parse_str(trimmed).is_ok()
+}
+
+/// Normalize a passkey `user_handle` to Bitwarden-compatible unpadded Base64URL.
+pub fn normalize_bitwarden_user_handle(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_unpadded_b64u(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Ok(bytes) = decode_b64u_or_b64(trimmed) {
+        if !bytes.is_empty() {
+            return encode_b64u(&bytes);
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Normalize a passkey `credential_id` to Bitwarden SDK's expected UUID (16 bytes) or `b64.<unpadded-b64u>` format.
+pub fn normalize_bitwarden_credential_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_bitwarden_credential_id(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Ok(bytes) = decode_credential_id_bytes(trimmed) {
+        if !bytes.is_empty() {
+            if bytes.len() == 16 {
+                return Uuid::from_bytes(bytes.try_into().unwrap()).to_string();
+            }
+            return format!("b64.{}", encode_b64u(&bytes));
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Normalize a passkey private key (`keyValue`) to Bitwarden-compatible unpadded Base64URL PKCS#8 DER.
+pub fn normalize_bitwarden_key_value(raw: &str, algorithm: i32) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || ((trimmed.starts_with("2.") || trimmed.starts_with("0.")) && trimmed.contains('|'))
+    {
+        return trimmed.to_string();
+    }
+    if is_unpadded_b64u(trimmed) {
+        return trimmed.to_string();
+    }
+    if algorithm == COSE_ALG_EDDSA {
+        if let Ok(ed_key) = decode_ed25519_signing_key(trimmed) {
+            return encode_b64u(&encode_ed25519_pkcs8_der(&ed_key.to_bytes()));
+        }
+    } else if trimmed.starts_with("-----BEGIN") {
+        if let Ok(secret) = p256::SecretKey::from_pkcs8_pem(trimmed)
+            .or_else(|_| p256::SecretKey::from_sec1_pem(trimmed))
+        {
+            if let Ok(der) = secret.to_pkcs8_der() {
+                return encode_b64u(der.as_bytes());
+            }
+        }
+    } else if let Ok(der) = decode_b64u_or_b64(trimmed) {
+        if let Ok(secret) = p256::SecretKey::from_pkcs8_der(&der)
+            .or_else(|_| p256::SecretKey::from_sec1_der(&der))
+        {
+            if let Ok(pkcs8_der) = secret.to_pkcs8_der() {
+                return encode_b64u(pkcs8_der.as_bytes());
+            }
+        } else if !der.is_empty() {
+            return encode_b64u(&der);
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Deterministic WebAuthn Level 3 `prf` extension evaluation (`HMAC-SHA256` over `"WebAuthn PRF\0" || salt`).
 pub fn compute_prf_output(private_key_encoded: &str, salt_b64u: &str) -> Result<String, CoreError> {
     let key_raw = decode_b64u_or_b64(private_key_encoded)?;
@@ -643,7 +735,7 @@ pub fn create_passkey_credential(
         credential_id: cred_uuid.to_string(),
         rp_id: rp_id.clone(),
         rp_name,
-        user_handle: STANDARD.encode(&user_id_bytes),
+        user_handle: encode_b64u(&user_id_bytes),
         user_name,
         user_display_name,
         algorithm: chosen_alg,

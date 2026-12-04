@@ -440,27 +440,37 @@ impl CloudBackend {
         if local.cipher_type != 5 {
             return false;
         }
-        let has_non_empty = |s: Option<&str>| {
+        let has_non_empty = |s: Option<&str>, key: &UserSymmetricKey| {
             s.and_then(|enc| {
                 if enc.trim().is_empty() {
                     None
                 } else {
-                    usk.decrypt_string(enc).ok()
+                    key.decrypt_string(enc).ok()
                 }
             })
             .is_some_and(|plain| !plain.trim().is_empty())
         };
+        let local_per_key = decrypt_cipher_key(local, usk);
+        let local_eff = local_per_key.as_ref().unwrap_or(usk);
         let local_had_material = local
             .ssh_key
             .as_ref()
-            .is_some_and(|s| has_non_empty(s.private_key.as_deref()) || has_non_empty(s.public_key.as_deref()));
+            .is_some_and(|s| {
+                has_non_empty(s.private_key.as_deref(), local_eff)
+                    || has_non_empty(s.public_key.as_deref(), local_eff)
+            });
         if !local_had_material {
             return false;
         }
+        let remote_per_key = decrypt_cipher_key(remote, usk);
+        let remote_eff = remote_per_key.as_ref().unwrap_or(usk);
         let remote_has_material = remote
             .ssh_key
             .as_ref()
-            .is_some_and(|s| has_non_empty(s.private_key.as_deref()) || has_non_empty(s.public_key.as_deref()));
+            .is_some_and(|s| {
+                has_non_empty(s.private_key.as_deref(), remote_eff)
+                    || has_non_empty(s.public_key.as_deref(), remote_eff)
+            });
         !remote_has_material
     }
 

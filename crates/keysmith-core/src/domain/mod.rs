@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod equivalents;
 
+pub use codec::{decrypt_cipher_key, repair_cipher_fido2_for_bitwarden};
 pub use equivalents::{
     domains_are_equivalent, expand_equivalent_domains, is_domain_autofill_disabled, normalize_host,
     registrable_domain, DEFAULT_EQUIVALENT_DOMAIN_GROUPS,

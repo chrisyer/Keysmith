@@ -259,7 +259,7 @@ impl CloudBackend {
         item_id: &str,
         attachment_id: &str,
     ) -> Result<crate::domain::AttachmentDownloadResult, CoreError> {
-        let (mut account, usk, att_meta, remote_dto) = {
+        let (mut account, usk, att_meta, remote_dto, cipher_dto, base_key) = {
             let guard = self.read_state()?;
             guard.require_cloud()?;
             let acc = guard
@@ -282,12 +282,18 @@ impl CloudBackend {
                 .iter()
                 .find(|a| a.id == attachment_id)
                 .cloned();
-            let r_dto = cloud
-                .ciphers
-                .get(item_id)
+            let c_dto = cloud.ciphers.get(item_id).cloned();
+            let r_dto = c_dto
+                .as_ref()
                 .and_then(|c| c.attachments.iter().find(|a| a.id == attachment_id))
                 .cloned();
-            (acc, cloud.usk.clone(), meta, r_dto)
+            let b_key = c_dto
+                .as_ref()
+                .and_then(|c| c.organization_id.as_ref())
+                .and_then(|oid| cloud.org_keys.get(oid))
+                .unwrap_or(&cloud.usk)
+                .clone();
+            (acc, cloud.usk.clone(), meta, r_dto, c_dto, b_key)
         };
 
         if let Some(local) = self
@@ -335,8 +341,12 @@ impl CloudBackend {
 
             let dec_bytes =
                 if let Some(key_enc) = remote_dto.as_ref().and_then(|d| d.key.as_deref()) {
+                    let att_wrap_key = cipher_dto
+                        .as_ref()
+                        .and_then(|c| decrypt_cipher_key(c, &base_key));
+                    let eff_key = att_wrap_key.as_ref().unwrap_or(&base_key);
                     let att_key_bytes =
-                        decrypt_bytes_authenticated(key_enc, usk.enc_key(), usk.mac_key())?;
+                        decrypt_bytes_authenticated(key_enc, eff_key.enc_key(), eff_key.mac_key())?;
                     let att_key = UserSymmetricKey::from_bytes(&att_key_bytes)?;
                     if let Ok(text) = std::str::from_utf8(&bytes) {
                         if text.starts_with("2.") {
