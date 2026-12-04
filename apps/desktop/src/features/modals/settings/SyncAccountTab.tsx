@@ -1,4 +1,5 @@
 import {
+  Bug,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,7 +16,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { type RefObject, useEffect, useState } from 'react';
+import { type RefObject, useCallback, useEffect, useState } from 'react';
 import { KeyFileInput, type KeyFileSelection } from '../../../components/KeyFileInput';
 import { useI18n } from '../../../i18n';
 import { syncCurrentUserDetails } from '../../../services/passkey';
@@ -23,13 +24,19 @@ import { isLocalMode, tauriClient } from '../../../services/tauriClient';
 import { useSessionStore } from '../../../stores/sessionStore';
 import { useUiStore } from '../../../stores/uiStore';
 import { useVaultStore } from '../../../stores/vaultStore';
-import type { SyncMode } from '../../../types/domain';
+import type { DebugLogStatus, SyncMode } from '../../../types/domain';
 import { saveExportResult, tryNativePickFilePath } from '../../../utils/files';
 import { formatDateTime } from '../../../utils/format';
 import { formatLocalVaultError } from '../../../utils/localErrors';
 import { openExternalUrl } from '../../../utils/opener';
 import { formatShortcutMac } from '../../../utils/shortcuts';
 import type { EscapeInterceptorRef } from './types';
+
+function formatLogBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 interface SyncAccountTabProps {
   contentScrollRef: RefObject<HTMLDivElement | null>;
@@ -96,6 +103,40 @@ export function SyncAccountTab({ contentScrollRef, escapeInterceptorRef }: SyncA
   const [emergencyBusy, setEmergencyBusy] = useState(false);
   const [twoFactorDeviceRemembered, setTwoFactorDeviceRemembered] = useState(false);
   const [forgetting2faDevice, setForgetting2faDevice] = useState(false);
+  const [debugLogStatus, setDebugLogStatus] = useState<DebugLogStatus | null>(null);
+  const [debugLogViewerOpen, setDebugLogViewerOpen] = useState(false);
+  const [debugLogTail, setDebugLogTail] = useState('');
+  const [debugLogLoading, setDebugLogLoading] = useState(false);
+  const [debugLogBusy, setDebugLogBusy] = useState(false);
+
+  const refreshDebugLogStatus = useCallback(async () => {
+    try {
+      const status = await tauriClient.debugLogGetStatus();
+      setDebugLogStatus(status);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const loadDebugLogTail = useCallback(async () => {
+    setDebugLogLoading(true);
+    try {
+      const tail = await tauriClient.debugLogReadTail(65536);
+      setDebugLogTail(tail);
+    } catch (err) {
+      showToast({
+        label: dict.settings.debugLoggingTitle,
+        text: err instanceof Error ? err.message : String(err),
+        kind: 'warning',
+      });
+    } finally {
+      setDebugLogLoading(false);
+    }
+  }, [dict.settings.debugLoggingTitle, showToast]);
+
+  useEffect(() => {
+    void refreshDebugLogStatus();
+  }, [refreshDebugLogStatus, appSettings.debugLogging]);
 
   useEffect(() => {
     setConfirmLogout(false);
@@ -1108,6 +1149,189 @@ export function SyncAccountTab({ contentScrollRef, escapeInterceptorRef }: SyncA
                     </div>
                   </div>
                 )}
+
+                {/* Debug Logging */}
+                <div className="p-3.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col gap-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <Bug size={14} className="text-[var(--accent-primary)] shrink-0" />
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {dict.settings.debugLoggingTitle}
+                        </span>
+                        {debugLogStatus?.envOverride && (
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-medium">
+                            {dict.settings.debugLoggingEnvForced}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+                        {dict.settings.debugLoggingDesc}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label={dict.settings.debugLoggingTitle}
+                      disabled={Boolean(debugLogStatus?.envOverride) || debugLogBusy}
+                      checked={Boolean(appSettings.debugLogging) || Boolean(debugLogStatus?.envOverride)}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        setDebugLogBusy(true);
+                        try {
+                          await updateAppSettings({ debugLogging: next });
+                          await refreshDebugLogStatus();
+                          if (debugLogViewerOpen) {
+                            await loadDebugLogTail();
+                          }
+                        } catch (err) {
+                          showToast({
+                            label: dict.settings.debugLoggingTitle,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        } finally {
+                          setDebugLogBusy(false);
+                        }
+                      }}
+                      className="ks-checkbox shrink-0 mt-0.5"
+                    />
+                  </div>
+
+                  {debugLogStatus && (
+                    <div className="flex flex-col gap-1 text-[11.5px] text-[var(--text-secondary)]">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="shrink-0">{dict.settings.debugLoggingPath}</span>
+                        <span
+                          title={debugLogStatus.logFilePath}
+                          className="font-mono-tabular text-[var(--text-primary)] truncate text-right"
+                        >
+                          {debugLogStatus.logFilePath}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="shrink-0">{dict.settings.debugLoggingSize}</span>
+                        <span className="font-mono-tabular text-[var(--text-primary)]">
+                          {formatLogBytes(debugLogStatus.totalSizeBytes)}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={debugLogLoading}
+                      onClick={async () => {
+                        if (debugLogViewerOpen) {
+                          setDebugLogViewerOpen(false);
+                          return;
+                        }
+                        setDebugLogViewerOpen(true);
+                        await loadDebugLogTail();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                    >
+                      <FileText size={12} />
+                      {debugLogViewerOpen ? dict.settings.debugLoggingHideBtn : dict.settings.debugLoggingViewBtn}
+                    </button>
+
+                    {debugLogViewerOpen && (
+                      <button
+                        type="button"
+                        disabled={debugLogLoading}
+                        onClick={() => {
+                          void refreshDebugLogStatus();
+                          void loadDebugLogTail();
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw size={12} className={debugLogLoading ? 'animate-spin' : ''} />
+                        {dict.settings.debugLoggingRefreshBtn}
+                      </button>
+                    )}
+
+                    {debugLogViewerOpen && debugLogTail && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(debugLogTail);
+                          } catch {
+                            await tauriClient.clipboardCopySecret(
+                              debugLogTail,
+                              dict.settings.debugLoggingTitle,
+                              false,
+                            );
+                          }
+                          showToast({
+                            label: dict.settings.debugLoggingTitle,
+                            text: dict.settings.debugLoggingCopiedToast,
+                            kind: 'info',
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <Copy size={12} />
+                        {dict.settings.debugLoggingCopyBtn}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await tauriClient.debugLogOpenFolder();
+                        } catch (err) {
+                          showToast({
+                            label: dict.settings.debugLoggingTitle,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <FolderOpen size={12} />
+                      {dict.settings.debugLoggingOpenFolderBtn}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={debugLogBusy || (debugLogStatus?.fileCount ?? 0) === 0}
+                      onClick={async () => {
+                        setDebugLogBusy(true);
+                        try {
+                          const cleared = await tauriClient.debugLogClear();
+                          setDebugLogStatus(cleared);
+                          setDebugLogTail('');
+                          showToast({
+                            label: dict.settings.debugLoggingTitle,
+                            text: dict.settings.debugLoggingClearedToast,
+                            kind: 'info',
+                          });
+                        } catch (err) {
+                          showToast({
+                            label: dict.settings.debugLoggingTitle,
+                            text: err instanceof Error ? err.message : String(err),
+                            kind: 'warning',
+                          });
+                        } finally {
+                          setDebugLogBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--status-danger)]/35 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 text-xs font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 size={12} />
+                      {dict.settings.debugLoggingClearBtn}
+                    </button>
+                  </div>
+
+                  {debugLogViewerOpen && (
+                    <pre className="p-2.5 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] max-h-56 overflow-auto ks-scroll font-mono text-[11px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-all select-text">
+                      {debugLogTail || dict.settings.debugLoggingEmpty}
+                    </pre>
+                  )}
+                </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                   <button

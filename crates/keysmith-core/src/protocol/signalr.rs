@@ -456,31 +456,49 @@ async fn negotiate_connection_token(
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
-    let Ok(resp) = http
+    let resp = match http
         .post(format!("{}/hub/negotiate?negotiateVersion=1", ep.notifications_url))
         .bearer_auth(access_token)
         .send()
         .await
-    else {
-        return Ok(None);
+    {
+        Ok(r) => r,
+        Err(e) => {
+            crate::debug_log!(
+                "signalr",
+                "negotiate request failed: {}",
+                VaultwardenClient::format_reqwest_error(&e)
+            );
+            return Ok(None);
+        }
     };
-    if resp.status().as_u16() == 401 {
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        crate::debug_log!("signalr", "negotiate returned 401 Unauthorized");
         return Err(CoreError::Unauthorized(
             "SignalR negotiate 返回 401".to_string(),
         ));
     }
-    if !resp.status().is_success() {
+    if !status.is_success() {
+        crate::debug_log!("signalr", "negotiate returned HTTP {status}; skipping connectionToken");
         return Ok(None);
     }
     let Ok(json) = resp.json::<Value>().await else {
+        crate::debug_log!("signalr", "negotiate response was not valid JSON");
         return Ok(None);
     };
-    Ok(json
+    let token = json
         .get("connectionToken")
         .or_else(|| json.get("connectionId"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .filter(|s| !s.is_empty()))
+        .filter(|s| !s.is_empty());
+    crate::debug_log!(
+        "signalr",
+        "negotiate -> {status} (has_connection_token={})",
+        token.is_some()
+    );
+    Ok(token)
 }
 
 fn handshake_error_text(raw: &str) -> Option<String> {
@@ -520,6 +538,11 @@ async fn connect_and_handshake(
     ),
     CoreError,
 > {
+    crate::debug_log!(
+        "signalr",
+        "connecting {} (msgpack={use_msgpack})",
+        crate::debug_log::sanitize_url_for_log(hub_url)
+    );
     let mut request = hub_url
         .into_client_request()
         .map_err(|e| CoreError::Network(format!("构造 SignalR 请求失败: {e}")))?;
@@ -532,9 +555,13 @@ async fn connect_and_handshake(
         .await
         .map_err(|e| match e {
             tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status().as_u16() == 401 => {
+                crate::debug_log!("signalr", "WebSocket upgrade returned 401 Unauthorized");
                 CoreError::Unauthorized("SignalR WebSocket 返回 401".to_string())
             }
-            other => CoreError::Network(format!("连接 SignalR 失败: {other}")),
+            other => {
+                crate::debug_log!("signalr", "WebSocket connect failed (msgpack={use_msgpack}): {other}");
+                CoreError::Network(format!("连接 SignalR 失败: {other}"))
+            }
         })?;
 
     let (mut write, mut read) = ws_stream.split();
@@ -552,6 +579,7 @@ async fn connect_and_handshake(
         tokio::time::timeout(std::time::Duration::from_secs(5), read.next()).await
     {
         if let Some(err) = handshake_error_text(&ack) {
+            crate::debug_log!("signalr", "handshake rejected (msgpack={use_msgpack}): {err}");
             let _ = write.send(Message::Close(None)).await;
             return Err(CoreError::Network(format!("SignalR 握手被拒绝: {err}")));
         }
@@ -592,12 +620,21 @@ pub async fn run_signalr_session_with_policy(
             Ok(pair) => (true, pair),
             Err(CoreError::Unauthorized(msg)) => return Err(CoreError::Unauthorized(msg)),
             Err(_) => {
+                crate::debug_log!(
+                    "signalr",
+                    "msgpack handshake failed, retrying with json protocol"
+                );
                 // Retry once with JSON protocol if server rejected messagepack handshake
                 let pair = connect_and_handshake(&hub_url, access_token, false).await?;
                 (false, pair)
             }
         };
 
+    crate::debug_log!(
+        "signalr",
+        "connected (protocol={})",
+        if use_msgpack { "msgpack" } else { "json" }
+    );
     let _ = event_tx.send(SignalREvent::Connected).await;
     let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(20));
 
@@ -605,6 +642,7 @@ pub async fn run_signalr_session_with_policy(
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
+                    crate::debug_log!("signalr", "shutdown signaled; closing WebSocket");
                     let _ = write.send(Message::Close(None)).await;
                     let _ = event_tx.send(SignalREvent::Disconnected(None)).await;
                     break;
@@ -617,6 +655,7 @@ pub async fn run_signalr_session_with_policy(
                     Message::Text(PING_FRAME.to_string())
                 };
                 if write.send(ping_msg).await.is_err() {
+                    crate::debug_log!("signalr", "heartbeat ping failed; disconnecting");
                     let _ = event_tx.send(SignalREvent::Disconnected(Some("SignalR 心跳发送失败".to_string()))).await;
                     break;
                 }
@@ -628,6 +667,7 @@ pub async fn run_signalr_session_with_policy(
                             let _ = write.send(Message::Text(PING_FRAME.to_string())).await;
                         }
                         for ev in parse_signalr_frames(&txt) {
+                            crate::debug_log!("signalr", "event received: {ev:?}");
                             let is_close = matches!(ev, SignalREvent::Disconnected(_));
                             let _ = event_tx.send(ev).await;
                             if is_close {
@@ -647,6 +687,7 @@ pub async fn run_signalr_session_with_policy(
                             }
                         }
                         for ev in events {
+                            crate::debug_log!("signalr", "event received: {ev:?}");
                             let is_close = matches!(ev, SignalREvent::Disconnected(_));
                             let _ = event_tx.send(ev).await;
                             if is_close {
@@ -658,10 +699,12 @@ pub async fn run_signalr_session_with_policy(
                         let _ = write.send(Message::Pong(p)).await;
                     }
                     Some(Ok(Message::Close(_))) | None => {
+                        crate::debug_log!("signalr", "WebSocket stream closed");
                         let _ = event_tx.send(SignalREvent::Disconnected(None)).await;
                         break;
                     }
                     Some(Err(e)) => {
+                        crate::debug_log!("signalr", "WebSocket read error: {e}");
                         let _ = event_tx.send(SignalREvent::Disconnected(Some(e.to_string()))).await;
                         break;
                     }

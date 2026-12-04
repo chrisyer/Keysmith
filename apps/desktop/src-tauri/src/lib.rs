@@ -741,11 +741,23 @@ fn spawn_signalr_supervisor(
                             Some(SignalREvent::Connected) => {
                                 was_connected = true;
                                 reconnect_delay_secs = 5;
+                                keysmith_core::debug_log!("signalr", "desktop signalr connected");
                                 core.set_signalr_connected(true);
                                 let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
                                 bump_sync_poke(&sync_poke);
                             }
-                            Some(SignalREvent::Disconnected(_)) | None => {
+                            Some(SignalREvent::Disconnected(reason)) => {
+                                keysmith_core::debug_log!(
+                                    "signalr",
+                                    "desktop signalr disconnected: {}",
+                                    reason.as_deref().unwrap_or("closed")
+                                );
+                                core.set_signalr_connected(false);
+                                let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
+                                break;
+                            }
+                            None => {
+                                keysmith_core::debug_log!("signalr", "desktop signalr event channel closed");
                                 core.set_signalr_connected(false);
                                 let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
                                 break;
@@ -768,6 +780,7 @@ fn spawn_signalr_supervisor(
                                 }
                                 let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
                                 if disconnected {
+                                    keysmith_core::debug_log!("signalr", "desktop signalr disconnected during sync");
                                     core.set_signalr_connected(false);
                                     let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
                                     break;
@@ -783,6 +796,7 @@ fn spawn_signalr_supervisor(
             let is_unauthorized = matches!(session_res, Some(Err(CoreError::Unauthorized(_))));
 
             if is_unauthorized {
+                keysmith_core::debug_log!("signalr", "desktop signalr unauthorized (401); refreshing access token");
                 let _ = core.refresh_access_token().await;
                 reconnect_delay_secs = 1;
             } else if should_exit_on_poke || was_connected {
@@ -791,6 +805,14 @@ fn spawn_signalr_supervisor(
 
             let wait_secs = if is_unauthorized { 1 } else { reconnect_delay_secs };
             if !is_unauthorized {
+                if let Some(Err(ref err)) = session_res {
+                    keysmith_core::debug_log!(
+                        "signalr",
+                        "signalr session exited with error: {err}; retry in {wait_secs}s"
+                    );
+                } else {
+                    keysmith_core::debug_log!("signalr", "signalr reconnecting in {wait_secs}s");
+                }
                 reconnect_delay_secs = (reconnect_delay_secs * 2).min(30);
             }
 
@@ -965,9 +987,23 @@ fn spawn_auto_sync_loop(
                 pending_backoff_secs = 2;
                 let sync_on_unknown = just_unlocked;
                 just_unlocked = false;
-                if let Ok(true) = core.check_and_sync_if_changed(sync_on_unknown).await {
-                    emit_data_changed(&app, true, Vec::new(), Vec::new());
-                    let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
+                let prev_status = core.sync_get_status();
+                match core.check_and_sync_if_changed(sync_on_unknown).await {
+                    Ok(true) => {
+                        emit_data_changed(&app, true, Vec::new(), Vec::new());
+                        let _ = app.emit(EVENT_SYNC_STATUS, core.sync_get_status());
+                    }
+                    Ok(false) => {
+                        let next_status = core.sync_get_status();
+                        if next_status.state != prev_status.state
+                            || next_status.message != prev_status.message
+                        {
+                            let _ = app.emit(EVENT_SYNC_STATUS, next_status);
+                        }
+                    }
+                    Err(err) => {
+                        keysmith_core::debug_log!("sync", "background revision check failed: {err}");
+                    }
                 }
             }
 
@@ -1314,6 +1350,10 @@ pub fn run() {
             commands::app_install_update,
             commands::app_settings_get,
             commands::app_settings_update,
+            commands::debug_log_get_status,
+            commands::debug_log_read_tail,
+            commands::debug_log_clear,
+            commands::debug_log_open_folder,
             commands::local_vault_inspect_header,
             commands::local_vault_create,
             commands::local_vault_open,

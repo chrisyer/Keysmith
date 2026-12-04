@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod debug_log;
 pub mod domain;
 pub mod error;
 pub mod generator;

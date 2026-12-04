@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use keysmith_core::crypto::KdfConfig;
 use keysmith_core::domain::{
     AccountMode, AccountProfileResponse, AppSettings, AppSettingsPatch, AppUpdateInfo,
-    AttachmentDownloadResult, AuthStatus, ExportResult, FieldPurpose, FieldType,
+    AttachmentDownloadResult, AuthStatus, DebugLogStatus, ExportResult, FieldPurpose, FieldType,
     GeneratorHistoryEntry, GeneratorOptions, GeneratorResult, GitSshSigningStatus,
     ImportPreviewResult, ImportSummary, ItemAttachment, ItemDetail, ItemDraft, ItemFilter,
     ItemStats, ItemSummary, LocalSnapshotInfo, LocalSyncResult, LocalVaultChangeCredentialsInput,

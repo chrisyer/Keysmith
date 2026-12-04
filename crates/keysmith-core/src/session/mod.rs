@@ -18,7 +18,7 @@ use crate::crypto::{
 };
 use crate::domain::{
     AccountMode, AccountProfileResponse, AccountSummary, AppSettings, AppSettingsPatch,
-    AttachmentDownloadResult, ExportResult, GeneratorHistoryEntry, GeneratorOptions,
+    AttachmentDownloadResult, DebugLogStatus, ExportResult, GeneratorHistoryEntry, GeneratorOptions,
     GeneratorResult, ImportPreviewResult, ImportSummary, ItemAttachment, ItemDetail, ItemDraft,
     ItemFilter, ItemStats, ItemSummary, LocalSnapshotInfo, LocalSyncResult,
     LocalVaultChangeCredentialsInput, LocalVaultCreateInput, LocalVaultHeaderInfo,
@@ -314,6 +314,14 @@ impl AppCore {
             .unwrap_or(false);
         biometric.set_legacy_keychain_fallback(macos_legacy_fallback);
 
+        let debug_logging = all_settings
+            .get("debug_logging")
+            .map(|s| s == "true")
+            .unwrap_or(false);
+        if let Some(dir) = storage.db_dir() {
+            crate::debug_log::configure(dir.join("logs"), debug_logging);
+        }
+
         let client = VaultwardenClient::new();
         if let Some(ref acc) = account {
             let allow_http = all_settings
@@ -396,6 +404,12 @@ impl AppCore {
             }
         };
         core_state.refresh_pin_status(&storage);
+        crate::debug_log!(
+            "core",
+            "AppCore initialized (version={}, mode={:?})",
+            env!("CARGO_PKG_VERSION"),
+            core_state.mode
+        );
 
         let state = Arc::new(RwLock::new(core_state));
         let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -1970,7 +1984,67 @@ impl AppCore {
                 }
             }
         }
+        if let Some(enabled) = patch.debug_logging {
+            self.storage.set_app_setting(
+                "debug_logging",
+                if enabled { "true" } else { "false" },
+            )?;
+            if let Some(dir) = self.storage.db_dir() {
+                let logs_dir = dir.join("logs");
+                if !enabled && crate::debug_log::is_enabled() {
+                    crate::debug_log::write_line_to_dir(
+                        &logs_dir,
+                        "core",
+                        "debug logging disabled via settings",
+                        crate::debug_log::MAX_LOG_FILE_BYTES,
+                    );
+                }
+                crate::debug_log::configure(logs_dir.clone(), enabled);
+                if enabled {
+                    crate::debug_log::write_line_to_dir(
+                        &logs_dir,
+                        "core",
+                        "debug logging enabled via settings",
+                        crate::debug_log::MAX_LOG_FILE_BYTES,
+                    );
+                }
+            } else {
+                crate::debug_log::set_enabled(enabled);
+            }
+        }
         self.app_settings_get()
+    }
+
+    pub fn debug_log_dir(&self) -> Result<PathBuf, CoreError> {
+        if let Some(dir) = self.storage.db_dir() {
+            return Ok(dir.join("logs"));
+        }
+        let default_db = Storage::default_db_path()?;
+        let base = default_db
+            .parent()
+            .ok_or_else(|| CoreError::Storage("无法解析调试日志目录".to_string()))?;
+        Ok(base.join("logs"))
+    }
+
+    pub fn debug_log_status(&self) -> Result<DebugLogStatus, CoreError> {
+        let dir = self.debug_log_dir()?;
+        let setting_enabled = self
+            .app_settings_get()
+            .map(|s| s.debug_logging)
+            .unwrap_or(false);
+        Ok(crate::debug_log::inspect_status(&dir, setting_enabled))
+    }
+
+    pub fn debug_log_read_tail(&self, max_bytes: Option<usize>) -> Result<String, CoreError> {
+        let dir = self.debug_log_dir()?;
+        let clamped = max_bytes.unwrap_or(64 * 1024).clamp(1024, 512 * 1024);
+        crate::debug_log::read_tail(&dir, clamped)
+    }
+
+    pub fn debug_log_clear(&self) -> Result<DebugLogStatus, CoreError> {
+        let dir = self.debug_log_dir()?;
+        crate::debug_log::clear_logs(&dir)?;
+        self.debug_log_status()
     }
 
     pub fn checkpoint_storage(&self) -> Result<(), CoreError> {

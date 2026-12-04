@@ -1053,6 +1053,8 @@ pub struct AppSettings {
     pub sync_mode: String,
     #[serde(default = "default_false_val")]
     pub macos_login_keychain_fallback: bool,
+    #[serde(default = "default_false_val")]
+    pub debug_logging: bool,
 }
 
 fn default_ssh_approval_policy() -> String {
@@ -1096,6 +1098,7 @@ impl Default for AppSettings {
             snapshot_keep_count: 5,
             sync_mode: "auto".to_string(),
             macos_login_keychain_fallback: false,
+            debug_logging: false,
         }
     }
 }
@@ -1117,6 +1120,18 @@ pub struct AppSettingsPatch {
     pub snapshot_keep_count: Option<usize>,
     pub sync_mode: Option<String>,
     pub macos_login_keychain_fallback: Option<bool>,
+    pub debug_logging: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugLogStatus {
+    pub enabled: bool,
+    pub env_override: bool,
+    pub log_dir: String,
+    pub log_file_path: String,
+    pub total_size_bytes: u64,
+    pub file_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -643,3 +643,67 @@ pub async fn app_settings_update(
     Ok(updated)
 }
 
+fn open_dir_in_file_manager(dir: &std::path::Path) -> Result<String, CoreError> {
+    let path_str = dir.to_string_lossy().to_string();
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&path_str);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(&path_str);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&path_str);
+        c
+    };
+    cmd.spawn()
+        .map_err(|e| CoreError::Internal(format!("无法打开日志目录: {e}")))?;
+    Ok(path_str)
+}
+
+#[tauri::command]
+pub async fn debug_log_get_status(
+    state: State<'_, AppState>,
+) -> Result<DebugLogStatus, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.debug_log_status()).await?
+}
+
+#[tauri::command]
+pub async fn debug_log_read_tail(
+    state: State<'_, AppState>,
+    max_bytes: Option<usize>,
+) -> Result<String, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.debug_log_read_tail(max_bytes)).await?
+}
+
+#[tauri::command]
+pub async fn debug_log_clear(
+    state: State<'_, AppState>,
+) -> Result<DebugLogStatus, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || core.debug_log_clear()).await?
+}
+
+#[tauri::command]
+pub async fn debug_log_open_folder(
+    state: State<'_, AppState>,
+) -> Result<String, CoreError> {
+    let core = Arc::clone(&state.core);
+    run_blocking(move || {
+        let dir = core.debug_log_dir()?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| CoreError::Storage(format!("创建日志目录失败: {e}")))?;
+        keysmith_core::storage::harden_dir_permissions(&dir);
+        open_dir_in_file_manager(&dir)
+    })
+    .await?
+}

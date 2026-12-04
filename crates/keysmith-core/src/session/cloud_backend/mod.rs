@@ -372,6 +372,10 @@ pub(crate) fn load_app_settings(
         .get("macos_login_keychain_fallback")
         .map(|s| s == "true")
         .unwrap_or(false);
+    let debug_logging = raw
+        .get("debug_logging")
+        .map(|s| s == "true")
+        .unwrap_or(false);
 
     Ok(AppSettings {
         language,
@@ -389,6 +393,7 @@ pub(crate) fn load_app_settings(
         snapshot_keep_count,
         sync_mode,
         macos_login_keychain_fallback,
+        debug_logging,
     })
 }
 

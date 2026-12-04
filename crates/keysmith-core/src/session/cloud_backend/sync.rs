@@ -61,8 +61,9 @@ impl CloudBackend {
         if !Self::server_stripped_ssh_key(local_dto, &remote, &usk) {
             return Ok(remote);
         }
-        eprintln!(
-            "[keysmith sync] remote stripped sshKey on cipher_type=5 ({}); falling back to Keysmith v1 envelope",
+        crate::debug_log!(
+            "sync",
+            "remote stripped sshKey on cipher_type=5 ({}); falling back to Keysmith v1 envelope",
             remote.id
         );
         let decoded = cipher_to_item(local_dto, &usk)?;
@@ -219,6 +220,10 @@ impl CloudBackend {
                     .storage
                     .count_pending_dirty(&account.id)
                     .unwrap_or(0);
+                crate::debug_log!(
+                    "sync",
+                    "sync_now failed -> Error (pending={pending_count}): {err}"
+                );
                 if let Ok(mut guard) = self.write_state() {
                     guard.sync_status.state = SyncStateKind::Error;
                     guard.sync_status.pending_count = pending_count;
@@ -235,6 +240,12 @@ impl CloudBackend {
         usk_opt: Option<UserSymmetricKey>,
         org_keys: HashMap<String, UserSymmetricKey>,
     ) -> Result<SyncStatus, CoreError> {
+        let sync_started = std::time::Instant::now();
+        crate::debug_log!(
+            "sync",
+            "sync_now start (server={})",
+            crate::debug_log::sanitize_url_for_log(&account.server_url)
+        );
         let client = self.client.clone();
         let server_url = account.server_url.clone();
         let mut sync_resp = match self
@@ -251,6 +262,11 @@ impl CloudBackend {
                     .storage
                     .count_pending_dirty(&account.id)
                     .unwrap_or(0);
+                crate::debug_log!(
+                    "sync",
+                    "pull failed -> Offline (pending={pending_count}, {}ms): {e}",
+                    sync_started.elapsed().as_millis()
+                );
                 let mut guard = self.write_state()?;
                 guard.sync_status.state = SyncStateKind::Offline;
                 guard.sync_status.pending_count = pending_count;
@@ -282,6 +298,20 @@ impl CloudBackend {
             .into_iter()
             .filter(|v| v.dirty_op.is_some())
             .collect();
+        let dirty_ciphers: Vec<StoredCipher> = self
+            .storage
+            .list_ciphers(&account.id)?
+            .into_iter()
+            .filter(|c| c.dirty_op.is_some())
+            .collect();
+        if !dirty_vaults.is_empty() || !dirty_ciphers.is_empty() {
+            crate::debug_log!(
+                "sync",
+                "pushing dirty changes (vaults={}, ciphers={})",
+                dirty_vaults.len(),
+                dirty_ciphers.len()
+            );
+        }
 
         let mut folder_id_remap: HashMap<String, String> = HashMap::new();
         for sv in dirty_vaults {
@@ -298,7 +328,7 @@ impl CloudBackend {
                     {
                         Ok(()) => actually_pushed = true,
                         Err(e) => {
-                            eprintln!("[keysmith sync] folder create {} failed: {e}", sv.id);
+                            crate::debug_log!("sync", "folder create {} failed: {e}", sv.id);
                             push_errors.push(format!("文件夹创建失败: {e}"));
                         }
                     }
@@ -316,8 +346,9 @@ impl CloudBackend {
                         {
                             Ok(()) => actually_pushed = true,
                             Err(e) => {
-                                eprintln!(
-                                    "[keysmith sync] folder recreate {} failed: {e}",
+                                crate::debug_log!(
+                                    "sync",
+                                    "folder recreate {} failed: {e}",
                                     sv.id
                                 );
                                 push_errors.push(format!("文件夹同步失败: {e}"));
@@ -364,8 +395,9 @@ impl CloudBackend {
                                 {
                                     Ok(()) => actually_pushed = true,
                                     Err(e2) => {
-                                        eprintln!(
-                                            "[keysmith sync] folder recreate after 404 {} failed: {e2}",
+                                        crate::debug_log!(
+                                            "sync",
+                                            "folder recreate after 404 {} failed: {e2}",
                                             sv.id
                                         );
                                         push_errors.push(format!("文件夹同步失败: {e2}"));
@@ -373,7 +405,7 @@ impl CloudBackend {
                                 }
                             }
                             Err(e) => {
-                                eprintln!("[keysmith sync] folder update {} failed: {e}", sv.id);
+                                crate::debug_log!("sync", "folder update {} failed: {e}", sv.id);
                                 push_errors.push(format!("文件夹更新失败: {e}"));
                             }
                         }
@@ -405,7 +437,7 @@ impl CloudBackend {
                                 actually_pushed = true;
                             }
                             Err(e) => {
-                                eprintln!("[keysmith sync] folder delete {} failed: {e}", sv.id);
+                                crate::debug_log!("sync", "folder delete {} failed: {e}", sv.id);
                                 push_errors.push(format!("文件夹删除失败: {e}"));
                             }
                         }
@@ -421,13 +453,6 @@ impl CloudBackend {
             .iter()
             .cloned()
             .map(|c| (c.id.clone(), c))
-            .collect();
-
-        let dirty_ciphers: Vec<StoredCipher> = self
-            .storage
-            .list_ciphers(&account.id)?
-            .into_iter()
-            .filter(|c| c.dirty_op.is_some())
             .collect();
 
         for sc in dirty_ciphers {
@@ -467,7 +492,7 @@ impl CloudBackend {
                     {
                         Ok(()) => actually_pushed = true,
                         Err(e) => {
-                            eprintln!("[keysmith sync] cipher create {} failed: {e}", sc.id);
+                            crate::debug_log!("sync", "cipher create {} failed: {e}", sc.id);
                             push_errors.push(format!("条目创建失败: {e}"));
                         }
                     }
@@ -480,8 +505,9 @@ impl CloudBackend {
                         {
                             Ok(()) => actually_pushed = true,
                             Err(e) => {
-                                eprintln!(
-                                    "[keysmith sync] cipher recreate missing remote {} failed: {e}",
+                                crate::debug_log!(
+                                    "sync",
+                                    "cipher recreate missing remote {} failed: {e}",
                                     sc.id
                                 );
                                 push_errors.push(format!("条目同步失败: {e}"));
@@ -544,8 +570,9 @@ impl CloudBackend {
                                     actually_pushed = true;
                                 }
                                 Err(e) => {
-                                    eprintln!(
-                                        "[keysmith sync] conflict copy create {} failed: {e}",
+                                    crate::debug_log!(
+                                        "sync",
+                                        "conflict copy create {} failed: {e}",
                                         sc.id
                                     );
                                     push_errors.push(format!("冲突副本保存失败: {e}"));
@@ -607,8 +634,9 @@ impl CloudBackend {
                                 {
                                     Ok(()) => actually_pushed = true,
                                     Err(e2) => {
-                                        eprintln!(
-                                            "[keysmith sync] cipher recreate after 404 {} failed: {e2}",
+                                        crate::debug_log!(
+                                            "sync",
+                                            "cipher recreate after 404 {} failed: {e2}",
                                             sc.id
                                         );
                                         push_errors.push(format!("条目同步失败: {e2}"));
@@ -616,8 +644,9 @@ impl CloudBackend {
                                 }
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "[keysmith sync] cipher update {} failed: {e}",
+                                crate::debug_log!(
+                                    "sync",
+                                    "cipher update {} failed: {e}",
                                     dto.id
                                 );
                                 push_errors.push(format!("条目更新失败: {e}"));
@@ -651,7 +680,7 @@ impl CloudBackend {
                                 actually_pushed = true;
                             }
                             Err(e) => {
-                                eprintln!("[keysmith sync] cipher trash {} failed: {e}", dto.id);
+                                crate::debug_log!("sync", "cipher trash {} failed: {e}", dto.id);
                                 push_errors.push(format!("移入废纸篓失败: {e}"));
                             }
                         }
@@ -666,8 +695,9 @@ impl CloudBackend {
                         {
                             Ok(()) => actually_pushed = true,
                             Err(e) => {
-                                eprintln!(
-                                    "[keysmith sync] cipher restore-recreate {} failed: {e}",
+                                crate::debug_log!(
+                                    "sync",
+                                    "cipher restore-recreate {} failed: {e}",
                                     sc.id
                                 );
                                 push_errors.push(format!("条目恢复失败: {e}"));
@@ -698,8 +728,9 @@ impl CloudBackend {
                                 {
                                     Ok(()) => actually_pushed = true,
                                     Err(e2) => {
-                                        eprintln!(
-                                            "[keysmith sync] cipher restore after 404 {} failed: {e2}",
+                                        crate::debug_log!(
+                                            "sync",
+                                            "cipher restore after 404 {} failed: {e2}",
                                             sc.id
                                         );
                                         push_errors.push(format!("条目恢复失败: {e2}"));
@@ -707,8 +738,9 @@ impl CloudBackend {
                                 }
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "[keysmith sync] cipher restore {} failed: {e}",
+                                crate::debug_log!(
+                                    "sync",
+                                    "cipher restore {} failed: {e}",
                                     dto.id
                                 );
                                 push_errors.push(format!("条目恢复失败: {e}"));
@@ -746,7 +778,7 @@ impl CloudBackend {
                                 actually_pushed = true;
                             }
                             Err(e) => {
-                                eprintln!("[keysmith sync] cipher delete {} failed: {e}", dto.id);
+                                crate::debug_log!("sync", "cipher delete {} failed: {e}", dto.id);
                                 push_errors.push(format!("彻底删除失败: {e}"));
                             }
                         }
@@ -817,15 +849,17 @@ impl CloudBackend {
                     {
                         Ok(mut updated_remote) => {
                             Self::preserve_local_fido2_if_stripped(&repaired, &mut updated_remote);
-                            eprintln!(
-                                "[keysmith sync] repaired Bitwarden FIDO2 credential encoding for cipher {}",
+                            crate::debug_log!(
+                                "sync",
+                                "repaired Bitwarden FIDO2 credential encoding for cipher {}",
                                 updated_remote.id
                             );
                             *c = updated_remote;
                         }
                         Err(e) => {
-                            eprintln!(
-                                "[keysmith sync] best-effort FIDO2 repair skipped for cipher {}: {e}",
+                            crate::debug_log!(
+                                "sync",
+                                "best-effort FIDO2 repair skipped for cipher {}: {e}",
                                 c.id
                             );
                         }
@@ -970,6 +1004,18 @@ impl CloudBackend {
             };
             guard.sync_status.clone()
         };
+        crate::debug_log!(
+            "sync",
+            "sync_now finished (state={:?}, pending={}, {}ms{})",
+            out_status.state,
+            out_status.pending_count,
+            sync_started.elapsed().as_millis(),
+            out_status
+                .message
+                .as_deref()
+                .map(|m| format!(", message={m}"))
+                .unwrap_or_default()
+        );
         let _ = self.purge_expired_trash().await;
         self.maybe_create_scheduled_snapshot();
         Ok(out_status)
@@ -980,7 +1026,7 @@ impl CloudBackend {
         sync_if_revision_unknown: bool,
     ) -> Result<bool, CoreError> {
         self.require_cloud()?;
-        let (mut account, prev_rev) = {
+        let (mut account, prev_rev, prev_state) = {
             let guard = self.read_state()?;
             guard.require_cloud()?;
             let Some(unlocked) = guard.unlocked.as_ref() else {
@@ -1001,7 +1047,8 @@ impl CloudBackend {
                 return Ok(false);
             }
             let rev = guard.last_server_revision.clone();
-            (acc, rev)
+            let st = guard.sync_status.state.clone();
+            (acc, rev, st)
         };
 
         let pending_count = self.storage.count_pending_dirty(&account.id)?;
@@ -1032,14 +1079,21 @@ impl CloudBackend {
             Some(ref p) => !remote_rev.is_empty() && p != &remote_rev,
             None => sync_if_revision_unknown,
         };
+        let needs_recovery = matches!(prev_state, SyncStateKind::Offline | SyncStateKind::Error);
+        crate::debug_log!(
+            "sync",
+            "check_and_sync_if_changed (prev_state={prev_state:?}, changed={changed}, needs_recovery={needs_recovery}, remote_rev={remote_rev})"
+        );
 
-        if changed {
+        if changed || needs_recovery {
             let st = self.sync_now().await?;
-            if st.state == SyncStateKind::Idle && !remote_rev.is_empty() {
-                let stored_rev = self.persist_server_revision(&account.id, Some(remote_rev));
-                if let Ok(mut guard) = self.write_state() {
-                    if guard.last_server_revision.is_none() {
-                        guard.last_server_revision = stored_rev;
+            if st.state == SyncStateKind::Idle {
+                if !remote_rev.is_empty() {
+                    let stored_rev = self.persist_server_revision(&account.id, Some(remote_rev));
+                    if let Ok(mut guard) = self.write_state() {
+                        if guard.last_server_revision.is_none() {
+                            guard.last_server_revision = stored_rev;
+                        }
                     }
                 }
                 return Ok(true);

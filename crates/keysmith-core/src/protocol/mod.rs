@@ -932,7 +932,7 @@ pub async fn check_github_latest_release(
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(VaultwardenClient::format_reqwest_error(&e)))?;
 
     if !resp.status().is_success() {
         return Err(CoreError::Network(format!(
@@ -942,16 +942,20 @@ pub async fn check_github_latest_release(
     }
 
     let selected: Option<GitHubReleaseDto> = if include_prereleases {
-        let list: Vec<GitHubReleaseDto> = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Network(format!("Failed to parse release metadata: {e}")))?;
+        let list: Vec<GitHubReleaseDto> = resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "Failed to parse release metadata: {}",
+                VaultwardenClient::format_reqwest_error(&e)
+            ))
+        })?;
         select_best_github_release(&list, true).cloned()
     } else {
-        let dto: GitHubReleaseDto = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Network(format!("Failed to parse release metadata: {e}")))?;
+        let dto: GitHubReleaseDto = resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "Failed to parse release metadata: {}",
+                VaultwardenClient::format_reqwest_error(&e)
+            ))
+        })?;
         Some(dto).filter(|r| !r.draft && !r.prerelease)
     };
 
@@ -1243,7 +1247,11 @@ impl VaultwardenClient {
     pub fn new() -> Self {
         let http = Client::builder()
             .user_agent(bitwarden_desktop_user_agent())
-            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(60))
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -1479,6 +1487,24 @@ impl VaultwardenClient {
         collapse_and_truncate(trimmed, 240)
     }
 
+    pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
+        use std::error::Error as StdError;
+        let mut parts: Vec<String> = Vec::new();
+        let first = crate::debug_log::redact_text(&err.to_string());
+        if !first.is_empty() {
+            parts.push(first);
+        }
+        let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+        while let Some(src) = cur {
+            let msg = crate::debug_log::redact_text(&src.to_string());
+            if !msg.is_empty() && parts.last() != Some(&msg) {
+                parts.push(msg);
+            }
+            cur = src.source();
+        }
+        parts.join(": ")
+    }
+
     fn map_http_status_err(status: StatusCode, op: &str, body: &str) -> CoreError {
         if status == StatusCode::UNAUTHORIZED {
             return CoreError::Unauthorized(format!("{op} 返回 401"));
@@ -1504,17 +1530,19 @@ impl VaultwardenClient {
         let resp = Self::with_bw_headers(self.http.get(format!("{}/config", ep.api_url)))
             .send()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             return Err(CoreError::Network(format!(
                 "服务器返回状态码 {}",
                 resp.status()
             )));
         }
-        let cfg: ServerConfigDto = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析 /api/config 响应失败: {e}")))?;
+        let cfg: ServerConfigDto = resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析 /api/config 响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })?;
         let disable_reg = cfg
             .settings
             .as_ref()
@@ -1552,16 +1580,18 @@ impl VaultwardenClient {
         .json(&serde_json::json!({ "email": email }))
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "Prelogin 失败", &text));
         }
-        let body: PreloginResponse = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析 Prelogin 响应失败: {e}")))?;
+        let body: PreloginResponse = resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析 Prelogin 响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })?;
         let cfg: KdfConfig = body.into();
         cfg.validate()?;
         Ok(cfg)
@@ -1633,13 +1663,13 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
 
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
 
         if !status.is_success() {
             if let Ok(json) = serde_json::from_str::<Value>(&text) {
@@ -1745,7 +1775,7 @@ impl VaultwardenClient {
         }))
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1780,7 +1810,7 @@ impl VaultwardenClient {
         }))
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -1801,6 +1831,7 @@ impl VaultwardenClient {
         refresh_token: &str,
     ) -> Result<TokenResponse, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let form = [
             ("grant_type", "refresh_token"),
             ("client_id", "desktop"),
@@ -1814,12 +1845,30 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "POST /connect/token (refresh) request failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let text = resp.text().await.map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "POST /connect/token (refresh) body read failed (status={status}, {}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
+        crate::debug_log!(
+            "http",
+            "POST /connect/token (refresh) -> {status} ({}ms)",
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             return Err(CoreError::auth(format!("刷新 Token 失败 ({status}): {text}")));
         }
@@ -1873,7 +1922,7 @@ impl VaultwardenClient {
                     .json(&payload)
                     .send()
                     .await
-                    .map_err(|e| CoreError::Network(e.to_string()))?;
+                    .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
                     if finish_resp.status().is_success() {
                         return Ok(());
                     }
@@ -1891,7 +1940,7 @@ impl VaultwardenClient {
         .json(&payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -1902,24 +1951,110 @@ impl VaultwardenClient {
 
     pub async fn sync(&self, server_url: &str, access_token: &str) -> Result<SyncResponse, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
-        let resp = Self::with_bw_headers(
-            self.http
-                .get(format!("{}/sync?excludeDomains=false", ep.api_url))
-                .bearer_auth(access_token),
-        )
-        .send()
-        .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
-        if !status.is_success() {
-            return Err(Self::map_http_status_err(status, "同步失败", &text));
+        let sync_url = format!("{}/sync?excludeDomains=false", ep.api_url);
+        let mut force_identity = false;
+
+        for attempt in 1..=2 {
+            let started = std::time::Instant::now();
+            let mut req =
+                Self::with_bw_headers(self.http.get(&sync_url).bearer_auth(access_token));
+            if force_identity {
+                req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+            }
+            crate::debug_log!(
+                "http",
+                "GET {} (attempt={attempt}, force_identity={force_identity})",
+                crate::debug_log::sanitize_url_for_log(&sync_url)
+            );
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let detail = Self::format_reqwest_error(&e);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    crate::debug_log!(
+                        "http",
+                        "GET /sync request failed (attempt={attempt}, elapsed={elapsed_ms}ms): {detail}"
+                    );
+                    if attempt == 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    return Err(CoreError::Network(detail));
+                }
+            };
+
+            let status = resp.status();
+            let content_encoding = resp
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let content_length = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_string();
+
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    let detail = Self::format_reqwest_error(&e);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    crate::debug_log!(
+                        "http",
+                        "GET /sync body read failed (attempt={attempt}, status={status}, encoding={}, content_length={content_length}, elapsed={elapsed_ms}ms): {detail}",
+                        if content_encoding.is_empty() { "none" } else { &content_encoding }
+                    );
+                    if attempt == 1 {
+                        if e.is_decode() && !e.is_timeout() {
+                            force_identity = true;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    return Err(CoreError::Network(detail));
+                }
+            };
+
+            let elapsed_ms = started.elapsed().as_millis();
+            if !status.is_success() {
+                crate::debug_log!(
+                    "http",
+                    "GET /sync -> HTTP {status} ({elapsed_ms}ms, {} bytes)",
+                    text.len()
+                );
+                return Err(Self::map_http_status_err(status, "同步失败", &text));
+            }
+
+            match serde_json::from_str::<SyncResponse>(&text) {
+                Ok(parsed) => {
+                    crate::debug_log!(
+                        "http",
+                        "GET /sync -> {status} ({elapsed_ms}ms, {} bytes, encoding={}, ciphers={}, folders={}, collections={}, sends={})",
+                        text.len(),
+                        if content_encoding.is_empty() { "none" } else { &content_encoding },
+                        parsed.ciphers.len(),
+                        parsed.folders.len(),
+                        parsed.collections.len(),
+                        parsed.sends.len()
+                    );
+                    return Ok(parsed);
+                }
+                Err(e) => {
+                    crate::debug_log!(
+                        "http",
+                        "GET /sync JSON parse error ({elapsed_ms}ms, {} bytes): {e}",
+                        text.len()
+                    );
+                    return Err(CoreError::Network(format!("解析同步数据失败: {e}")));
+                }
+            }
         }
-        serde_json::from_str(&text)
-            .map_err(|e| CoreError::Network(format!("解析同步数据失败: {e}")))
+
+        unreachable!("sync retry loop always returns on attempt 2")
     }
 
     pub async fn update_equivalent_domains(
@@ -1937,12 +2072,12 @@ impl VaultwardenClient {
         .json(req)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         if !status.is_success() {
             return Err(Self::map_http_status_err(
                 status,
@@ -1960,6 +2095,7 @@ impl VaultwardenClient {
         access_token: &str,
     ) -> Result<String, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let resp = Self::with_bw_headers(
             self.http
                 .get(format!("{}/accounts/revision-date", ep.api_url))
@@ -1967,16 +2103,40 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "GET /accounts/revision-date failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let text = resp.text().await.map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "GET /accounts/revision-date body failed (status={status}, {}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         if !status.is_success() {
+            crate::debug_log!(
+                "http",
+                "GET /accounts/revision-date -> HTTP {status} ({}ms)",
+                started.elapsed().as_millis()
+            );
             return Err(Self::map_http_status_err(status, "获取同步版本失败", &text));
         }
-        Ok(text.trim().trim_matches('"').to_string())
+        let rev = text.trim().trim_matches('"').to_string();
+        crate::debug_log!(
+            "http",
+            "GET /accounts/revision-date -> {status} ({}ms, rev={rev})",
+            started.elapsed().as_millis()
+        );
+        Ok(rev)
     }
 
     pub async fn create_folder(
@@ -1986,6 +2146,7 @@ impl VaultwardenClient {
         name_enc: &str,
     ) -> Result<FolderDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let resp = Self::with_bw_headers(
             self.http
                 .post(format!("{}/folders", ep.api_url))
@@ -1994,15 +2155,31 @@ impl VaultwardenClient {
         .json(&serde_json::json!({ "name": name_enc }))
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "POST /folders failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "POST /folders -> {status} ({}ms)",
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "创建文件夹失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析文件夹响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析文件夹响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn update_folder(
@@ -2013,6 +2190,7 @@ impl VaultwardenClient {
         name_enc: &str,
     ) -> Result<FolderDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let resp = Self::with_bw_headers(
             self.http
                 .put(format!("{}/folders/{id}", ep.api_url))
@@ -2021,15 +2199,31 @@ impl VaultwardenClient {
         .json(&serde_json::json!({ "name": name_enc }))
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "PUT /folders/{id} failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "PUT /folders/{id} -> {status} ({}ms)",
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "更新文件夹失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析文件夹响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析文件夹响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn delete_folder(
@@ -2039,6 +2233,7 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let resp = Self::with_bw_headers(
             self.http
                 .delete(format!("{}/folders/{id}", ep.api_url))
@@ -2046,8 +2241,21 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "DELETE /folders/{id} failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "DELETE /folders/{id} -> {status} ({}ms)",
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "删除文件夹失败", &text));
@@ -2063,6 +2271,7 @@ impl VaultwardenClient {
         encrypted_for: &str,
     ) -> Result<CipherDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let payload = CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for));
         let resp = Self::with_bw_headers(
             self.http
@@ -2072,15 +2281,33 @@ impl VaultwardenClient {
         .json(&payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "POST /ciphers (type={}) failed ({}ms): {detail}",
+                cipher.cipher_type,
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "POST /ciphers (type={}) -> {status} ({}ms)",
+            cipher.cipher_type,
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "创建条目失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析条目响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析条目响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn update_cipher(
@@ -2092,6 +2319,7 @@ impl VaultwardenClient {
         encrypted_for: &str,
     ) -> Result<CipherDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let payload = CipherCreateUpdatePayload::from_cipher(cipher, Some(encrypted_for));
         let resp = Self::with_bw_headers(
             self.http
@@ -2101,15 +2329,33 @@ impl VaultwardenClient {
         .json(&payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "PUT /ciphers/{id} (type={}) failed ({}ms): {detail}",
+                cipher.cipher_type,
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "PUT /ciphers/{id} (type={}) -> {status} ({}ms)",
+            cipher.cipher_type,
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "更新条目失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析条目响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析条目响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn share_cipher(
@@ -2134,15 +2380,18 @@ impl VaultwardenClient {
         .json(&payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "共享条目至组织失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析组织条目响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析组织条目响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn update_cipher_collections(
@@ -2164,15 +2413,18 @@ impl VaultwardenClient {
         .json(&payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "更新组织集合失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析集合更新响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析集合更新响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn trash_cipher(
@@ -2182,6 +2434,7 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let resp = Self::with_bw_headers(
             self.http
                 .put(format!("{}/ciphers/{id}/delete", ep.api_url))
@@ -2189,8 +2442,21 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "PUT /ciphers/{id}/delete failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "PUT /ciphers/{id}/delete -> {status} ({}ms)",
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "移入回收站失败", &text));
@@ -2205,6 +2471,7 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<CipherDto, CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let resp = Self::with_bw_headers(
             self.http
                 .put(format!("{}/ciphers/{id}/restore", ep.api_url))
@@ -2212,15 +2479,31 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "PUT /ciphers/{id}/restore failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "PUT /ciphers/{id}/restore -> {status} ({}ms)",
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "恢复条目失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析恢复响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析恢复响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn delete_cipher_permanent(
@@ -2230,6 +2513,7 @@ impl VaultwardenClient {
         id: &str,
     ) -> Result<(), CoreError> {
         let ep = self.resolve_request_endpoints(server_url)?;
+        let started = std::time::Instant::now();
         let resp = Self::with_bw_headers(
             self.http
                 .delete(format!("{}/ciphers/{id}", ep.api_url))
@@ -2237,8 +2521,21 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| {
+            let detail = Self::format_reqwest_error(&e);
+            crate::debug_log!(
+                "http",
+                "DELETE /ciphers/{id} failed ({}ms): {detail}",
+                started.elapsed().as_millis()
+            );
+            CoreError::Network(detail)
+        })?;
         let status = resp.status();
+        crate::debug_log!(
+            "http",
+            "DELETE /ciphers/{id} -> {status} ({}ms)",
+            started.elapsed().as_millis()
+        );
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "永久删除条目失败", &text));
@@ -2259,7 +2556,7 @@ impl VaultwardenClient {
         let part = multipart::Part::bytes(encrypted_bytes)
             .file_name(file_name_enc.to_string())
             .mime_str("application/octet-stream")
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let form = multipart::Form::new()
             .text("key", key_enc.to_string())
             .part("data", part);
@@ -2272,15 +2569,18 @@ impl VaultwardenClient {
         .multipart(form)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "上传附件失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析附件响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析附件响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn delete_attachment(
@@ -2301,7 +2601,7 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2336,16 +2636,18 @@ impl VaultwardenClient {
             )
             .send()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
             let status = meta_resp.status();
             if !status.is_success() {
                 let text = meta_resp.text().await.unwrap_or_default();
                 return Err(Self::map_http_status_err(status, "获取附件信息失败", &text));
             }
-            let att: CipherAttachmentDto = meta_resp
-                .json()
-                .await
-                .map_err(|e| CoreError::Network(format!("解析附件元数据失败: {e}")))?;
+            let att: CipherAttachmentDto = meta_resp.json().await.map_err(|e| {
+                CoreError::Network(format!(
+                    "解析附件元数据失败: {}",
+                    Self::format_reqwest_error(&e)
+                ))
+            })?;
             let u = att
                 .url
                 .ok_or_else(|| CoreError::Network("服务端未返回附件下载地址".to_string()))?;
@@ -2363,7 +2665,7 @@ impl VaultwardenClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -2372,7 +2674,7 @@ impl VaultwardenClient {
         resp.bytes()
             .await
             .map(|b| b.to_vec())
-            .map_err(|e| CoreError::Network(e.to_string()))
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))
     }
 
     pub async fn fetch_favicon_bytes(
@@ -2430,7 +2732,7 @@ impl VaultwardenClient {
             .header("Add-Padding", "true")
             .send()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             return Err(CoreError::Network(format!(
                 "HIBP 查询失败 ({})",
@@ -2439,7 +2741,7 @@ impl VaultwardenClient {
         }
         resp.text()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))
     }
 
     pub async fn list_sends(
@@ -2455,12 +2757,12 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         if !status.is_success() {
             return Err(Self::map_http_status_err(status, "获取 Send 列表失败", &text));
         }
@@ -2490,15 +2792,18 @@ impl VaultwardenClient {
         .json(payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "创建 Send 失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析 Send 响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析 Send 响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn create_file_send(
@@ -2519,14 +2824,14 @@ impl VaultwardenClient {
         .json(payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
 
         let v2_status = v2_resp.status();
         if v2_status.is_success() {
             let body_text = v2_resp
                 .text()
                 .await
-                .map_err(|e| CoreError::Network(e.to_string()))?;
+                .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
             let v2: SendFileV2Response = serde_json::from_str(&body_text)
                 .map_err(|e| CoreError::Network(format!("解析 Send 文件元数据失败: {e}")))?;
 
@@ -2564,18 +2869,18 @@ impl VaultwardenClient {
                     .body(encrypted_file_bytes)
                     .send()
                     .await
-                    .map_err(|e| CoreError::Network(e.to_string()))?
+                    .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?
             } else {
                 let part = multipart::Part::bytes(encrypted_file_bytes)
                     .file_name(encrypted_file_name.to_string())
                     .mime_str("application/octet-stream")
-                    .map_err(|e| CoreError::Network(e.to_string()))?;
+                    .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
                 let form = multipart::Form::new().part("data", part);
                 Self::with_bw_headers(self.http.post(&upload_url).bearer_auth(access_token))
                     .multipart(form)
                     .send()
                     .await
-                    .map_err(|e| CoreError::Network(e.to_string()))?
+                    .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?
             };
             let up_status = up_resp.status();
             if !up_status.is_success() {
@@ -2601,7 +2906,7 @@ impl VaultwardenClient {
         let part = multipart::Part::bytes(encrypted_file_bytes)
             .file_name(encrypted_file_name.to_string())
             .mime_str("application/octet-stream")
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+            .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let form = multipart::Form::new()
             .text("model", model_json)
             .part("data", part);
@@ -2613,15 +2918,18 @@ impl VaultwardenClient {
         .multipart(form)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "创建文件 Send 失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析文件 Send 响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析文件 Send 响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn update_send(
@@ -2640,15 +2948,18 @@ impl VaultwardenClient {
         .json(payload)
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "更新 Send 失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析 Send 响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析 Send 响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn remove_send_password(
@@ -2665,15 +2976,18 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Self::map_http_status_err(status, "移除 Send 密码失败", &text));
         }
-        resp.json()
-            .await
-            .map_err(|e| CoreError::Network(format!("解析 Send 响应失败: {e}")))
+        resp.json().await.map_err(|e| {
+            CoreError::Network(format!(
+                "解析 Send 响应失败: {}",
+                Self::format_reqwest_error(&e)
+            ))
+        })
     }
 
     pub async fn delete_send(
@@ -2690,7 +3004,7 @@ impl VaultwardenClient {
         )
         .send()
         .await
-        .map_err(|e| CoreError::Network(e.to_string()))?;
+        .map_err(|e| CoreError::Network(Self::format_reqwest_error(&e)))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();

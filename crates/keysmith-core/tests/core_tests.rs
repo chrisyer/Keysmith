@@ -7207,3 +7207,295 @@ async fn sync_auto_heals_legacy_standard_b64_fido2_user_handle() {
 
     server_task.abort();
 }
+
+#[test]
+fn debug_logging_setting_defaults_off_and_persists_tail_and_clear() {
+    let tmp = std::env::temp_dir().join(format!(
+        "keysmith-debug-log-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let db_path = tmp.join("keysmith.db");
+
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let core = AppCore::with_storage(
+            storage,
+            Arc::new(MockBiometricStore::default()),
+            Arc::new(NoopClipboardManager),
+        )
+        .unwrap();
+
+        let initial_settings = core.app_settings_get().unwrap();
+        assert!(!initial_settings.debug_logging);
+
+        let initial_status = core.debug_log_status().unwrap();
+        assert!(!initial_status.enabled);
+        assert_eq!(initial_status.file_count, 0);
+        assert_eq!(initial_status.total_size_bytes, 0);
+        assert_eq!(core.debug_log_read_tail(None).unwrap(), "");
+
+        // Enable debug logging via AppSettingsPatch
+        let updated = core
+            .app_settings_update(AppSettingsPatch {
+                debug_logging: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.debug_logging);
+
+        let enabled_status = core.debug_log_status().unwrap();
+        assert!(enabled_status.enabled);
+        assert_eq!(enabled_status.file_count, 1);
+        assert!(enabled_status.total_size_bytes > 0);
+        assert!(std::path::Path::new(&enabled_status.log_file_path).exists());
+
+        // Write a sanitized diagnostic entry directly to the isolated temp log directory
+        keysmith_core::debug_log::write_line_to_dir(
+            std::path::Path::new(&enabled_status.log_dir),
+            "http",
+            "Authorization: Bearer topsecret_jwt https://vault.example.com/hub?id=conn_secret&excludeDomains=false",
+            keysmith_core::debug_log::MAX_LOG_FILE_BYTES,
+        );
+
+        let tail = core.debug_log_read_tail(None).unwrap();
+        assert!(tail.contains("debug logging enabled via settings"));
+        assert!(tail.contains("Bearer [REDACTED]"));
+        assert!(tail.contains("id=[REDACTED]"));
+        assert!(tail.contains("excludeDomains=false"));
+        assert!(!tail.contains("topsecret_jwt"));
+        assert!(!tail.contains("conn_secret"));
+
+        // Clear logs
+        let cleared = core.debug_log_clear().unwrap();
+        assert_eq!(cleared.file_count, 0);
+        assert_eq!(cleared.total_size_bytes, 0);
+        assert_eq!(core.debug_log_read_tail(None).unwrap(), "");
+
+        // Disable debug logging and verify persistence
+        let disabled = core
+            .app_settings_update(AppSettingsPatch {
+                debug_logging: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!disabled.debug_logging);
+        core.checkpoint_storage().unwrap();
+    }
+
+    // Reopen storage and verify setting persisted as disabled
+    let storage2 = Storage::open(&db_path).unwrap();
+    let core2 = AppCore::with_storage(
+        storage2,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    assert!(!core2.app_settings_get().unwrap().debug_logging);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn sync_retries_truncated_body_supports_gzip_and_recovers_from_offline() {
+    use keysmith_core::domain::SyncStateKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let kdf = KdfConfig::default();
+    let mk = derive_master_key("SyncRetry#2026", "syncretry@example.com", &kdf).unwrap();
+    let stretched = stretch_master_key(&mk).unwrap();
+    let usk = UserSymmetricKey::generate();
+    let protected = protect_user_symmetric_key(&usk, &stretched).unwrap();
+
+    let cipher_dto = CipherDto {
+        id: "cipher-gzip-1".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: vec![],
+        cipher_type: 1,
+        name: Some(usk.encrypt_string("Gzip Sync Item").unwrap()),
+        notes: None,
+        favorite: false,
+        login: Some(CipherLoginDto {
+            username: Some(usk.encrypt_string("alice").unwrap()),
+            password: Some(usk.encrypt_string("pass123").unwrap()),
+            totp: None,
+            uris: vec![],
+            fido2_credentials: vec![],
+            extra: Default::default(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: None,
+        fields: vec![],
+        password_history: vec![],
+        attachments: vec![],
+        reprompt: Some(0),
+        revision_date: Some("2026-12-04T10:00:00.000Z".to_string()),
+        creation_date: Some("2026-12-04T10:00:00.000Z".to_string()),
+        deleted_date: None,
+        extra: Default::default(),
+    };
+
+    // Mode 0: flaky first attempt (truncated body on sync call #1, gzipped valid JSON on #2)
+    // Mode 1: always return truncated body (triggers Offline after retries exhaust)
+    // Mode 2: healthy gzipped JSON response
+    let server_mode = Arc::new(AtomicUsize::new(0));
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let saw_gzip_header = Arc::new(Mutex::new(false));
+
+    let mode_srv = Arc::clone(&server_mode);
+    let sync_calls_srv = Arc::clone(&sync_calls);
+    let saw_gzip_srv = Arc::clone(&saw_gzip_header);
+    let cipher_srv = cipher_dto.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mode_c = Arc::clone(&mode_srv);
+            let calls_c = Arc::clone(&sync_calls_srv);
+            let gzip_c = Arc::clone(&saw_gzip_srv);
+            let cipher_c = cipher_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                if req.to_ascii_lowercase().contains("accept-encoding:")
+                    && req.to_ascii_lowercase().contains("gzip")
+                {
+                    *gzip_c.lock().unwrap() = true;
+                }
+
+                if first_line.starts_with("GET /api/accounts/revision-date") {
+                    let body = "\"rev-100\"";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+
+                if first_line.starts_with("GET /api/sync") {
+                    let call_idx = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mode = mode_c.load(Ordering::SeqCst);
+                    if mode == 1 || (mode == 0 && call_idx == 1) {
+                        // Claim 5000 bytes Content-Length but close after 22 bytes so reqwest hits decode EOF
+                        let partial = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{\"profile\":{\"id\":\"acc";
+                        let _ = sock.write_all(partial).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+
+                    let payload = serde_json::json!({
+                        "profile": { "id": "acc-sync-retry", "email": "syncretry@example.com" },
+                        "folders": [],
+                        "collections": [],
+                        "ciphers": [cipher_c],
+                    });
+                    let mut gz = flate2::write::GzEncoder::new(
+                        Vec::new(),
+                        flate2::Compression::default(),
+                    );
+                    gz.write_all(payload.to_string().as_bytes()).unwrap();
+                    let compressed = gz.finish().unwrap();
+
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        compressed.len()
+                    );
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let _ = sock.write_all(&compressed).await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let storage = Storage::open_in_memory().unwrap();
+    let mut acc = make_test_account(
+        "acc-sync-retry",
+        "syncretry@example.com",
+        &base_url,
+        &kdf,
+        protected,
+    );
+    acc.access_token = Some("tok-sync-retry".to_string());
+    storage.upsert_account(&acc).unwrap();
+
+    let core = AppCore::with_storage(
+        storage,
+        Arc::new(MockBiometricStore::default()),
+        Arc::new(NoopClipboardManager),
+    )
+    .unwrap();
+    core.session_unlock_password("SyncRetry#2026").await.unwrap();
+
+    // 1. Truncated attempt #1 automatically retries and succeeds on gzipped attempt #2
+    let st1 = core.sync_now().await.unwrap();
+    assert_eq!(st1.state, SyncStateKind::Idle);
+    assert!(st1.message.is_none());
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+    assert!(*saw_gzip_header.lock().unwrap());
+    assert!(core.item_get("cipher-gzip-1").unwrap().is_some());
+
+    // 2. Both attempts truncated -> enters Offline with detailed source error chain (not bare message)
+    server_mode.store(1, Ordering::SeqCst);
+    let st2 = core.sync_now().await.unwrap();
+    assert_eq!(st2.state, SyncStateKind::Offline);
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 4);
+    let err_msg = st2.message.as_deref().unwrap_or("");
+    assert!(
+        err_msg.contains("error decoding response body"),
+        "expected decode error prefix, got: {err_msg}"
+    );
+    assert!(
+        err_msg.len() > "网络请求失败: error decoding response body".len(),
+        "expected expanded std::error::Error source chain detail, got: {err_msg}"
+    );
+
+    // 3. Server recovers without changing revision-date -> check_and_sync_if_changed(false) must retry and clear Offline
+    server_mode.store(2, Ordering::SeqCst);
+    let recovered = core.check_and_sync_if_changed(false).await.unwrap();
+    assert!(recovered);
+    let st3 = core.sync_get_status();
+    assert_eq!(st3.state, SyncStateKind::Idle);
+    assert!(st3.message.is_none());
+
+    // 4. Subsequent check with unchanged revision while Idle is a clean no-op
+    let calls_before = sync_calls.load(Ordering::SeqCst);
+    assert!(!core.check_and_sync_if_changed(false).await.unwrap());
+    assert_eq!(sync_calls.load(Ordering::SeqCst), calls_before);
+
+    server_task.abort();
+}
+

@@ -634,6 +634,7 @@ export interface AppSettings {
   snapshotKeepCount?: number;
   syncMode?: SyncMode;
   macosLoginKeychainFallback?: boolean;
+  debugLogging?: boolean;
 }
 
 export interface AppSettingsPatch {
@@ -652,6 +653,16 @@ export interface AppSettingsPatch {
   snapshotKeepCount?: number;
   syncMode?: SyncMode;
   macosLoginKeychainFallback?: boolean;
+  debugLogging?: boolean;
+}
+
+export interface DebugLogStatus {
+  enabled: boolean;
+  envOverride: boolean;
+  logDir: string;
+  logFilePath: string;
+  totalSizeBytes: number;
+  fileCount: number;
 }
 
 export interface SshAgentStatus {

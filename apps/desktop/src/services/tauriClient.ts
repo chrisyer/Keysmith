@@ -9,6 +9,7 @@ import type {
   AttachmentDownloadResult,
   AuthStatus,
   BrowserIntegrationStatus,
+  DebugLogStatus,
   ExportFormat,
   ExportResult,
   GeneratorHistoryEntry,
@@ -439,6 +440,10 @@ export interface KeysmithClient {
   appInstallUpdate(version?: string): Promise<void>;
   appSettingsGet(): Promise<AppSettings>;
   appSettingsUpdate(patch: AppSettingsPatch): Promise<AppSettings>;
+  debugLogGetStatus(): Promise<DebugLogStatus>;
+  debugLogReadTail(maxBytes?: number): Promise<string>;
+  debugLogClear(): Promise<DebugLogStatus>;
+  debugLogOpenFolder(): Promise<string>;
   platformGetCapabilities(): Promise<PlatformCapabilities>;
   appQuit(): Promise<void>;
 }
@@ -1201,6 +1206,22 @@ class KeysmithTauriClient implements KeysmithClient {
     return invokeCore<AppSettings>('app_settings_update', { patch });
   }
 
+  debugLogGetStatus(): Promise<DebugLogStatus> {
+    return invokeCore<DebugLogStatus>('debug_log_get_status');
+  }
+
+  debugLogReadTail(maxBytes?: number): Promise<string> {
+    return invokeCore<string>('debug_log_read_tail', { maxBytes: maxBytes ?? null });
+  }
+
+  debugLogClear(): Promise<DebugLogStatus> {
+    return invokeCore<DebugLogStatus>('debug_log_clear');
+  }
+
+  debugLogOpenFolder(): Promise<string> {
+    return invokeCore<string>('debug_log_open_folder');
+  }
+
   platformGetCapabilities(): Promise<PlatformCapabilities> {
     return invokeCore<PlatformCapabilities>('platform_get_capabilities');
   }
@@ -1324,6 +1345,7 @@ class KeysmithPrototypeClient implements KeysmithClient {
     snapshotKeepCount: 5,
     syncMode: 'auto',
     macosLoginKeychainFallback: false,
+    debugLogging: false,
   };
 
   private session: SessionState = {
@@ -3435,6 +3457,38 @@ class KeysmithPrototypeClient implements KeysmithClient {
     };
     this.emit('ui:settings_changed', { ...this.appSettings });
     return this.appSettingsGet();
+  }
+
+  async debugLogGetStatus(): Promise<DebugLogStatus> {
+    const enabled = Boolean(this.appSettings.debugLogging);
+    return {
+      enabled,
+      envOverride: false,
+      logDir: '~/Library/Application Support/dev.keysmith.desktop/logs',
+      logFilePath: '~/Library/Application Support/dev.keysmith.desktop/logs/keysmith-debug.log',
+      totalSizeBytes: enabled ? 256 : 0,
+      fileCount: enabled ? 1 : 0,
+    };
+  }
+
+  async debugLogReadTail(_maxBytes?: number): Promise<string> {
+    if (!this.appSettings.debugLogging) return '';
+    return `${new Date().toISOString()} [core] debug logging enabled via settings\n`;
+  }
+
+  async debugLogClear(): Promise<DebugLogStatus> {
+    return {
+      enabled: Boolean(this.appSettings.debugLogging),
+      envOverride: false,
+      logDir: '~/Library/Application Support/dev.keysmith.desktop/logs',
+      logFilePath: '~/Library/Application Support/dev.keysmith.desktop/logs/keysmith-debug.log',
+      totalSizeBytes: 0,
+      fileCount: 0,
+    };
+  }
+
+  async debugLogOpenFolder(): Promise<string> {
+    return '~/Library/Application Support/dev.keysmith.desktop/logs';
   }
 
   async platformGetCapabilities(): Promise<PlatformCapabilities> {

@@ -1740,6 +1740,7 @@ async fn e2e_local_snapshots_scheduled_metadata_keep_count_and_path_traversal_gu
             snapshot_interval_days: Some(0),
             snapshot_keep_count: Some(5),
             macos_login_keychain_fallback: None,
+            debug_logging: None,
             sync_mode: None,
         })
         .unwrap();
@@ -1762,6 +1763,7 @@ async fn e2e_local_snapshots_scheduled_metadata_keep_count_and_path_traversal_gu
             snapshot_interval_days: Some(1),
             snapshot_keep_count: Some(5),
             macos_login_keychain_fallback: None,
+            debug_logging: None,
             sync_mode: None,
         })
         .unwrap();
