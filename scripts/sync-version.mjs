@@ -66,12 +66,9 @@ if (fs.existsSync(lockPath)) {
   }
 }
 
-replaceAllSemverOccurrences('README.md', (text) =>
-  text.replaceAll(
-    `raw.githubusercontent.com/chrisyer/Keysmith/v${oldVersion}/install.sh`,
-    `raw.githubusercontent.com/chrisyer/Keysmith/v${version}/install.sh`,
-  ),
-);
+replaceAllSemverOccurrences('README.md');
+replaceAllSemverOccurrences('apps/browser-extension/popup.html');
+replaceAllSemverOccurrences('apps/browser-extension/popup.js');
 replaceAllSemverOccurrences('website/app.js');
 replaceAllSemverOccurrences('website/index.html');
 

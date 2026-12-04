@@ -927,7 +927,7 @@ mod tests {
             .join("browser-extension");
         assert_eq!(
             read_extension_manifest_version(Some(&repo_ext_dir)).as_deref(),
-            Some("0.2.0")
+            Some(env!("CARGO_PKG_VERSION"))
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
