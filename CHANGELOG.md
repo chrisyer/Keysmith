@@ -2,6 +2,23 @@
 
 All notable changes to Keysmith will be documented in this file.
 
+## [0.2.4] - 2026-12-04
+
+### Bug Fixes
+- **Windows Native File Dialogs (UTF-8, Focus, Escaping & Extensions)**: Enforce UTF-8 console output (`[Console]::OutputEncoding` / `$OutputEncoding` and `[Console]::Out.Write`), attach a hidden `TopMost` owner window (`ShowInTaskbar = $false`), escape single quotes and control characters, enable `AddExtension` / `DefaultExt`, and propagate PowerShell stderr errors in `pick_native_file` and `save_native_file`.
+- **Windows Default Downloads & Home Resolution**: Prioritize `USERPROFILE` over `HOME` and skip `XDG_DOWNLOAD_DIR` on Windows in both desktop default downloads resolution and CLI home resolution.
+- **Windows App Data ACL Repair & Biometric Directory Alignment**: Include `local-vaults` and `snapshots` in startup NTFS ACL repair (`repair_and_harden_app_data_dir`) and align Windows biometric storage directory resolution with `resolve_app_data_dir()` before falling back to `LOCALAPPDATA`.
+- **Non-macOS Floating Window Focus**: Stop `activate_app_foreground` from forcefully showing a hidden `"main"` window on Windows and Linux when opening Quick Access, Generator, or Large Type windows.
+- **macOS LaunchAgent Plist XML Escaping**: Escape XML special characters in the executable path when writing the macOS LaunchAgent plist.
+- **Firefox Native Messaging Host Support (Desktop & CLI)**: Recognize multi-argument Chromium/Firefox NMH invocations across desktop and CLI, auto-install Firefox NMH manifests on macOS (`~/Library/Application Support/Mozilla/NativeMessagingHosts`), Linux (`~/.mozilla/native-messaging-hosts`), and Windows (`HKCU\Software\Mozilla\NativeMessagingHosts\...`), and add `ks install-nmh --firefox` plus Windows registry registration to the CLI.
+- **CLI SSH Agent Default Socket Path**: Resolve the default CLI SSH agent socket path from `default_app_data_dir()` instead of a hardcoded macOS path.
+- **Preferences Launch-at-Login Rollback**: Execute `set_launch_at_login` before mutating SQLite preferences in `session_update_preferences`, propagating errors and rolling back shortcut/autostart state on failure.
+- **Windows SSH Config Guard**: Disallow enabling or fixing Unix-socket `IdentityAgent` blocks in `~/.ssh/config` on Windows while still allowing disabling/cleanup.
+
+### Improvements
+- **Windows System Locale Detection**: Detect the user's Windows preferred language natively via `GetUserDefaultLocaleName` (`Win32_Globalization`).
+- **Linux Single-Instance Lock & Foreground Wakeup**: Guard Linux desktop launches with a non-blocking `flock` on `keysmith.lock`, wake the running instance over the Unix IPC socket on second launch, and release the lock cleanly on exit and updater restarts.
+
 ## [0.2.3] - 2026-12-04
 
 ### Bug Fixes
