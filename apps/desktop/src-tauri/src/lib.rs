@@ -7,7 +7,7 @@ pub mod nmh;
 #[cfg(target_os = "windows")]
 pub mod windows_native;
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1025,12 +1025,105 @@ fn spawn_auto_sync_loop(
     });
 }
 
+static STARTUP_COMPLETED: AtomicBool = AtomicBool::new(false);
+static STARTUP_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_sddl_for_directory(sid: &str) -> String {
+    format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_sddl_for_file(sid: &str) -> String {
+    format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_sddl_for_named_pipe(sid: &str) -> String {
+    format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)")
+}
+
+fn write_startup_error_log(dir: &std::path::Path, msg: &str) -> Option<std::path::PathBuf> {
+    let _ = std::fs::create_dir_all(dir);
+    let log_path = dir.join("startup-error.log");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[unix:{ts}] {msg}\n");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()))
+        .ok()?;
+    Some(log_path)
+}
+
+fn record_startup_failure(msg: &str) {
+    if STARTUP_ERROR_REPORTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let logged_path = crate::ipc_socket::resolve_app_data_dir()
+        .and_then(|dir| write_startup_error_log(&dir, msg));
+    eprintln!("{msg}");
+    #[cfg(target_os = "windows")]
+    {
+        let detail = match logged_path {
+            Some(path) => format!("{msg}\n\nDiagnostic log:\n{}", path.display()),
+            None => msg.to_string(),
+        };
+        crate::windows_native::show_startup_error_dialog(&detail);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = logged_path;
+}
+
 fn load_tauri_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let initial_open_path = std::env::args()
+        .skip(1)
+        .find(|arg| arg.to_ascii_lowercase().ends_with(".keysmith") && std::path::Path::new(arg).is_file());
+
+    #[cfg(target_os = "windows")]
+    let _single_instance_guard = match crate::windows_native::acquire_single_instance_mutex() {
+        Some(guard) => guard,
+        None => {
+            crate::ipc_socket::notify_existing_instance(initial_open_path.as_deref());
+            return;
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = crate::ipc_socket::resolve_app_data_dir() {
+        let _ = crate::windows_native::repair_and_harden_app_data_dir(&dir);
+    }
+
+    STARTUP_COMPLETED.store(false, Ordering::SeqCst);
+    STARTUP_ERROR_REPORTED.store(false, Ordering::SeqCst);
+    let prev_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !STARTUP_COMPLETED.load(Ordering::SeqCst) {
+            let location = info
+                .location()
+                .map(|l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_default();
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic payload".to_string()
+            };
+            record_startup_failure(&format!("Keysmith startup panic{location}: {payload}"));
+        }
+        prev_panic_hook(info);
+    }));
+
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -1047,17 +1140,24 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
     let app = builder
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             set_app_dock_icon(DOCK_ICON_PNG);
             cleanup_stale_qr_temp_files();
 
             let biometric = Arc::new(MacosBiometricKeyStore::new());
             let clipboard = Arc::new(MacosClipboard::new(handle.clone()));
-            let core = Arc::new(
-                AppCore::new(biometric, clipboard)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
-            );
+            let core = match AppCore::new(biometric, clipboard) {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    let msg = format!("Keysmith failed to initialize vault storage: {e}");
+                    record_startup_failure(&msg);
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        msg,
+                    )));
+                }
+            };
 
             let (signalr_poke, signalr_poke_rx) = watch::channel(0u64);
             let (sync_poke, sync_poke_rx) = watch::channel(0u64);
@@ -1066,10 +1166,6 @@ pub fn run() {
                 .app_settings_get()
                 .map(|s| s.language)
                 .unwrap_or_else(|_| "system".to_string());
-
-            let initial_open_path = std::env::args()
-                .skip(1)
-                .find(|arg| arg.to_ascii_lowercase().ends_with(".keysmith") && std::path::Path::new(arg).is_file());
 
             app.manage(AppState {
                 core: Arc::clone(&core),
@@ -1231,6 +1327,7 @@ pub fn run() {
                 );
             });
 
+            STARTUP_COMPLETED.store(true, Ordering::SeqCst);
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -1378,21 +1475,7 @@ pub fn run() {
         .build(load_tauri_context())
         .unwrap_or_else(|err| {
             let msg = format!("error while building Keysmith Tauri application: {err}");
-            if let Some(dir) = crate::ipc_socket::resolve_app_data_dir() {
-                let _ = std::fs::create_dir_all(&dir);
-                let log_path = dir.join("startup-error.log");
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let line = format!("[unix:{ts}] {msg}\n");
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                    .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-            }
-            eprintln!("{msg}");
+            record_startup_failure(&msg);
             panic!("{msg}");
         });
 
@@ -1440,10 +1523,15 @@ pub fn run() {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     let _ = state.core.checkpoint_storage();
                 }
+                #[cfg(target_os = "windows")]
+                crate::windows_native::release_single_instance_mutex();
             }
             _ => {}
         }
     });
+
+    #[cfg(target_os = "windows")]
+    drop(_single_instance_guard);
 }
 
 #[cfg(test)]
@@ -1477,5 +1565,38 @@ mod tests {
             decoded_str.starts_with("untrusted comment:"),
             "plugins.updater.pubkey must start with 'untrusted comment:', got: {decoded_str}"
         );
+    }
+
+    #[test]
+    fn windows_directory_sddl_preserves_oici_inheritance() {
+        let sid = "S-1-5-21-123";
+        let dir_sddl = super::windows_sddl_for_directory(sid);
+        assert!(dir_sddl.starts_with("D:P"));
+        assert!(dir_sddl.contains("(A;OICI;FA;;;S-1-5-21-123)"));
+        assert!(dir_sddl.contains("(A;OICI;FA;;;SY)"));
+
+        let file_sddl = super::windows_sddl_for_file(sid);
+        assert_eq!(file_sddl, "D:P(A;;FA;;;S-1-5-21-123)(A;;FA;;;SY)");
+        assert!(!file_sddl.contains("OICI"));
+
+        let pipe_sddl = super::windows_sddl_for_named_pipe(sid);
+        assert_eq!(pipe_sddl, "D:P(A;;GA;;;S-1-5-21-123)(A;;GA;;;SY)");
+    }
+
+    #[test]
+    fn write_startup_error_log_creates_and_appends() {
+        let dir = std::env::temp_dir().join(format!("keysmith_startup_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let log_path = super::write_startup_error_log(&dir, "first failure").expect("log created");
+        assert_eq!(log_path, dir.join("startup-error.log"));
+        super::write_startup_error_log(&dir, "second failure").expect("log appended");
+
+        let content = std::fs::read_to_string(&log_path).expect("read startup log");
+        assert!(content.contains("[unix:"));
+        assert!(content.contains("first failure\n"));
+        assert!(content.contains("second failure\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

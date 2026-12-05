@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -16,8 +16,8 @@ use windows::Security::Credentials::UI::{
     UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, LocalFree, BOOL, HANDLE, HLOCAL, HWND, LPARAM,
-    LRESULT, WPARAM,
+    CloseHandle, GetLastError, GlobalFree, LocalFree, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL,
+    HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -41,18 +41,20 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     VK_RETURN, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowThreadProcessId, PostQuitMessage, RegisterClassW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, MessageBoxW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA,
-    HWND_MESSAGE, MSG, PBT_APMSUSPEND, WM_CREATE, WM_DESTROY, WM_POWERBROADCAST,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
-    WTS_SESSION_LOCK,
+    HWND_MESSAGE, MB_ICONERROR, MB_OK, MSG, PBT_APMSUSPEND, WM_CREATE, WM_DESTROY,
+    WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_DISCONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
 };
 use zeroize::Zeroizing;
 
@@ -340,10 +342,8 @@ fn current_user_sid_string() -> Result<String, CoreError> {
 }
 
 impl CurrentUserSecurityDescriptor {
-    fn new() -> Result<Self, CoreError> {
-        let sid = current_user_sid_string()?;
-        let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
-        let sddl_wide = encode_wide_null(&sddl);
+    fn from_sddl(sddl: &str) -> Result<Self, CoreError> {
+        let sddl_wide = encode_wide_null(sddl);
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -361,10 +361,29 @@ impl CurrentUserSecurityDescriptor {
         }
         Ok(Self { sd })
     }
+
+    fn for_directory() -> Result<Self, CoreError> {
+        let sid = current_user_sid_string()?;
+        Self::from_sddl(&crate::windows_sddl_for_directory(&sid))
+    }
+
+    fn for_file() -> Result<Self, CoreError> {
+        let sid = current_user_sid_string()?;
+        Self::from_sddl(&crate::windows_sddl_for_file(&sid))
+    }
+
+    fn for_named_pipe() -> Result<Self, CoreError> {
+        let sid = current_user_sid_string()?;
+        Self::from_sddl(&crate::windows_sddl_for_named_pipe(&sid))
+    }
 }
 
-pub fn harden_path_current_user_only(path: &Path) -> Result<(), CoreError> {
-    let holder = CurrentUserSecurityDescriptor::new()?;
+fn harden_path_with_kind(path: &Path, is_dir: bool) -> Result<(), CoreError> {
+    let holder = if is_dir {
+        CurrentUserSecurityDescriptor::for_directory()?
+    } else {
+        CurrentUserSecurityDescriptor::for_file()?
+    };
     let mut dacl_present: BOOL = 0;
     let mut dacl_defaulted: BOOL = 0;
     let mut p_dacl: *mut ACL = null_mut();
@@ -397,11 +416,103 @@ pub fn harden_path_current_user_only(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+pub fn harden_path_current_user_only(path: &Path) -> Result<(), CoreError> {
+    harden_path_with_kind(path, path.is_dir())
+}
+
+pub fn repair_and_harden_app_data_dir(dir: &Path) -> Result<(), CoreError> {
+    fs::create_dir_all(dir)
+        .map_err(|e| CoreError::Storage(format!("Failed to create app data directory: {e}")))?;
+    harden_path_with_kind(dir, true)?;
+
+    for rel in ["logs", "biometric", "nmh", "browser-extension"] {
+        let sub = dir.join(rel);
+        let denied = matches!(
+            sub.try_exists(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        if denied || (sub.is_dir() && (rel == "biometric" || fs::read_dir(&sub).is_err())) {
+            let _ = harden_path_with_kind(&sub, true);
+        }
+    }
+
+    for rel in [
+        "keysmith.db",
+        "keysmith.db-wal",
+        "keysmith.db-shm",
+        "startup-error.log",
+        "logs/keysmith-debug.log",
+        "logs/keysmith-debug.log.1",
+        "logs/keysmith-debug.log.2",
+        "ipc-cli.token",
+        "ipc-nmh.token",
+    ] {
+        let path = dir.join(rel);
+        if matches!(path.try_exists(), Ok(true) | Err(_))
+            && fs::OpenOptions::new().read(true).write(true).open(&path).is_err()
+        {
+            let _ = harden_path_with_kind(&path, false);
+        }
+    }
+
+    Ok(())
+}
+
+static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+pub struct SingleInstanceGuard;
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        release_single_instance_mutex();
+    }
+}
+
+pub fn release_single_instance_mutex() {
+    let raw = SINGLE_INSTANCE_MUTEX.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let handle = raw as HANDLE;
+        unsafe {
+            let _ = ReleaseMutex(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+pub fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
+    let name = encode_wide_null(r"Local\dev.keysmith.desktop.single-instance");
+    let handle = unsafe { CreateMutexW(null(), 1, name.as_ptr()) };
+    if handle.is_null() {
+        return Some(SingleInstanceGuard);
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    SINGLE_INSTANCE_MUTEX.store(handle as isize, Ordering::SeqCst);
+    Some(SingleInstanceGuard)
+}
+
+pub fn show_startup_error_dialog(message: &str) {
+    let title_wide = encode_wide_null("Keysmith Startup Error");
+    let text_wide = encode_wide_null(message);
+    unsafe {
+        let _ = MessageBoxW(
+            null_mut(),
+            text_wide.as_ptr(),
+            title_wide.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 pub fn with_current_user_security_attributes<F, R>(f: F) -> Result<R, String>
 where
     F: FnOnce(*mut c_void) -> R,
 {
-    let holder = CurrentUserSecurityDescriptor::new().map_err(|e| e.to_string())?;
+    let holder = CurrentUserSecurityDescriptor::for_named_pipe().map_err(|e| e.to_string())?;
     let mut sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: holder.sd,
@@ -425,7 +536,7 @@ fn biometric_dir() -> Result<PathBuf, CoreError> {
     let dir = base.join("dev.keysmith.desktop").join("biometric");
     fs::create_dir_all(&dir)
         .map_err(|e| CoreError::Biometric(format!("Failed to create biometric directory: {e}")))?;
-    let _ = harden_path_current_user_only(&dir);
+    let _ = harden_path_with_kind(&dir, true);
     Ok(dir)
 }
 
@@ -567,7 +678,7 @@ pub fn keychain_save(account_id: &str, key: &[u8]) -> Result<(), CoreError> {
     let path = whkey_path(account_id)?;
     fs::write(&path, &cipher)
         .map_err(|e| CoreError::Biometric(format!("Failed to save Windows Hello key blob: {e}")))?;
-    harden_path_current_user_only(&path)?;
+    harden_path_with_kind(&path, false)?;
     if let Ok(legacy) = legacy_dpapi_path(account_id) {
         let _ = fs::remove_file(legacy);
     }

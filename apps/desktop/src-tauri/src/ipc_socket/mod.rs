@@ -41,7 +41,9 @@ use crate::commands::{
     apply_window_preferences, emit_data_changed, emit_session_state, emit_sync_status_and_poke,
     poke_signalr, show_main_window, AppState,
 };
-use crate::events::{UiFocusItemPayload, EVENT_UI_FOCUS_ITEM};
+use crate::events::{
+    UiFocusItemPayload, UiOpenLocalVaultPayload, EVENT_UI_FOCUS_ITEM, EVENT_UI_OPEN_LOCAL_VAULT,
+};
 
 pub const APP_SUPPORT_DIR_NAME: &str = "dev.keysmith.desktop";
 const SOCKET_FILE_NAME: &str = "keysmith.sock";
@@ -380,6 +382,60 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
     });
 }
 
+#[cfg(windows)]
+pub fn notify_existing_instance(open_path: Option<&str>) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+
+    let Some(data_dir) = resolve_app_data_dir() else {
+        return false;
+    };
+    let Some(pipe_path) = resolve_socket_path() else {
+        return false;
+    };
+    let token_path = data_dir.join(CLI_TOKEN_FILE_NAME);
+
+    for attempt in 0..15 {
+        let token = std::fs::read_to_string(&token_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(auth_token) = token {
+            if let Ok(mut stream) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe_path)
+            {
+                let params = match open_path {
+                    Some(p) if !p.trim().is_empty() => json!({ "path": p }),
+                    _ => json!({}),
+                };
+                let req = json!({
+                    "id": 1,
+                    "method": "open_desktop",
+                    "authToken": auth_token,
+                    "params": params,
+                });
+                if let Ok(mut payload) = serde_json::to_vec(&req) {
+                    payload.push(b'\n');
+                    if stream.write_all(&payload).is_ok() && stream.flush().is_ok() {
+                        let mut reader = BufReader::new(stream);
+                        let mut reply = String::new();
+                        if matches!(reader.read_line(&mut reply), Ok(n) if n > 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if attempt < 14 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    false
+}
+
 async fn handle_connection<S>(
     stream: S,
     app: AppHandle,
@@ -529,7 +585,30 @@ async fn dispatch_rpc(
         "passkey_create" => rpc_passkey_create(app, core, params).await,
         "passkey_assert" => rpc_passkey_assert(app, core, params).await,
         "open_desktop" => {
-            show_main_window(app);
+            if let Some(raw_path) = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.to_ascii_lowercase().ends_with(".keysmith")
+                        && std::path::Path::new(s).is_file()
+                })
+            {
+                let path_str = raw_path.to_string();
+                if let Some(st) = app.try_state::<AppState>() {
+                    if let Ok(mut guard) = st.pending_open_path.lock() {
+                        *guard = Some(path_str.clone());
+                    }
+                }
+                show_main_window(app);
+                let _ = app.emit(
+                    EVENT_UI_OPEN_LOCAL_VAULT,
+                    UiOpenLocalVaultPayload { path: path_str },
+                );
+            } else {
+                show_main_window(app);
+            }
             Ok(json!({ "opened": true }))
         }
         "unlock_biometric" => {

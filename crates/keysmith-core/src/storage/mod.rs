@@ -323,6 +323,7 @@ impl Storage {
         }
         let conn = Connection::open(path)
             .map_err(|e| CoreError::Storage(format!("打开 SQLite 数据库失败: {e}")))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         harden_sqlite_sidecars(path);
         let storage = Self {
             conn: Arc::new(Mutex::new(conn)),
