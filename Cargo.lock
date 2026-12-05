@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "keysmith-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3025,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "keysmith-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes 0.8.4",
  "argon2",
@@ -3067,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "keysmith-desktop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "base64 0.22.1",

@@ -2,6 +2,17 @@
 
 All notable changes to Keysmith will be documented in this file.
 
+## [0.2.3] - 2026-12-04
+
+### Bug Fixes
+- **Windows Post-Reboot Startup Failure (NTFS ACL Inheritance)**: Preserve Object/Container inheritance flags (`OICI`) when hardening `%APPDATA%\dev.keysmith.desktop` and its subdirectories on Windows (`D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)`), preventing `SetNamedSecurityInfoW` from stripping child ACEs on `keysmith.db` and other data files.
+- **Automatic Self-Healing of Existing Windows Data Permissions**: Repair and re-harden `%APPDATA%\dev.keysmith.desktop`, its subdirectories (`logs`, `biometric`, `nmh`, `browser-extension`), and core database/log/token files automatically at startup before opening SQLite, recovering existing Windows installations broken by prior releases without manual `icacls` commands.
+- **Windows Startup Error Diagnostics**: Capture `.setup()` initialization failures and early startup panics into `%APPDATA%\dev.keysmith.desktop\startup-error.log` and show a native Windows error dialog (`MessageBoxW`) instead of exiting silently.
+- **SQLite Busy Timeout**: Set a 5-second `busy_timeout` on `Storage::open` to tolerate transient database locks during app restarts or background sync.
+
+### Improvements
+- **Windows Single-Instance Foreground Wakeup**: Guard desktop launches on Windows with a per-session named mutex (`Local\dev.keysmith.desktop.single-instance`) and forward second-instance launches (including `.keysmith` file arguments) over the authenticated Named Pipe IPC to wake the existing window instead of spawning conflicting processes.
+
 ## [0.2.2] - 2026-12-04
 
 ### Features
