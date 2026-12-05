@@ -256,3 +256,35 @@
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn windows_file_dialog_ps_sets_utf8_escapes_quotes_and_sets_default_ext() {
+        let open_ps = build_windows_open_dialog_ps(
+            Some("打开 '中文' 保险库"),
+            Some(&["keysmith".to_string(), ".kdbx".to_string()]),
+        );
+        assert!(open_ps.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(open_ps.contains("$OutputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(open_ps.contains("$owner.TopMost = $true"));
+        assert!(open_ps.contains("$d.Title = '打开 ''中文'' 保险库'"));
+        assert!(open_ps.contains("*.keysmith;*.kdbx"));
+        assert!(open_ps.contains("[Console]::Out.Write($d.FileName)"));
+
+        let save_ps = build_windows_save_dialog_ps(
+            Some("保存测试"),
+            Some("我的'密码库.keysmith"),
+            Some(&["keysmith".to_string()]),
+        );
+        assert!(save_ps.contains("$d.FileName = '我的''密码库.keysmith'"));
+        assert!(save_ps.contains("$d.AddExtension = $true"));
+        assert!(save_ps.contains("$d.DefaultExt = 'keysmith'"));
+        assert_eq!(escape_powershell_single_quoted("a\0'b\nc\rd"), "a''b c d");
+    }
+
+    #[test]
+    fn macos_launch_agent_xml_escaping_handles_special_chars() {
+        assert_eq!(
+            crate::macos::escape_xml_text("/Applications/Key & <Smith>'s \"App\".app"),
+            "/Applications/Key &amp; &lt;Smith&gt;&apos;s &quot;App&quot;.app"
+        );
+    }

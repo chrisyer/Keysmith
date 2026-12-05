@@ -588,6 +588,8 @@ pub async fn app_install_update(
         );
         #[cfg(target_os = "windows")]
         crate::windows_native::release_single_instance_mutex();
+        #[cfg(target_os = "linux")]
+        crate::linux_native::release_single_instance_lock();
         app.restart();
     }
 }

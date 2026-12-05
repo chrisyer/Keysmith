@@ -13,8 +13,37 @@ use crate::ipc_socket::{
 
 pub const NMH_HOST_NAME: &str = APP_SUPPORT_DIR_NAME;
 pub const KEYSMITH_EXTENSION_ID: &str = "ianpdijhflnmmhbmjdhiombdghhpfkmg";
+pub const FIREFOX_EXTENSION_ID: &str = "keysmith@keysmith.dev";
 const MAX_INCOMING_NMH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTGOING_NMH_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn is_nmh_invocation_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let json_name = format!("{NMH_HOST_NAME}.json").to_ascii_lowercase();
+    let ff_json_name = format!("{NMH_HOST_NAME}.firefox.json").to_ascii_lowercase();
+    for raw in args {
+        let arg = raw.as_ref().trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if arg.starts_with("chrome-extension://")
+            || arg.starts_with("moz-extension://")
+            || arg == "--nmh"
+            || arg == "nmh"
+            || arg.eq_ignore_ascii_case(FIREFOX_EXTENSION_ID)
+        {
+            return true;
+        }
+        let low = arg.to_ascii_lowercase();
+        if low.ends_with(&json_name) || low.ends_with(&ff_json_name) {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,17 +142,10 @@ impl BrowserDef {
     }
 }
 
-/// Checks CLI arguments and runs Chrome Native Messaging stdio bridge before
-/// initializing Tauri/AppKit when invoked by Chromium browsers.
+/// Checks CLI arguments and runs Chrome/Firefox Native Messaging stdio bridge before
+/// initializing Tauri/AppKit when invoked by Chromium or Firefox browsers.
 pub fn maybe_run_nmh_from_args() -> bool {
-    let Some(first_arg) = std::env::args().nth(1) else {
-        return false;
-    };
-    if first_arg.starts_with("chrome-extension://")
-        || first_arg.starts_with("moz-extension://")
-        || first_arg == "--nmh"
-        || first_arg == "nmh"
-    {
+    if is_nmh_invocation_args(std::env::args().skip(1)) {
         if let Err(err) = run_nmh_stdio() {
             eprintln!("[keysmith-nmh] {err}");
         }
@@ -443,6 +465,78 @@ fn write_nmh_manifest_for_dir(
     (manifest_path, configured)
 }
 
+fn is_valid_firefox_extension_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && (trimmed.contains('@')
+            || (trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() > 2))
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | '{' | '}'))
+}
+
+fn collect_firefox_extensions(existing_path: &Path, extra_extension_ids: &[String]) -> Vec<String> {
+    let mut exts = BTreeSet::new();
+    exts.insert(FIREFOX_EXTENSION_ID.to_string());
+
+    for id in extra_extension_ids {
+        let clean = id.trim();
+        if is_valid_firefox_extension_id(clean) {
+            exts.insert(clean.to_string());
+        }
+    }
+
+    if let Ok(bytes) = std::fs::read(existing_path) {
+        if let Ok(json_val) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(arr) = json_val.get("allowed_extensions").and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        let clean = s.trim();
+                        if is_valid_firefox_extension_id(clean) {
+                            exts.insert(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    exts.into_iter().collect()
+}
+
+fn write_firefox_nmh_manifest(
+    manifest_path: &Path,
+    host_str: &str,
+    extra_extension_ids: &[String],
+    label: &str,
+) -> bool {
+    let Some(manifest_dir) = manifest_path.parent() else {
+        return false;
+    };
+    let extensions = collect_firefox_extensions(manifest_path, extra_extension_ids);
+    let manifest = json!({
+        "name": NMH_HOST_NAME,
+        "description": "Keysmith Desktop Native Messaging Host",
+        "path": host_str,
+        "type": "stdio",
+        "allowed_extensions": extensions,
+    });
+    std::fs::create_dir_all(manifest_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", manifest_dir.display()))
+        .and_then(|_| {
+            serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| format!("Failed to serialize Firefox NMH JSON: {e}"))
+        })
+        .and_then(|bytes| {
+            std::fs::write(manifest_path, bytes)
+                .map_err(|e| format!("Failed to write {}: {e}", manifest_path.display()))
+        })
+        .map_err(|err| {
+            eprintln!("[keysmith-nmh] failed for {label}: {err}");
+        })
+        .is_ok()
+}
+
 pub fn auto_install_nmh_in_home(
     home: &Path,
     host_path: &Path,
@@ -450,7 +544,7 @@ pub fn auto_install_nmh_in_home(
     extra_extension_ids: &[String],
 ) -> BrowserIntegrationStatus {
     let host_str = host_path.to_string_lossy().to_string();
-    let mut browsers = Vec::with_capacity(MACOS_BROWSERS.len());
+    let mut browsers = Vec::with_capacity(MACOS_BROWSERS.len() + 1);
 
     for def in MACOS_BROWSERS {
         let base = def.base_dir(home);
@@ -471,6 +565,23 @@ pub fn auto_install_nmh_in_home(
         });
     }
 
+    let ff_detected = home.join("Library/Application Support/Firefox").is_dir();
+    let ff_manifest = home
+        .join("Library/Application Support/Mozilla/NativeMessagingHosts")
+        .join(format!("{NMH_HOST_NAME}.json"));
+    let ff_configured = if ff_detected {
+        write_firefox_nmh_manifest(&ff_manifest, &host_str, extra_extension_ids, "Firefox")
+    } else {
+        false
+    };
+    browsers.push(BrowserInstallInfo {
+        id: "firefox".to_string(),
+        label: "Firefox".to_string(),
+        detected: ff_detected,
+        configured: ff_configured,
+        manifest_path: ff_manifest.to_string_lossy().to_string(),
+    });
+
     BrowserIntegrationStatus {
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
         host_path: host_str,
@@ -482,6 +593,22 @@ pub fn auto_install_nmh_in_home(
 
 pub fn auto_install_linux_nmh_in_config_dir(
     config_dir: &Path,
+    host_path: &Path,
+    extension_dir: Option<&Path>,
+    extra_extension_ids: &[String],
+) -> BrowserIntegrationStatus {
+    auto_install_linux_nmh_in_dirs(
+        config_dir,
+        config_dir.parent(),
+        host_path,
+        extension_dir,
+        extra_extension_ids,
+    )
+}
+
+pub fn auto_install_linux_nmh_in_dirs(
+    config_dir: &Path,
+    home_dir: Option<&Path>,
     host_path: &Path,
     extension_dir: Option<&Path>,
     extra_extension_ids: &[String],
@@ -521,7 +648,7 @@ pub fn auto_install_linux_nmh_in_config_dir(
     ];
 
     let host_str = host_path.to_string_lossy().to_string();
-    let mut browsers = Vec::with_capacity(LINUX_BROWSERS.len());
+    let mut browsers = Vec::with_capacity(LINUX_BROWSERS.len() + 1);
 
     for def in LINUX_BROWSERS {
         let mut base = config_dir.to_path_buf();
@@ -544,6 +671,30 @@ pub fn auto_install_linux_nmh_in_config_dir(
             manifest_path: manifest_path.to_string_lossy().to_string(),
         });
     }
+
+    let ff_detected = home_dir
+        .map(|h| h.join(".mozilla/firefox").is_dir())
+        .unwrap_or(false);
+    let ff_manifest = home_dir
+        .map(|h| {
+            h.join(".mozilla/native-messaging-hosts")
+                .join(format!("{NMH_HOST_NAME}.json"))
+        })
+        .unwrap_or_else(|| {
+            PathBuf::from(format!(".mozilla/native-messaging-hosts/{NMH_HOST_NAME}.json"))
+        });
+    let ff_configured = if ff_detected {
+        write_firefox_nmh_manifest(&ff_manifest, &host_str, extra_extension_ids, "Firefox")
+    } else {
+        false
+    };
+    browsers.push(BrowserInstallInfo {
+        id: "firefox".to_string(),
+        label: "Firefox".to_string(),
+        detected: ff_detected,
+        configured: ff_configured,
+        manifest_path: ff_manifest.to_string_lossy().to_string(),
+    });
 
     BrowserIntegrationStatus {
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
@@ -628,9 +779,9 @@ fn auto_install_windows_browsers(
 
     let manifest_ready = std::fs::create_dir_all(&nmh_dir).is_ok()
         && std::fs::write(&manifest_path, &manifest_bytes).is_ok();
-    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let manifest_str = normalize_win_exe_path(&manifest_path);
 
-    let mut browsers = Vec::with_capacity(WIN_BROWSERS.len());
+    let mut browsers = Vec::with_capacity(WIN_BROWSERS.len() + 1);
     for def in WIN_BROWSERS {
         let mut user_data = local_app_data.clone();
         for seg in def.user_data_rel {
@@ -655,6 +806,44 @@ fn auto_install_windows_browsers(
             manifest_path: manifest_str.clone(),
         });
     }
+
+    let roaming_base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| app_data_dir.parent().map(Path::to_path_buf));
+    let ff_detected = roaming_base
+        .as_ref()
+        .map(|r| r.join("Mozilla").join("Firefox").is_dir())
+        .unwrap_or(false);
+    let ff_manifest_path = nmh_dir.join(format!("{NMH_HOST_NAME}.firefox.json"));
+    let ff_manifest_str = normalize_win_exe_path(&ff_manifest_path);
+    let ff_configured = if ff_detected
+        && write_firefox_nmh_manifest(&ff_manifest_path, &host_str, extra_extension_ids, "Firefox")
+    {
+        std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Mozilla\NativeMessagingHosts\dev.keysmith.desktop",
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &ff_manifest_str,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    browsers.push(BrowserInstallInfo {
+        id: "firefox".to_string(),
+        label: "Firefox".to_string(),
+        detected: ff_detected,
+        configured: ff_configured,
+        manifest_path: ff_manifest_str,
+    });
 
     BrowserIntegrationStatus {
         extension_id: KEYSMITH_EXTENSION_ID.to_string(),
@@ -690,15 +879,15 @@ pub fn auto_install_nmh_for_detected_browsers(
 
     #[cfg(target_os = "linux")]
     {
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let config_dir = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
-            })
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".config")))
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        return auto_install_linux_nmh_in_config_dir(
+        return auto_install_linux_nmh_in_dirs(
             &config_dir,
+            home_dir.as_deref(),
             &host_path,
             ext_dir.as_deref(),
             extra_extension_ids,
@@ -931,5 +1120,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn is_nmh_invocation_args_handles_chromium_and_firefox() {
+        assert!(is_nmh_invocation_args(["chrome-extension://ianpdijhflnmmhbmjdhiombdghhpfkmg/"]));
+        assert!(is_nmh_invocation_args(["--parent-window=9876", "chrome-extension://abc/"]));
+        assert!(is_nmh_invocation_args([
+            "/home/alice/.mozilla/native-messaging-hosts/dev.keysmith.desktop.json",
+            "keysmith@keysmith.dev",
+        ]));
+        assert!(is_nmh_invocation_args(["--nmh"]));
+        assert!(!is_nmh_invocation_args([r"C:\Users\alice\Documents\vault.keysmith"]));
+    }
+
+    #[test]
+    fn auto_install_writes_firefox_manifests_for_macos_and_linux() {
+        let base = std::env::temp_dir().join(format!("ks_firefox_nmh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // macOS Firefox layout
+        let mac_home = base.join("mac");
+        std::fs::create_dir_all(mac_home.join("Library/Application Support/Firefox")).unwrap();
+        let host_mac = PathBuf::from("/Applications/Keysmith.app/Contents/MacOS/keysmith-desktop");
+        let mac_status = auto_install_nmh_in_home(&mac_home, &host_mac, None, &[]);
+        let mac_ff = mac_status.browsers.iter().find(|b| b.id == "firefox").unwrap();
+        assert!(mac_ff.detected && mac_ff.configured);
+        let mac_json: Value =
+            serde_json::from_slice(&std::fs::read(&mac_ff.manifest_path).unwrap()).unwrap();
+        assert_eq!(mac_json["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
+        assert!(mac_json.get("allowed_origins").is_none());
+
+        // Linux Firefox layout
+        let linux_home = base.join("linux");
+        let linux_cfg = linux_home.join(".config");
+        std::fs::create_dir_all(&linux_cfg).unwrap();
+        std::fs::create_dir_all(linux_home.join(".mozilla/firefox")).unwrap();
+        let host_lin = PathBuf::from("/usr/bin/keysmith");
+        let lin_status =
+            auto_install_linux_nmh_in_dirs(&linux_cfg, Some(&linux_home), &host_lin, None, &[]);
+        let lin_ff = lin_status.browsers.iter().find(|b| b.id == "firefox").unwrap();
+        assert!(lin_ff.detected && lin_ff.configured);
+        let lin_json: Value =
+            serde_json::from_slice(&std::fs::read(&lin_ff.manifest_path).unwrap()).unwrap();
+        assert_eq!(lin_json["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

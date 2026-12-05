@@ -103,13 +103,14 @@ pub mod helpers {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::HashMap;
-    use std::fs::{self, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::io::{Cursor, Write};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -132,6 +133,66 @@ mod imp {
         "org.freedesktop.policykit.exec",
     ];
     static LAST_ACTIVE_X11_WINDOW: AtomicU64 = AtomicU64::new(0);
+    static SINGLE_INSTANCE_LOCK: Mutex<Option<File>> = Mutex::new(None);
+
+    pub struct SingleInstanceGuard;
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            release_single_instance_lock();
+        }
+    }
+
+    pub fn release_single_instance_lock() {
+        if let Ok(mut guard) = SINGLE_INSTANCE_LOCK.lock() {
+            if let Some(file) = guard.take() {
+                unsafe {
+                    let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+                }
+            }
+        }
+    }
+
+    pub(super) fn try_acquire_flock_at(lock_path: &Path) -> std::io::Result<Option<File>> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret == 0 {
+            Ok(Some(file))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    pub fn acquire_single_instance_lock(data_dir: &Path) -> Option<SingleInstanceGuard> {
+        let lock_path = data_dir.join("keysmith.lock");
+        match try_acquire_flock_at(&lock_path) {
+            Ok(Some(file)) => {
+                if let Ok(mut guard) = SINGLE_INSTANCE_LOCK.lock() {
+                    *guard = Some(file);
+                }
+                Some(SingleInstanceGuard)
+            }
+            Ok(None) => None,
+            Err(_) => Some(SingleInstanceGuard),
+        }
+    }
 
     fn is_wayland_session() -> bool {
         std::env::var_os("WAYLAND_DISPLAY")
@@ -881,5 +942,27 @@ mod tests {
             let _ = super::biometry_is_available();
             let _ = super::has_tray_watcher();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn single_instance_flock_blocks_second_holder_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("ks_flock_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lock_path = dir.join("keysmith.lock");
+
+        let holder1 = super::imp::try_acquire_flock_at(&lock_path)
+            .expect("first lock attempt")
+            .expect("first holder must succeed");
+        let holder2 = super::imp::try_acquire_flock_at(&lock_path).expect("second lock check");
+        assert!(holder2.is_none(), "second holder must be blocked while flock held");
+
+        drop(holder1);
+        let holder3 = super::imp::try_acquire_flock_at(&lock_path)
+            .expect("reacquire after drop")
+            .expect("lock must succeed after first holder drops");
+        drop(holder3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

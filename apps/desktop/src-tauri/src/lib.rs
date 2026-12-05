@@ -1098,6 +1098,18 @@ pub fn run() {
         }
     };
 
+    #[cfg(target_os = "linux")]
+    let _single_instance_guard = match crate::ipc_socket::resolve_app_data_dir() {
+        Some(dir) => match crate::linux_native::acquire_single_instance_lock(&dir) {
+            Some(guard) => Some(guard),
+            None => {
+                crate::ipc_socket::notify_existing_instance(initial_open_path.as_deref());
+                return;
+            }
+        },
+        None => None,
+    };
+
     #[cfg(target_os = "windows")]
     if let Some(dir) = crate::ipc_socket::resolve_app_data_dir() {
         let _ = crate::windows_native::repair_and_harden_app_data_dir(&dir);
@@ -1525,12 +1537,14 @@ pub fn run() {
                 }
                 #[cfg(target_os = "windows")]
                 crate::windows_native::release_single_instance_mutex();
+                #[cfg(target_os = "linux")]
+                crate::linux_native::release_single_instance_lock();
             }
             _ => {}
         }
     });
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     drop(_single_instance_guard);
 }
 

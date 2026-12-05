@@ -302,6 +302,7 @@ pub async fn save_export_file(
 }
 
 fn resolve_default_downloads_dir() -> Result<std::path::PathBuf, CoreError> {
+    #[cfg(not(target_os = "windows"))]
     if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR") {
         let p = std::path::PathBuf::from(xdg);
         if p.is_absolute() {
@@ -309,8 +310,11 @@ fn resolve_default_downloads_dir() -> Result<std::path::PathBuf, CoreError> {
             return Ok(p);
         }
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    #[cfg(target_os = "windows")]
+    let home_opt = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(target_os = "windows"))]
+    let home_opt = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let home = home_opt
         .map(std::path::PathBuf::from)
         .ok_or_else(|| CoreError::Storage("无法确定用户下载目录".to_string()))?;
     let downloads = home.join("Downloads");
@@ -446,16 +450,16 @@ fn pick_native_file(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let filter = build_windows_dialog_filter(extensions);
-        let title_str = title.unwrap_or("Select File").replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{title_str}'; $d.Filter = '{filter}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
-        );
+        let ps = build_windows_open_dialog_ps(title, extensions);
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| CoreError::Internal(format!("打开文件选择对话框失败: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(CoreError::Internal(format!("文件选择对话框出错: {err}")));
+        }
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         return Ok(if path.is_empty() { None } else { Some(path) });
     }
@@ -531,18 +535,28 @@ fn save_native_file(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let filter = build_windows_dialog_filter(extensions);
-        let title_str = title.unwrap_or("Save File").replace('\'', "''");
-        let name_str = default_name.unwrap_or("vault.keysmith").replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '{title_str}'; $d.FileName = '{name_str}'; $d.Filter = '{filter}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
-        );
+        let ps = build_windows_save_dialog_ps(title, default_name, extensions);
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| CoreError::Internal(format!("打开保存文件对话框失败: {e}")))?;
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(CoreError::Internal(format!("保存文件对话框出错: {err}")));
+        }
+        let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !path.is_empty() {
+            if let Some(ext) = first_windows_default_extension(extensions) {
+                if !path
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+                {
+                    path.push('.');
+                    path.push_str(&ext);
+                }
+            }
+        }
         return Ok(if path.is_empty() { None } else { Some(path) });
     }
     #[cfg(target_os = "linux")]
@@ -621,18 +635,108 @@ fn save_native_file(
     }
 }
 
-#[cfg(target_os = "windows")]
-fn build_windows_dialog_filter(extensions: Option<&[String]>) -> String {
-    match extensions {
-        Some(exts) if !exts.is_empty() => {
-            let patterns: Vec<String> = exts
-                .iter()
-                .map(|e| format!("*.{}", e.trim_start_matches('.')))
-                .collect();
-            let joined = patterns.join(";");
-            format!("Supported Files ({joined})|{joined}|All Files (*.*)|*.*")
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn escape_powershell_single_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\0' => {}
+            '\r' | '\n' => out.push(' '),
+            '\'' => out.push_str("''"),
+            _ => out.push(ch),
         }
-        _ => "All Files (*.*)|*.*".to_string(),
     }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn sanitize_windows_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '*'))
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn first_windows_default_extension(extensions: Option<&[String]>) -> Option<String> {
+    extensions
+        .into_iter()
+        .flat_map(|exts| exts.iter())
+        .filter_map(|e| sanitize_windows_extension(e))
+        .find(|e| !e.contains('*'))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_dialog_filter(extensions: Option<&[String]>) -> String {
+    let patterns: Vec<String> = extensions
+        .into_iter()
+        .flat_map(|exts| exts.iter())
+        .filter_map(|e| sanitize_windows_extension(e))
+        .map(|e| if e == "*" { "*.*".to_string() } else { format!("*.{e}") })
+        .collect();
+    let raw = if patterns.is_empty() {
+        "All Files (*.*)|*.*".to_string()
+    } else {
+        let joined = patterns.join(";");
+        format!("Supported Files ({joined})|{joined}|All Files (*.*)|*.*")
+    };
+    escape_powershell_single_quoted(&raw)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_open_dialog_ps(
+    title: Option<&str>,
+    extensions: Option<&[String]>,
+) -> String {
+    let filter = build_windows_dialog_filter(extensions);
+    let title_str = escape_powershell_single_quoted(title.unwrap_or("Select File"));
+    format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $owner = New-Object System.Windows.Forms.Form; \
+         $owner.ShowInTaskbar = $false; \
+         $owner.TopMost = $true; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Title = '{title_str}'; \
+         $d.Filter = '{filter}'; \
+         try {{ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.FileName) }} }} finally {{ $owner.Dispose() }}"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_save_dialog_ps(
+    title: Option<&str>,
+    default_name: Option<&str>,
+    extensions: Option<&[String]>,
+) -> String {
+    let filter = build_windows_dialog_filter(extensions);
+    let title_str = escape_powershell_single_quoted(title.unwrap_or("Save File"));
+    let name_str = escape_powershell_single_quoted(default_name.unwrap_or("vault.keysmith"));
+    let default_ext_stmt = match first_windows_default_extension(extensions) {
+        Some(ext) => format!("$d.DefaultExt = '{}'; ", escape_powershell_single_quoted(&ext)),
+        None => String::new(),
+    };
+    format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $owner = New-Object System.Windows.Forms.Form; \
+         $owner.ShowInTaskbar = $false; \
+         $owner.TopMost = $true; \
+         $d = New-Object System.Windows.Forms.SaveFileDialog; \
+         $d.Title = '{title_str}'; \
+         $d.FileName = '{name_str}'; \
+         $d.Filter = '{filter}'; \
+         $d.AddExtension = $true; \
+         {default_ext_stmt}\
+         try {{ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.FileName) }} }} finally {{ $owner.Dispose() }}"
+    )
 }
 

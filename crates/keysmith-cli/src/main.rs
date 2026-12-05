@@ -163,7 +163,7 @@ enum Commands {
     },
     /// Run Chrome Native Messaging Host stdio bridge
     Nmh,
-    /// Install Chrome/Edge/Arc/Brave Native Messaging Host manifest
+    /// Install Chrome/Edge/Arc/Brave/Firefox Native Messaging Host manifest
     InstallNmh {
         #[arg(long)]
         chrome: bool,
@@ -173,6 +173,8 @@ enum Commands {
         arc: bool,
         #[arg(long)]
         brave: bool,
+        #[arg(long)]
+        firefox: bool,
         extension_id: Option<String>,
     },
 }
@@ -199,13 +201,11 @@ fn read_password_input(password_stdin: bool, prompt: &str) -> Result<Zeroizing<S
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // When Chrome/Edge/Arc launches `ks` via the Native Messaging Host manifest,
-    // it passes `chrome-extension://<id>/` as argv[1] instead of `nmh`.
-    if let Some(first_arg) = std::env::args().nth(1) {
-        if first_arg.starts_with("chrome-extension://") || first_arg.starts_with("moz-extension://")
-        {
-            return run_nmh().await;
-        }
+    // When Chrome/Edge/Arc/Firefox launches `ks` via the Native Messaging Host manifest,
+    // Chromium passes `chrome-extension://<id>/` (sometimes after `--parent-window=...`)
+    // and Firefox passes `<manifest.json> <extension-id>`.
+    if keysmith_cli::nmh::is_nmh_invocation_args(std::env::args().skip(1)) {
+        return run_nmh().await;
     }
 
     let cli = Cli::parse();
@@ -509,12 +509,15 @@ async fn main() -> Result<()> {
             edge,
             arc,
             brave,
+            firefox,
             extension_id,
         } => {
+            #[cfg(target_os = "windows")]
+            let home_env = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+            #[cfg(not(target_os = "windows"))]
+            let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
             let home = PathBuf::from(
-                std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .context("HOME/USERPROFILE environment variable is not set")?,
+                home_env.context("HOME/USERPROFILE environment variable is not set")?,
             );
             let exe = std::env::current_exe()
                 .and_then(|p| p.canonicalize())
@@ -531,6 +534,9 @@ async fn main() -> Result<()> {
             }
             if brave {
                 targets.push(BrowserTarget::Brave);
+            }
+            if firefox {
+                targets.push(BrowserTarget::Firefox);
             }
             let target_ext_id = extension_id
                 .as_deref()

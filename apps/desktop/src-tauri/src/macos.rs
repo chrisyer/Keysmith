@@ -248,6 +248,15 @@ pub fn register_sleep_and_screen_lock_observers(on_trigger: Arc<dyn Fn(&'static 
     macos_impl::register_sleep_and_screen_lock_observers(on_trigger);
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 pub fn set_launch_at_login(enabled: bool) -> Result<(), CoreError> {
     macos_impl::set_launch_at_login(enabled)
 }
@@ -591,7 +600,7 @@ mod macos_impl {
 
         let exe = std::env::current_exe()
             .map_err(|e| CoreError::Internal(format!("读取当前可执行文件路径失败: {e}")))?;
-        let exe_str = exe.to_string_lossy();
+        let exe_escaped = super::escape_xml_text(&exe.to_string_lossy());
         if let Some(parent) = plist_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -604,7 +613,7 @@ mod macos_impl {
   <string>{LAUNCH_AGENT_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{exe_str}</string>
+    <string>{exe_escaped}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -1416,7 +1425,7 @@ mod macos_impl {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use keysmith_core::error::CoreError;
     use sha2::{Digest, Sha256};
-    use tauri::{AppHandle, Manager, WebviewWindow};
+    use tauri::{AppHandle, WebviewWindow};
     use zeroize::Zeroizing;
 
     pub fn pasteboard_write(text: &str, is_sensitive: bool) -> Result<(), CoreError> {
@@ -1499,13 +1508,7 @@ mod macos_impl {
 
     pub fn set_app_dock_icon(_png_bytes: &[u8]) {}
 
-    pub fn activate_app_foreground(app: &AppHandle) {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }
+    pub fn activate_app_foreground(_app: &AppHandle) {}
 
     pub fn configure_floating_rounded_window(_window: &WebviewWindow) {}
 
@@ -1671,7 +1674,11 @@ mod macos_impl {
         {
             return crate::linux_native::system_preferred_language();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            return crate::windows_native::system_preferred_language();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             None
         }

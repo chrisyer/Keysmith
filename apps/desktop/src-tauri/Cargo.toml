@@ -59,6 +59,7 @@ zbus = { version = "5", default-features = false, features = ["tokio", "blocking
 windows = { version = "0.58", features = ["Foundation", "Security_Credentials_UI"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",

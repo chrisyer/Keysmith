@@ -19,6 +19,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, LocalFree, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL,
     HWND, LPARAM, LRESULT, WPARAM,
 };
+use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -425,7 +426,14 @@ pub fn repair_and_harden_app_data_dir(dir: &Path) -> Result<(), CoreError> {
         .map_err(|e| CoreError::Storage(format!("Failed to create app data directory: {e}")))?;
     harden_path_with_kind(dir, true)?;
 
-    for rel in ["logs", "biometric", "nmh", "browser-extension"] {
+    for rel in [
+        "logs",
+        "biometric",
+        "nmh",
+        "browser-extension",
+        "local-vaults",
+        "snapshots",
+    ] {
         let sub = dir.join(rel);
         let denied = matches!(
             sub.try_exists(),
@@ -508,6 +516,22 @@ pub fn show_startup_error_dialog(message: &str) {
     }
 }
 
+pub fn system_preferred_language() -> Option<String> {
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)])
+        .trim()
+        .to_string();
+    if locale.is_empty() {
+        None
+    } else {
+        Some(locale)
+    }
+}
+
 pub fn with_current_user_security_attributes<F, R>(f: F) -> Result<R, String>
 where
     F: FnOnce(*mut c_void) -> R,
@@ -527,13 +551,15 @@ fn account_hash_hex(account_id: &str) -> String {
 }
 
 fn biometric_dir() -> Result<PathBuf, CoreError> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)
+    let app_dir = crate::ipc_socket::resolve_app_data_dir()
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|b| PathBuf::from(b).join("dev.keysmith.desktop"))
+        })
         .ok_or_else(|| {
             CoreError::Biometric("Cannot resolve Windows APPDATA directory".to_string())
         })?;
-    let dir = base.join("dev.keysmith.desktop").join("biometric");
+    let dir = app_dir.join("biometric");
     fs::create_dir_all(&dir)
         .map_err(|e| CoreError::Biometric(format!("Failed to create biometric directory: {e}")))?;
     let _ = harden_path_with_kind(&dir, true);

@@ -274,6 +274,12 @@ pub async fn ssh_agent_configure_ssh_config(
     state: State<'_, AppState>,
     enable: bool,
 ) -> Result<SshAgentStatus, CoreError> {
+    #[cfg(target_os = "windows")]
+    if enable {
+        return Err(CoreError::Validation(
+            "Windows 平台暂不支持配置 Unix Domain Socket 形式的内置 SSH Agent，请使用系统 OpenSSH Agent 或在 macOS/Linux 上启用此功能".to_string(),
+        ));
+    }
     let core = Arc::clone(&state.core);
     run_blocking(move || {
         let app_dir = crate::ipc_socket::resolve_app_data_dir()
@@ -320,6 +326,15 @@ fn format_ssh_backup_timestamp() -> String {
 pub async fn ssh_agent_fix_ssh_config_conflict(
     state: State<'_, AppState>,
 ) -> Result<SshConfigFixResult, CoreError> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = state;
+        return Err(CoreError::Validation(
+            "Windows 平台暂不支持配置 Unix Domain Socket 形式的内置 SSH Agent，请使用系统 OpenSSH Agent 或在 macOS/Linux 上启用此功能".to_string(),
+        ));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
     let core = Arc::clone(&state.core);
     run_blocking(move || {
         let app_dir = crate::ipc_socket::resolve_app_data_dir()
@@ -381,6 +396,7 @@ pub async fn ssh_agent_fix_ssh_config_conflict(
         })
     })
     .await?
+    }
 }
 
 pub(crate) fn normalize_git_signing_key_blob(raw: &str) -> Option<String> {

@@ -503,7 +503,9 @@ pub async fn session_update_preferences(
     state: State<'_, AppState>,
     patch: SessionPreferencesPatch,
 ) -> Result<SessionState, CoreError> {
-    let prev_shortcut = state.core.session_get_state().quick_access_shortcut;
+    let prev_state = state.core.session_get_state();
+    let prev_shortcut = prev_state.quick_access_shortcut;
+    let prev_launch = prev_state.launch_at_login;
     let shortcut_changed = patch.quick_access_shortcut.clone();
     let launch_changed = patch.launch_at_login;
     let travel_changed = patch.travel_mode;
@@ -515,12 +517,28 @@ pub async fn session_update_preferences(
         }
     }
 
-    let core = Arc::clone(&state.core);
-    let session = run_blocking(move || core.session_update_preferences(patch)).await??;
-
     if let Some(enabled) = launch_changed {
-        let _ = set_launch_at_login(enabled);
+        if let Err(err) = run_blocking(move || set_launch_at_login(enabled)).await? {
+            if shortcut_changed.is_some() {
+                let _ = update_global_shortcut(&app, &prev_shortcut);
+            }
+            return Err(err);
+        }
     }
+
+    let core = Arc::clone(&state.core);
+    let session = match run_blocking(move || core.session_update_preferences(patch)).await? {
+        Ok(s) => s,
+        Err(err) => {
+            if shortcut_changed.is_some() {
+                let _ = update_global_shortcut(&app, &prev_shortcut);
+            }
+            if launch_changed.is_some() {
+                let _ = run_blocking(move || set_launch_at_login(prev_launch)).await;
+            }
+            return Err(err);
+        }
+    };
     if let Some(travel_enabled) = travel_changed {
         emit_data_changed(&app, true, Vec::new(), Vec::new());
         let _ = app.emit(EVENT_SYNC_STATUS, state.core.sync_get_status());

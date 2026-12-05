@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::socket_client::{SocketClient, APP_SUPPORT_DIR_NAME};
+use crate::socket_client::SocketClient;
 use crate::standalone::CliClient;
 
 pub const SSH_AGENT_FAILURE: u8 = 5;
@@ -23,12 +23,7 @@ const SSH_ED25519_ALGO: &[u8] = b"ssh-ed25519";
 
 /// Default Unix socket path for `ks ssh-agent`.
 pub fn default_ssh_agent_socket_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME environment variable is not set")?;
-    Ok(PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join(APP_SUPPORT_DIR_NAME)
-        .join("ssh-agent.sock"))
+    Ok(crate::socket_client::default_app_data_dir()?.join("ssh-agent.sock"))
 }
 
 /// Encodes an SSH wire string (`uint32 len` + `bytes`).
@@ -558,5 +553,13 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_ssh_agent_socket_path_matches_default_app_data_dir() {
+        let expected = crate::socket_client::default_app_data_dir()
+            .unwrap()
+            .join("ssh-agent.sock");
+        assert_eq!(default_ssh_agent_socket_path().unwrap(), expected);
     }
 }

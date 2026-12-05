@@ -382,14 +382,14 @@ pub fn spawn_ipc_socket_server(app: AppHandle, core: Arc<AppCore>) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn notify_existing_instance(open_path: Option<&str>) -> bool {
     use std::io::{BufRead, BufReader, Write};
 
     let Some(data_dir) = resolve_app_data_dir() else {
         return false;
     };
-    let Some(pipe_path) = resolve_socket_path() else {
+    let Some(endpoint_path) = resolve_socket_path() else {
         return false;
     };
     let token_path = data_dir.join(CLI_TOKEN_FILE_NAME);
@@ -401,11 +401,15 @@ pub fn notify_existing_instance(open_path: Option<&str>) -> bool {
             .filter(|s| !s.is_empty());
 
         if let Some(auth_token) = token {
-            if let Ok(mut stream) = std::fs::OpenOptions::new()
+            #[cfg(windows)]
+            let stream_res = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&pipe_path)
-            {
+                .open(&endpoint_path);
+            #[cfg(target_os = "linux")]
+            let stream_res = std::os::unix::net::UnixStream::connect(&endpoint_path);
+
+            if let Ok(mut stream) = stream_res {
                 let params = match open_path {
                     Some(p) if !p.trim().is_empty() => json!({ "path": p }),
                     _ => json!({}),
