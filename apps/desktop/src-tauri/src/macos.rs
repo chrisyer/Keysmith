@@ -1630,7 +1630,7 @@ mod macos_impl {
                 let exe = std::env::current_exe().map_err(|e| {
                     CoreError::Internal(format!("Failed to resolve executable path: {e}"))
                 })?;
-                let quoted = super::super::build_windows_run_registry_command(&exe.to_string_lossy());
+                let quoted = super::build_windows_run_registry_command(&exe.to_string_lossy());
                 let status = std::process::Command::new("reg")
                     .args(["add", RUN_KEY, "/v", "Keysmith", "/t", "REG_SZ", "/d", &quoted, "/f"])
                     .creation_flags(CREATE_NO_WINDOW)
