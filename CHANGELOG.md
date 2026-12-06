@@ -2,6 +2,20 @@
 
 All notable changes to Keysmith will be documented in this file.
 
+## [0.2.5] - 2026-12-06
+
+### Bug Fixes
+- **Vaultwarden / Bitwarden Native Cipher Sync (`Login`, `Password`, `Passkey`, `Card`, `Identity`, `SecureNote`)**: Encode standard item categories as native Bitwarden cipher types (`type = 1/2/3/4/5`) instead of falling back to `type = 2` notes containing raw `keysmith.item.v1` JSON envelopes; persist non-default tags, archive state, Watchtower flags, and subtype tags via reserved `_ks_*` custom fields; retain `keysmith.item.v1` envelopes for extended categories (e.g. Database, Passport); and automatically upgrade legacy envelope-encoded native items to native Bitwarden types when edited and saved.
+- **Windows Autostart Module Resolution**: Fix `super::` module path for `build_windows_run_registry_command` on Windows targets.
+
+### Features
+- **macOS Hide Dock Icon When Closed to Menu Bar**: Switch macOS activation policy to Accessory when closing the main window to the tray/menu bar, and restore Regular activation policy when reopening the main window.
+- **Silent Background Autostart & Richer Tray Controls**: Add `--background` silent launch on login across macOS, Windows, and Linux; enable native Windows tray left-click toggle; and expand tray menu actions.
+
+### Improvements
+- **Desktop Startup & Bundle Optimization**: Lazy-load non-English i18n locales on demand, isolate the prototype/mock client from production bundles, and split workspace views into dedicated chunks.
+- **Core & Desktop Modularization + Zero-Warning CI**: Split monolithic core (`protocol`, `local_vault/sync`, `session`) and desktop (`AuthScreen`, `ItemDetailPane`, `ItemEditorPane`) modules into maintainable submodules and enforce `-D warnings` in Rust CI.
+
 ## [0.2.4] - 2026-12-04
 
 ### Bug Fixes
