@@ -1,13 +1,7 @@
+import { useEffect, useSyncExternalStore } from 'react';
 import { useUiStore } from '../stores/uiStore';
 import type { LanguageMode } from '../types/domain';
-import { de } from './de';
 import { en } from './en';
-import { es } from './es';
-import { fr } from './fr';
-import { ja } from './ja';
-import { ko } from './ko';
-import { zhCN } from './zh-CN';
-import { zhTW } from './zh-TW';
 
 export type Locale = 'en' | 'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'de' | 'fr' | 'es';
 export type { LanguageMode };
@@ -30,16 +24,64 @@ export const SUPPORTED_LOCALES: Array<{ id: Locale; label: string }> = [
 
 const LOCALE_SET = new Set<string>(SUPPORTED_LOCALES.map((l) => l.id));
 
-const DICTIONARIES: Record<Locale, Dictionary> = {
+const LOADED_DICTIONARIES: Partial<Record<Locale, Dictionary>> = {
   en,
-  'zh-CN': zhCN,
-  'zh-TW': zhTW,
-  ja,
-  ko,
-  de,
-  fr,
-  es,
 };
+
+const LOCALE_LOADERS: Record<Exclude<Locale, 'en'>, () => Promise<Dictionary>> = {
+  'zh-CN': () => import('./zh-CN').then((m) => m.zhCN),
+  'zh-TW': () => import('./zh-TW').then((m) => m.zhTW),
+  ja: () => import('./ja').then((m) => m.ja),
+  ko: () => import('./ko').then((m) => m.ko),
+  de: () => import('./de').then((m) => m.de),
+  fr: () => import('./fr').then((m) => m.fr),
+  es: () => import('./es').then((m) => m.es),
+};
+
+const INFLIGHT_LOADS = new Map<Locale, Promise<Dictionary>>();
+const I18N_LISTENERS = new Set<() => void>();
+let i18nRevision = 0;
+
+function subscribeI18n(listener: () => void): () => void {
+  I18N_LISTENERS.add(listener);
+  return () => {
+    I18N_LISTENERS.delete(listener);
+  };
+}
+
+function getI18nRevision(): number {
+  return i18nRevision;
+}
+
+export async function ensureLocaleLoaded(locale: Locale): Promise<Dictionary> {
+  const cached = LOADED_DICTIONARIES[locale];
+  if (cached) return cached;
+  const inflight = INFLIGHT_LOADS.get(locale);
+  if (inflight) return inflight;
+
+  const loader = locale === 'en' ? async () => en : LOCALE_LOADERS[locale];
+  const promise = loader()
+    .then((dict) => {
+      LOADED_DICTIONARIES[locale] = dict;
+      INFLIGHT_LOADS.delete(locale);
+      i18nRevision += 1;
+      for (const listener of I18N_LISTENERS) {
+        listener();
+      }
+      return dict;
+    })
+    .catch((err) => {
+      INFLIGHT_LOADS.delete(locale);
+      throw err;
+    });
+
+  INFLIGHT_LOADS.set(locale, promise);
+  return promise;
+}
+
+export async function loadAllLocales(): Promise<void> {
+  await Promise.all(SUPPORTED_LOCALES.map((entry) => ensureLocaleLoaded(entry.id)));
+}
 
 const LANG_STORAGE_KEY = 'keysmith:language';
 
@@ -85,7 +127,7 @@ export function resolveLocale(mode: LanguageMode): Locale {
 }
 
 export function getDictionary(locale: Locale): Dictionary {
-  return DICTIONARIES[locale] ?? en;
+  return LOADED_DICTIONARIES[locale] ?? en;
 }
 
 export function getIntlLocale(locale: Locale): string {
@@ -221,9 +263,17 @@ export function localizeBuiltinSectionTitle(title: string, dict: Dictionary): st
 }
 
 export function useI18n() {
+  useSyncExternalStore(subscribeI18n, getI18nRevision, getI18nRevision);
   const languageMode = useUiStore((s) => s.languageMode);
   const setLanguageMode = useUiStore((s) => s.setLanguageMode);
   const locale = resolveLocale(languageMode);
+
+  useEffect(() => {
+    if (!LOADED_DICTIONARIES[locale]) {
+      void ensureLocaleLoaded(locale);
+    }
+  }, [locale]);
+
   const dict = getDictionary(locale);
   if (typeof document !== 'undefined' && document.documentElement.lang !== locale) {
     document.documentElement.lang = locale;

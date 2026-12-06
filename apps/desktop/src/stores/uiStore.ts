@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { readStoredLanguage, writeStoredLanguage } from '../i18n';
+import { ensureLocaleLoaded, readStoredLanguage, resolveLocale, writeStoredLanguage } from '../i18n';
 import { isTauriRuntime, type ExtendedImportFormat, tauriClient } from '../services/tauriClient';
 import type {
   ItemCategory,
@@ -502,6 +502,7 @@ export const useUiStore = create<UiStore>((set, get) => ({
 
   setLanguageMode: (mode, persistRemote = true) => {
     writeStoredLanguage(mode);
+    void ensureLocaleLoaded(resolveLocale(mode)).catch(() => {});
     set({ languageMode: mode });
     if (persistRemote) {
       void tauriClient.appSettingsUpdate({ language: mode }).catch(() => {});

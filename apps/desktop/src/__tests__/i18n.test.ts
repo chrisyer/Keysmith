@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import {
   SUPPORTED_LOCALES,
   formatMessage,
   getDictionary,
   isValidLanguageMode,
+  loadAllLocales,
   localizeBuiltinFieldLabel,
   localizeBuiltinSectionTitle,
   resolveLocale,
@@ -27,6 +28,10 @@ function collectLeafKeys(obj: Record<string, unknown>, prefix = ''): string[] {
 }
 
 describe('Desktop i18n dictionaries', () => {
+  beforeAll(async () => {
+    await loadAllLocales();
+  });
+
   it('supports all 8 locales with identical leaf key coverage as English', () => {
     expect(SUPPORTED_LOCALES.map((l) => l.id)).toEqual([
       'en',

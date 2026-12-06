@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
+import { ensureLocaleLoaded, readStoredLanguage, resolveLocale } from './i18n';
 import './index.css';
 
 if (typeof window !== 'undefined') {
@@ -13,10 +14,19 @@ if (typeof window !== 'undefined') {
   });
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <AppErrorBoundary>
-      <App />
-    </AppErrorBoundary>
-  </StrictMode>,
-);
+async function bootstrap() {
+  try {
+    await ensureLocaleLoaded(resolveLocale(readStoredLanguage()));
+  } catch {
+    // Fallback cleanly to built-in English if dynamic chunk load fails
+  }
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <AppErrorBoundary>
+        <App />
+      </AppErrorBoundary>
+    </StrictMode>,
+  );
+}
+
+void bootstrap();
