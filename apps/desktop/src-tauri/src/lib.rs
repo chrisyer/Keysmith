@@ -15,7 +15,11 @@ use keysmith_core::domain::{AccountMode, AuthStatus, GeneratorOptions, SyncState
 use keysmith_core::error::CoreError;
 use keysmith_core::protocol::signalr::{run_signalr_session_with_policy, SignalREvent};
 use keysmith_core::AppCore;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(target_os = "macos")]
+use tauri::menu::Submenu;
+#[cfg(target_os = "windows")]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
@@ -23,15 +27,18 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::commands::{
     apply_window_preferences, bump_sync_poke, destroy_floating_windows_and_wipe, emit_data_changed,
-    emit_session_state, emit_webauthn_callback_from_url, set_main_window_compact,
-    show_generator_window, show_main_window, show_quick_access_window, toggle_quick_access_window,
-    update_global_shortcut, AppState,
+    emit_session_state, set_main_window_compact, show_generator_window, show_main_window,
+    show_quick_access_window, toggle_quick_access_window, update_global_shortcut, AppState,
 };
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::commands::emit_webauthn_callback_from_url;
 use crate::events::{
-    SessionStateChangedPayload, UiOpenAboutPayload, UiOpenLocalVaultPayload,
-    EVENT_SESSION_STATE_CHANGED, EVENT_SYNC_STATUS, EVENT_UI_FOCUS_SEARCH, EVENT_UI_NEW_ITEM,
-    EVENT_UI_OPEN_ABOUT, EVENT_UI_OPEN_LOCAL_VAULT, EVENT_UI_OPEN_SETTINGS, EVENT_UI_SYNC_VAULT,
+    SessionStateChangedPayload, UiOpenAboutPayload, EVENT_SESSION_STATE_CHANGED, EVENT_SYNC_STATUS,
+    EVENT_UI_FOCUS_SEARCH, EVENT_UI_NEW_ITEM, EVENT_UI_OPEN_ABOUT, EVENT_UI_OPEN_SETTINGS,
+    EVENT_UI_SYNC_VAULT,
 };
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::events::{UiOpenLocalVaultPayload, EVENT_UI_OPEN_LOCAL_VAULT};
 use crate::ipc_socket::spawn_ipc_socket_server;
 use crate::macos::{
     cleanup_stale_qr_temp_files, register_sleep_and_screen_lock_observers, set_app_dock_icon,
@@ -39,6 +46,7 @@ use crate::macos::{
 };
 
 const DOCK_ICON_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
+#[cfg(target_os = "macos")]
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-icon@2x.png");
 const TRAY_ID: &str = "main-tray";
 
@@ -86,6 +94,7 @@ pub(crate) fn resolve_menu_locale(lang: &str) -> &'static str {
     normalize_locale_code(trimmed)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct MenuLabels {
     show: &'static str,
     main_window: &'static str,
@@ -406,8 +415,16 @@ fn handle_menu_action(app: &AppHandle, raw_id: &str) {
             let _ = app.emit_to("main", EVENT_UI_FOCUS_SEARCH, ());
         }
         "sync" => {
-            show_main_window(app);
-            let _ = app.emit_to("main", EVENT_UI_SYNC_VAULT, ());
+            let unlocked = app
+                .try_state::<AppState>()
+                .map(|s| s.core.session_get_state().status == AuthStatus::Unlocked)
+                .unwrap_or(false);
+            if from_tray && unlocked {
+                crate::commands::poke_sync(app);
+            } else {
+                show_main_window(app);
+                let _ = app.emit_to("main", EVENT_UI_SYNC_VAULT, ());
+            }
         }
         "quick_access" => {
             if from_tray {
@@ -581,6 +598,8 @@ fn build_tray_menu(app: &AppHandle, lang: &str) -> tauri::Result<Menu<tauri::Wry
         MenuItem::with_id(app, "tray:generator", l.generator, true, None::<&str>)?;
     let quick_copy_item =
         MenuItem::with_id(app, "tray:quick_copy_password", l.copy_pw, true, None::<&str>)?;
+    let sync_item = MenuItem::with_id(app, "tray:sync", l.sync_vault, true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "tray:settings", l.settings, true, None::<&str>)?;
     let lock_item = MenuItem::with_id(app, "tray:lock", l.lock, true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "tray:quit", l.quit, true, None::<&str>)?;
 
@@ -591,6 +610,9 @@ fn build_tray_menu(app: &AppHandle, lang: &str) -> tauri::Result<Menu<tauri::Wry
             &quick_item,
             &generator_item,
             &quick_copy_item,
+            &PredefinedMenuItem::separator(app)?,
+            &sync_item,
+            &settings_item,
             &PredefinedMenuItem::separator(app)?,
             &lock_item,
             &PredefinedMenuItem::separator(app)?,
@@ -630,7 +652,7 @@ fn setup_tray(app: &AppHandle, lang: &str) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&tray_menu)
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(!cfg!(target_os = "windows"))
         .tooltip("Keysmith");
 
     #[cfg(target_os = "macos")]
@@ -648,6 +670,25 @@ fn setup_tray(app: &AppHandle, lang: &str) -> tauri::Result<()> {
         } else if let Some(icon) = app.default_window_icon().cloned() {
             builder = builder.icon(icon);
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                show_main_window(tray.app_handle());
+            }
+        });
     }
 
     builder
@@ -1083,17 +1124,30 @@ fn load_tauri_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
+pub(crate) const BACKGROUND_LAUNCH_ARG: &str = "--background";
+
+pub(crate) fn has_background_launch_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| arg.as_ref() == BACKGROUND_LAUNCH_ARG)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_open_path = std::env::args()
         .skip(1)
         .find(|arg| arg.to_ascii_lowercase().ends_with(".keysmith") && std::path::Path::new(arg).is_file());
+    let launched_in_background = has_background_launch_arg(std::env::args().skip(1));
 
     #[cfg(target_os = "windows")]
     let _single_instance_guard = match crate::windows_native::acquire_single_instance_mutex() {
         Some(guard) => guard,
         None => {
-            crate::ipc_socket::notify_existing_instance(initial_open_path.as_deref());
+            if !launched_in_background || initial_open_path.is_some() {
+                crate::ipc_socket::notify_existing_instance(initial_open_path.as_deref());
+            }
             return;
         }
     };
@@ -1103,7 +1157,9 @@ pub fn run() {
         Some(dir) => match crate::linux_native::acquire_single_instance_lock(&dir) {
             Some(guard) => Some(guard),
             None => {
-                crate::ipc_socket::notify_existing_instance(initial_open_path.as_deref());
+                if !launched_in_background || initial_open_path.is_some() {
+                    crate::ipc_socket::notify_existing_instance(initial_open_path.as_deref());
+                }
                 return;
             }
         },
@@ -1178,6 +1234,18 @@ pub fn run() {
                 .app_settings_get()
                 .map(|s| s.language)
                 .unwrap_or_else(|_| "system".to_string());
+            let can_hide_in_tray = {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::linux_native::has_tray_watcher()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    true
+                }
+            };
+            let start_hidden_in_background =
+                launched_in_background && initial_open_path.is_none() && can_hide_in_tray;
 
             app.manage(AppState {
                 core: Arc::clone(&core),
@@ -1189,7 +1257,8 @@ pub fn run() {
                 sync_poke: sync_poke.clone(),
                 saved_main_logical_size: Mutex::new(None),
                 main_window_compact: AtomicBool::new(false),
-                main_window_initial_show_done: AtomicBool::new(false),
+                main_window_initial_show_done: AtomicBool::new(start_hidden_in_background),
+                start_hidden_in_background: AtomicBool::new(start_hidden_in_background),
                 pending_open_path: Mutex::new(initial_open_path),
             });
 
@@ -1198,6 +1267,9 @@ pub fn run() {
             }
             if let Err(err) = setup_tray(&handle, &initial_lang) {
                 eprintln!("[keysmith] failed to setup system tray: {err}");
+            }
+            if start_hidden_in_background {
+                set_app_dock_visible(&handle, false);
             }
 
             if let Err(err) = update_global_shortcut(&handle, &initial_session.quick_access_shortcut) {
@@ -1339,14 +1411,18 @@ pub fn run() {
             spawn_auto_sync_loop(handle.clone(), Arc::clone(&core), sync_poke_rx);
             spawn_ipc_socket_server(handle.clone(), Arc::clone(&core));
 
-            // Auto-register Native Messaging Host manifests & sync bundled browser extension
+            // Auto-register Native Messaging Host manifests, sync extension, and refresh autostart (--background)
             let nmh_handle = handle;
+            let refresh_autostart = initial_session.launch_at_login;
             tauri::async_runtime::spawn_blocking(move || {
                 let res_dir = nmh_handle.path().resource_dir().ok();
                 let _ = crate::nmh::auto_install_nmh_for_detected_browsers(
                     res_dir.as_deref(),
                     &[],
                 );
+                if refresh_autostart {
+                    let _ = crate::macos::set_launch_at_login(true);
+                }
             });
 
             STARTUP_COMPLETED.store(true, Ordering::SeqCst);
@@ -1628,5 +1704,26 @@ mod tests {
         assert!(content.contains("second failure\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_launch_and_autostart_builders_include_background_flag() {
+        assert!(!super::has_background_launch_arg(["/tmp/test.keysmith"]));
+        assert!(super::has_background_launch_arg([
+            "--background",
+            "/tmp/test.keysmith"
+        ]));
+
+        let plist = crate::macos::build_macos_launch_agent_plist("/Applications/Key & Smith.app/Contents/MacOS/Keysmith");
+        assert!(plist.contains("<string>/Applications/Key &amp; Smith.app/Contents/MacOS/Keysmith</string>"));
+        assert!(plist.contains("<string>--background</string>"));
+
+        let win_cmd = crate::macos::build_windows_run_registry_command(
+            r"C:\Program Files\Keysmith\Keysmith.exe",
+        );
+        assert_eq!(
+            win_cmd,
+            r#""C:\Program Files\Keysmith\Keysmith.exe" --background"#
+        );
     }
 }

@@ -30,7 +30,7 @@ pub mod helpers {
              Version=1.0\n\
              Name=Keysmith\n\
              Comment=Local-first zero-knowledge password & passkey manager\n\
-             Exec=\"{escaped}\"\n\
+             Exec=\"{escaped}\" --background\n\
              Icon=keysmith\n\
              Terminal=false\n\
              Categories=Utility;Security;\n\
@@ -893,7 +893,7 @@ mod tests {
     fn builds_valid_xdg_autostart_entry_and_resolves_path() {
         let entry = build_xdg_autostart_desktop_entry("/opt/Keysmith/keysmith.AppImage");
         assert!(entry.contains("[Desktop Entry]"));
-        assert!(entry.contains("Exec=\"/opt/Keysmith/keysmith.AppImage\""));
+        assert!(entry.contains("Exec=\"/opt/Keysmith/keysmith.AppImage\" --background"));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
 
         let xdg_path =

@@ -261,6 +261,34 @@ pub(crate) fn escape_xml_text(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_launch_agent_plist(exe_path: &str) -> String {
+    let exe_escaped = escape_xml_text(exe_path);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.keysmith.desktop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe_escaped}</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_run_registry_command(exe_path: &str) -> String {
+    format!("\"{exe_path}\" --background")
+}
+
 pub fn set_launch_at_login(enabled: bool) -> Result<(), CoreError> {
     macos_impl::set_launch_at_login(enabled)
 }
@@ -675,27 +703,10 @@ mod macos_impl {
 
         let exe = std::env::current_exe()
             .map_err(|e| CoreError::Internal(format!("读取当前可执行文件路径失败: {e}")))?;
-        let exe_escaped = super::escape_xml_text(&exe.to_string_lossy());
         if let Some(parent) = plist_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{LAUNCH_AGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{exe_escaped}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-</dict>
-</plist>
-"#
-        );
+        let xml = super::build_macos_launch_agent_plist(&exe.to_string_lossy());
         std::fs::write(&plist_path, xml)
             .map_err(|e| CoreError::Internal(format!("写入开机启动配置失败: {e}")))?;
         Ok(())
@@ -1494,11 +1505,14 @@ mod macos_impl {
 
 #[cfg(not(target_os = "macos"))]
 mod macos_impl {
+    #[cfg(not(target_os = "linux"))]
     use std::io::Cursor;
     use std::sync::Arc;
 
+    #[cfg(not(target_os = "linux"))]
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use keysmith_core::error::CoreError;
+    #[cfg(not(target_os = "linux"))]
     use sha2::{Digest, Sha256};
     use tauri::{AppHandle, WebviewWindow};
     use zeroize::Zeroizing;
@@ -1616,7 +1630,7 @@ mod macos_impl {
                 let exe = std::env::current_exe().map_err(|e| {
                     CoreError::Internal(format!("Failed to resolve executable path: {e}"))
                 })?;
-                let quoted = format!("\"{}\"", exe.to_string_lossy());
+                let quoted = super::super::build_windows_run_registry_command(&exe.to_string_lossy());
                 let status = std::process::Command::new("reg")
                     .args(["add", RUN_KEY, "/v", "Keysmith", "/t", "REG_SZ", "/d", &quoted, "/f"])
                     .creation_flags(CREATE_NO_WINDOW)

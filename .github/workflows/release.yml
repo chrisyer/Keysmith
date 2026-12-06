@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Resolve release version
         id: meta
@@ -45,7 +45,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -129,7 +129,7 @@ jobs:
           tar -czf "$TAR_PATH" -C "target/${{ matrix.target }}/release" ks keysmith-ssh-agent
 
       - name: Upload macOS build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: keysmith-macos-${{ matrix.arch }}
           path: dist-release/*
@@ -144,7 +144,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Resolve release version
         id: meta
@@ -160,7 +160,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -227,7 +227,7 @@ jobs:
           pwsh -NoLogo -NoProfile -Command "Compress-Archive -Path 'target/release/ks.exe','target/release/keysmith-ssh-agent.exe' -DestinationPath 'dist-release/keysmith-cli-${{ steps.meta.outputs.version }}-x86_64-pc-windows-msvc.zip' -Force"
 
       - name: Upload Windows build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: keysmith-windows-x64
           path: dist-release/*
@@ -239,10 +239,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
 
@@ -282,7 +282,7 @@ jobs:
           (cd apps/browser-extension && zip -r "../../dist-release/keysmith-browser-extension-${{ steps.meta.outputs.version }}.zip" .)
 
       - name: Upload browser extension artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: keysmith-browser-extension
           path: dist-release/*
@@ -294,7 +294,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Resolve release version
         id: meta
@@ -325,7 +325,7 @@ jobs:
             xdg-utils
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -384,7 +384,7 @@ jobs:
           tar -czf "$TAR_PATH" -C "target/release" ks keysmith-ssh-agent
 
       - name: Upload Linux build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: keysmith-linux-x64
           path: dist-release/*
@@ -398,7 +398,7 @@ jobs:
 
     steps:
       - name: Checkout release tag for changelog
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
           path: repo-src
@@ -493,7 +493,7 @@ jobs:
           PY
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release-assets
           merge-multiple: true
@@ -568,7 +568,7 @@ jobs:
           files: release-assets/*
 
       - name: Checkout main to update Homebrew Casks
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: main
           path: repo-main

@@ -129,9 +129,16 @@ pub async fn window_main_ready(
     let session = run_blocking(move || core.session_get_state()).await?;
     apply_window_preferences(&app, &session);
     set_main_window_compact(&app, session.status == AuthStatus::Locked);
+    let start_hidden = state
+        .start_hidden_in_background
+        .swap(false, Ordering::SeqCst);
     state
         .main_window_initial_show_done
         .store(true, Ordering::SeqCst);
+    if start_hidden {
+        set_app_dock_visible(&app, false);
+        return Ok(());
+    }
     set_app_dock_visible(&app, true);
     let _ = window.show();
     let _ = window.set_focus();

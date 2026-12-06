@@ -52,6 +52,7 @@ pub struct AppState {
     pub saved_main_logical_size: Mutex<Option<(f64, f64)>>,
     pub main_window_compact: AtomicBool,
     pub main_window_initial_show_done: AtomicBool,
+    pub start_hidden_in_background: AtomicBool,
     pub pending_open_path: Mutex<Option<String>>,
 }
 
@@ -195,6 +196,7 @@ pub fn destroy_floating_windows_and_wipe(app: &AppHandle) {
 
 pub fn show_main_window(app: &AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
+        st.start_hidden_in_background.store(false, Ordering::SeqCst);
         st.main_window_initial_show_done
             .store(true, Ordering::SeqCst);
     }
