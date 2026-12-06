@@ -7499,3 +7499,525 @@ async fn sync_retries_truncated_body_supports_gzip_and_recovers_from_offline() {
     server_task.abort();
 }
 
+#[test]
+fn new_login_password_card_identity_note_and_legacy_envelope_sync_natively() {
+    use keysmith_core::domain::{ItemPayload, ITEM_SCHEMA_V1};
+
+    let usk = UserSymmetricKey::generate();
+
+    // 1. Brand-new Login without passkeys or Keysmith metadata -> native type=1, zero _ks_* fields
+    let plain_login_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Plain Login".to_string(),
+        category: ItemCategory::Login,
+        urls: vec![ItemUrl {
+            id: "u-plain".to_string(),
+            uri: "https://plain.example.com".to_string(),
+            label: Some("Login".to_string()),
+            match_rule: UrlMatchRule::Domain,
+        }],
+        sections: vec![ItemSection {
+            id: "sec-plain".to_string(),
+            title: String::new(),
+            fields: vec![
+                ItemField {
+                    id: "f-u".to_string(),
+                    label: "用户名".to_string(),
+                    field_type: FieldType::Text,
+                    value: "alice".to_string(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-p".to_string(),
+                    label: "密码".to_string(),
+                    field_type: FieldType::Password,
+                    value: "DummyPass!123".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
+                },
+            ],
+        }],
+        ..Default::default()
+    };
+    let (plain_cipher, plain_item) =
+        draft_to_cipher("c-plain-login", &plain_login_draft, None, None, &usk).unwrap();
+    assert_eq!(plain_cipher.cipher_type, 1);
+    assert!(plain_cipher.login.is_some());
+    assert!(plain_cipher.secure_note.is_none());
+    assert!(plain_cipher.notes.is_none());
+    assert!(plain_cipher.fields.is_empty());
+    assert_eq!(plain_item.payload.category, ItemCategory::Login);
+    let plain_login = plain_cipher.login.as_ref().unwrap();
+    assert_eq!(
+        usk.decrypt_string(plain_login.username.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        "alice"
+    );
+    assert_eq!(
+        usk.decrypt_string(plain_login.password.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        "DummyPass!123"
+    );
+
+    // 2. Brand-new Login without passkeys, WITH TOTP, multiple URLs, tags & Watchtower flags -> native type=1
+    let tagged_wt = WatchtowerFlags {
+        ignore_reused: true,
+        ignore_unsecured_url: true,
+        ..Default::default()
+    };
+    let tagged_login_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "NAS Console".to_string(),
+        category: ItemCategory::Login,
+        tags: vec!["NAS".to_string()],
+        watchtower: tagged_wt,
+        urls: vec![
+            ItemUrl {
+                id: "u-lan".to_string(),
+                uri: "http://192.0.2.10".to_string(),
+                label: Some("登录页".to_string()),
+                match_rule: UrlMatchRule::Host,
+            },
+            ItemUrl {
+                id: "u-wan".to_string(),
+                uri: "https://nas.example.net".to_string(),
+                label: Some("网址".to_string()),
+                match_rule: UrlMatchRule::Domain,
+            },
+        ],
+        sections: vec![ItemSection {
+            id: "sec-nas".to_string(),
+            title: String::new(),
+            fields: vec![
+                ItemField {
+                    id: "f-u".to_string(),
+                    label: "用户名".to_string(),
+                    field_type: FieldType::Text,
+                    value: "nas-user".to_string(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-p".to_string(),
+                    label: "密码".to_string(),
+                    field_type: FieldType::Password,
+                    value: "NasSecret#2026".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-totp".to_string(),
+                    label: "一次性验证码 (2FA)".to_string(),
+                    field_type: FieldType::Totp,
+                    value: "JBSWY3DPEHPK3PXP".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Totp),
+                    linked_id: None,
+                },
+            ],
+        }],
+        ..Default::default()
+    };
+    let (tagged_cipher, _) =
+        draft_to_cipher("c-tagged-login", &tagged_login_draft, None, None, &usk).unwrap();
+    assert_eq!(tagged_cipher.cipher_type, 1);
+    assert!(tagged_cipher.secure_note.is_none());
+    assert!(tagged_cipher.notes.is_none());
+    let tagged_login_dto = tagged_cipher.login.as_ref().unwrap();
+    assert_eq!(tagged_login_dto.uris.len(), 2);
+    assert_eq!(tagged_login_dto.uris[0].uri_match, Some(1));
+    assert_eq!(tagged_login_dto.uris[1].uri_match, Some(0));
+    assert_eq!(
+        usk.decrypt_string(tagged_login_dto.totp.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        "JBSWY3DPEHPK3PXP"
+    );
+    let tagged_decoded = cipher_to_item(&tagged_cipher, &usk).unwrap();
+    assert_eq!(tagged_decoded.payload.category, ItemCategory::Login);
+    assert_eq!(tagged_decoded.payload.tags, vec!["NAS".to_string()]);
+    assert_eq!(tagged_decoded.payload.watchtower, tagged_wt);
+    assert!(!tagged_decoded
+        .payload
+        .sections
+        .iter()
+        .any(|s| s.title == "自定义字段"));
+
+    // 3. Archiving a native Login keeps cipher_type=1 and preserves archived=true
+    let mut archived_draft = tagged_decoded.to_draft();
+    archived_draft.archived = true;
+    let (archived_cipher, archived_item) = draft_to_cipher(
+        &tagged_decoded.id,
+        &archived_draft,
+        Some(&tagged_cipher),
+        Some(&tagged_decoded),
+        &usk,
+    )
+    .unwrap();
+    assert_eq!(archived_cipher.cipher_type, 1);
+    assert!(archived_cipher.secure_note.is_none());
+    assert!(archived_item.payload.archived);
+
+    // 4. Password and Passkey map to native type=1 with _ks_category roundtrip
+    let pw_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Standalone Password".to_string(),
+        category: ItemCategory::Password,
+        urls: vec![ItemUrl {
+            id: "u-pw".to_string(),
+            uri: "https://router.example.com".to_string(),
+            label: Some("Website".to_string()),
+            match_rule: UrlMatchRule::Domain,
+        }],
+        sections: vec![ItemSection {
+            id: "sec-pw".to_string(),
+            title: String::new(),
+            fields: vec![ItemField {
+                id: "f-pw".to_string(),
+                label: "密码".to_string(),
+                field_type: FieldType::Password,
+                value: "Standalone!789".to_string(),
+                sensitive: true,
+                copyable: true,
+                purpose: Some(FieldPurpose::Password),
+                linked_id: None,
+            }],
+        }],
+        ..Default::default()
+    };
+    let (pw_cipher, _) = draft_to_cipher("c-pw-item", &pw_draft, None, None, &usk).unwrap();
+    assert_eq!(pw_cipher.cipher_type, 1);
+    assert!(pw_cipher.secure_note.is_none());
+    let pw_decoded = cipher_to_item(&pw_cipher, &usk).unwrap();
+    assert_eq!(pw_decoded.payload.category, ItemCategory::Password);
+    assert_eq!(pw_decoded.payload.sections[0].fields.len(), 1);
+    assert_eq!(pw_decoded.payload.sections[0].fields[0].value, "Standalone!789");
+
+    let pk_only_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Passkey Item".to_string(),
+        category: ItemCategory::Passkey,
+        sections: vec![ItemSection {
+            id: "sec-pk".to_string(),
+            title: String::new(),
+            fields: vec![ItemField {
+                id: "f-pku".to_string(),
+                label: "账户用户名".to_string(),
+                field_type: FieldType::Text,
+                value: "bob@example.com".to_string(),
+                sensitive: false,
+                copyable: true,
+                purpose: Some(FieldPurpose::Username),
+                linked_id: None,
+            }],
+        }],
+        passkeys: vec![PasskeyCredential {
+            credential_id: "cred-native-pk".to_string(),
+            rp_id: "example.com".to_string(),
+            rp_name: "Example".to_string(),
+            user_handle: "dXNlci1ib2I".to_string(),
+            user_name: "bob@example.com".to_string(),
+            user_display_name: "Bob".to_string(),
+            algorithm: -7,
+            private_key_pkcs8: "pkcs8-dummy".to_string(),
+            public_key_spki: "spki-dummy".to_string(),
+            sign_count: 1,
+            discoverable: true,
+            aaguid: "00000000-0000-0000-0000-000000000000".to_string(),
+            transports: vec!["internal".to_string()],
+            backed_up: true,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            last_used_at: None,
+        }],
+        ..Default::default()
+    };
+    let (pk_cipher, _) = draft_to_cipher("c-pk-item", &pk_only_draft, None, None, &usk).unwrap();
+    assert_eq!(pk_cipher.cipher_type, 1);
+    assert!(pk_cipher.secure_note.is_none());
+    let pk_decoded = cipher_to_item(&pk_cipher, &usk).unwrap();
+    assert_eq!(pk_decoded.payload.category, ItemCategory::Passkey);
+    assert_eq!(pk_decoded.payload.passkeys.len(), 1);
+
+    // 5. CreditCard, Identity, and SecureNote encode as native type=3, type=4, type=2 (plain notes)
+    let card_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Personal Visa".to_string(),
+        category: ItemCategory::CreditCard,
+        sections: vec![
+            ItemSection {
+                id: "s1".to_string(),
+                title: String::new(),
+                fields: vec![
+                    ItemField {
+                        id: "f1".to_string(),
+                        label: "持卡人姓名".to_string(),
+                        field_type: FieldType::Text,
+                        value: "Alice Test".to_string(),
+                        sensitive: false,
+                        copyable: true,
+                        purpose: None,
+                        linked_id: None,
+                    },
+                    ItemField {
+                        id: "f2".to_string(),
+                        label: "卡号".to_string(),
+                        field_type: FieldType::Number,
+                        value: "4111111111111111".to_string(),
+                        sensitive: true,
+                        copyable: true,
+                        purpose: Some(FieldPurpose::CardNumber),
+                        linked_id: None,
+                    },
+                    ItemField {
+                        id: "f3".to_string(),
+                        label: "有效期".to_string(),
+                        field_type: FieldType::MonthYear,
+                        value: "01/28".to_string(),
+                        sensitive: false,
+                        copyable: true,
+                        purpose: Some(FieldPurpose::CardExpiry),
+                        linked_id: None,
+                    },
+                    ItemField {
+                        id: "f4".to_string(),
+                        label: "卡类型".to_string(),
+                        field_type: FieldType::Text,
+                        value: "Visa".to_string(),
+                        sensitive: false,
+                        copyable: false,
+                        purpose: None,
+                        linked_id: None,
+                    },
+                ],
+            },
+            ItemSection {
+                id: "s2".to_string(),
+                title: "卡片与银行".to_string(),
+                fields: vec![ItemField {
+                    id: "f5".to_string(),
+                    label: "发卡银行".to_string(),
+                    field_type: FieldType::Text,
+                    value: String::new(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: None,
+                    linked_id: None,
+                }],
+            },
+        ],
+        ..Default::default()
+    };
+    let (card_cipher, card_item) =
+        draft_to_cipher("c-card-item", &card_draft, None, None, &usk).unwrap();
+    assert_eq!(card_cipher.cipher_type, 3);
+    assert!(card_cipher.card.is_some());
+    assert!(card_cipher.secure_note.is_none());
+    assert!(card_cipher.fields.is_empty());
+    assert_eq!(card_item.payload.category, ItemCategory::CreditCard);
+    assert!(card_item
+        .payload
+        .sections
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .any(|f| f.purpose == Some(FieldPurpose::CardExpiry) && f.value == "2028-01"));
+
+    let id_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Work Profile".to_string(),
+        category: ItemCategory::Identity,
+        sections: vec![ItemSection {
+            id: "s-id".to_string(),
+            title: String::new(),
+            fields: vec![
+                ItemField {
+                    id: "f-fn".to_string(),
+                    label: "名".to_string(),
+                    field_type: FieldType::Text,
+                    value: "Alice".to_string(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: None,
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-co".to_string(),
+                    label: "公司 / 职位".to_string(),
+                    field_type: FieldType::Text,
+                    value: "Keysmith Corp".to_string(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: None,
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-ssn".to_string(),
+                    label: "身份证号 / SSN".to_string(),
+                    field_type: FieldType::Password,
+                    value: "ID-998877".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: None,
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-empty".to_string(),
+                    label: "性别".to_string(),
+                    field_type: FieldType::Text,
+                    value: String::new(),
+                    sensitive: false,
+                    copyable: false,
+                    purpose: None,
+                    linked_id: None,
+                },
+            ],
+        }],
+        ..Default::default()
+    };
+    let (id_cipher, _) = draft_to_cipher("c-id-item", &id_draft, None, None, &usk).unwrap();
+    assert_eq!(id_cipher.cipher_type, 4);
+    assert!(id_cipher.identity.is_some());
+    assert!(id_cipher.secure_note.is_none());
+    assert!(id_cipher.fields.is_empty());
+
+    let note_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Recovery Memo".to_string(),
+        category: ItemCategory::SecureNote,
+        notes: "Private memo text".to_string(),
+        ..Default::default()
+    };
+    let (note_cipher, note_item) =
+        draft_to_cipher("c-note-item", &note_draft, None, None, &usk).unwrap();
+    assert_eq!(note_cipher.cipher_type, 2);
+    assert!(note_cipher.secure_note.is_some());
+    assert_eq!(
+        usk.decrypt_string(note_cipher.notes.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        "Private memo text"
+    );
+    assert_eq!(note_item.payload.category, ItemCategory::SecureNote);
+    assert_eq!(note_item.payload.notes, "Private memo text");
+
+    // 6. Legacy mis-synced type=2 Keysmith v1 envelope for a Login upgrades to native type=1 on update
+    let legacy_payload = ItemPayload {
+        schema: ITEM_SCHEMA_V1.to_string(),
+        category: ItemCategory::Login,
+        subtitle: None,
+        icon: None,
+        tags: vec!["LegacyTag".to_string()],
+        urls: vec![ItemUrl {
+            id: "u-leg".to_string(),
+            uri: "https://legacy.example.com".to_string(),
+            label: Some("Login".to_string()),
+            match_rule: UrlMatchRule::Domain,
+        }],
+        sections: vec![ItemSection {
+            id: "sec-leg".to_string(),
+            title: String::new(),
+            fields: vec![
+                ItemField {
+                    id: "f-lu".to_string(),
+                    label: "用户名".to_string(),
+                    field_type: FieldType::Text,
+                    value: "legacy-user".to_string(),
+                    sensitive: false,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Username),
+                    linked_id: None,
+                },
+                ItemField {
+                    id: "f-lp".to_string(),
+                    label: "密码".to_string(),
+                    field_type: FieldType::Password,
+                    value: "LegacyPass#123".to_string(),
+                    sensitive: true,
+                    copyable: true,
+                    purpose: Some(FieldPurpose::Password),
+                    linked_id: None,
+                },
+            ],
+        }],
+        passkeys: Vec::new(),
+        notes: String::new(),
+        password_history: Vec::new(),
+        watchtower: WatchtowerFlags {
+            ignore_reused: true,
+            ..Default::default()
+        },
+        archived: false,
+        reprompt: false,
+        sso_provider: None,
+        linked_item_ids: Vec::new(),
+        attachments: Vec::new(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+        extra: Default::default(),
+    };
+    let legacy_cipher = CipherDto {
+        id: "c-legacy-env".to_string(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        cipher_type: 2,
+        name: Some(usk.encrypt_string("Legacy Login Envelope").unwrap()),
+        notes: Some(
+            usk.encrypt_string(&serde_json::to_string(&legacy_payload).unwrap())
+                .unwrap(),
+        ),
+        favorite: false,
+        login: None,
+        secure_note: Some(keysmith_core::protocol::CipherSecureNoteDto { note_type: 0 }),
+        card: None,
+        identity: None,
+        ssh_key: None,
+        fields: Vec::new(),
+        password_history: Vec::new(),
+        attachments: Vec::new(),
+        reprompt: Some(0),
+        revision_date: Some("2026-01-01T00:00:00Z".to_string()),
+        creation_date: Some("2026-01-01T00:00:00Z".to_string()),
+        deleted_date: None,
+        extra: Default::default(),
+    };
+    let legacy_decoded = cipher_to_item(&legacy_cipher, &usk).unwrap();
+    let (upgraded_cipher, upgraded_item) = draft_to_cipher(
+        &legacy_decoded.id,
+        &legacy_decoded.to_draft(),
+        Some(&legacy_cipher),
+        Some(&legacy_decoded),
+        &usk,
+    )
+    .unwrap();
+    assert_eq!(upgraded_cipher.cipher_type, 1);
+    assert!(upgraded_cipher.secure_note.is_none());
+    assert!(upgraded_cipher.login.is_some());
+    assert!(upgraded_cipher.notes.is_none());
+    assert_eq!(upgraded_item.payload.category, ItemCategory::Login);
+    assert_eq!(upgraded_item.payload.tags, vec!["LegacyTag".to_string()]);
+    assert!(upgraded_item.payload.watchtower.ignore_reused);
+
+    // 7. Extended categories (Database) continue using Keysmith v1 envelope
+    let db_draft = ItemDraft {
+        vault_id: DEFAULT_PERSONAL_VAULT_ID.to_string(),
+        title: "Analytics DB".to_string(),
+        category: ItemCategory::Database,
+        ..Default::default()
+    };
+    let (db_cipher, db_item) =
+        draft_to_cipher("c-db-item", &db_draft, None, None, &usk).unwrap();
+    assert_eq!(db_cipher.cipher_type, 2);
+    assert_eq!(db_item.payload.category, ItemCategory::Database);
+}
