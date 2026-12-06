@@ -561,7 +561,7 @@ export const ja = {
     lockOnSleep: 'スリープ / 画面ロック時にロック',
     lockOnSleepDesc: 'PC のスリープや画面ロック時に自動で Keysmith をロック',
     closeToTray: '閉じてもメニューバーに常駐',
-    closeToTrayDesc: 'ウィンドウを閉じてもバックグラウンドで維持（{shortcut} で終了）',
+    closeToTrayDesc: 'ウィンドウを閉じると Dock から非表示にしてメニューバーに常駐（{shortcut} またはメニューバーで終了）',
     closeToTraySystem: '閉じてもシステムトレイに常駐',
     closeToTraySystemDesc: 'ウィンドウを閉じてもシステムトレイで常駐（{shortcut} またはトレイメニューで終了）',
     noTrayHostHint: 'このデスクトップ環境ではシステムトレイ（StatusNotifierWatcher）が検出されませんでした。ウィンドウを閉じるとバックグラウンドに残らず Keysmith を終了します。',

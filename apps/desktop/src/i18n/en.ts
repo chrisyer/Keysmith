@@ -561,7 +561,7 @@ export const en = {
     lockOnSleep: 'Lock on sleep or screen lock',
     lockOnSleepDesc: 'Lock Keysmith when your computer sleeps or screen locks',
     closeToTray: 'Keep in menu bar on close',
-    closeToTrayDesc: 'Hide window on close; press {shortcut} to quit',
+    closeToTrayDesc: 'Hide from Dock and keep running in menu bar on close; press {shortcut} or use menu bar to quit',
     closeToTraySystem: 'Keep in system tray on close',
     closeToTraySystemDesc: 'Hide window to system tray on close; press {shortcut} or use tray menu to quit',
     noTrayHostHint: 'No system tray host (StatusNotifierWatcher) was detected in this desktop session. Closing the window will quit Keysmith directly so it does not become unreachable.',

@@ -561,7 +561,7 @@ export const zhTW = {
     lockOnSleep: '睡眠或鎖定螢幕時自動上鎖',
     lockOnSleepDesc: '系統休眠或鎖定螢幕時立即鎖定 Keysmith',
     closeToTray: '關閉視窗時駐留系統列',
-    closeToTrayDesc: '關閉視窗後隱藏至常駐圖示，按 {shortcut} 完全結束',
+    closeToTrayDesc: '關閉視窗後隱藏 Dock 圖示並在選單列繼續執行，按 {shortcut} 或從選單列結束',
     closeToTraySystem: '關閉視窗時保留在系統匣',
     closeToTraySystemDesc: '關閉視窗後隱藏至系統匣，按 {shortcut} 或系統匣選單結束',
     noTrayHostHint: '目前桌面工作階段未偵測到系統匣宿主（StatusNotifierWatcher）。關閉視窗將直接結束 Keysmith，以免程式滯留背景無法開啟。',

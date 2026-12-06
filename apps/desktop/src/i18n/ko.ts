@@ -561,7 +561,7 @@ export const ko = {
     lockOnSleep: '절전 / 화면 잠금 시 잠금',
     lockOnSleepDesc: '절전 모드나 화면 잠금 시 Keysmith 즉시 잠금',
     closeToTray: '창을 닫아도 메뉴 막대 유지',
-    closeToTrayDesc: '창을 닫으면 숨김 (종료하려면 {shortcut})',
+    closeToTrayDesc: '창을 닫으면 Dock에서 숨기고 메뉴 막대에 유지 ({shortcut} 또는 메뉴 막대에서 종료)',
     closeToTraySystem: '창을 닫아도 시스템 트레이 유지',
     closeToTraySystemDesc: '창을 닫아도 시스템 트레이에서 유지됨 ({shortcut} 또는 트레이 메뉴로 종료)',
     noTrayHostHint: '현재 데스크톱 세션에서 시스템 트레이 호스트(StatusNotifierWatcher)가 감지되지 않았습니다. 창을 닫으면 백그라운드에 남지 않고 Keysmith가 바로 종료됩니다.',

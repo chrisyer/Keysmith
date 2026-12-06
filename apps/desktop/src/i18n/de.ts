@@ -561,7 +561,7 @@ export const de = {
     lockOnSleep: 'Bei Ruhezustand oder Sperrbildschirm sperren',
     lockOnSleepDesc: 'Keysmith beim Ruhezustand oder Sperren des Bildschirms sperren',
     closeToTray: 'Beim Schließen in Menüleiste behalten',
-    closeToTrayDesc: 'Fenster beim Schließen ausblenden; {shortcut} zum Beenden',
+    closeToTrayDesc: 'Beim Schließen aus dem Dock ausblenden und in der Menüleiste behalten; {shortcut} oder Menüleiste zum Beenden',
     closeToTraySystem: 'Beim Schließen im Infobereich behalten',
     closeToTraySystemDesc: 'Fenster beim Schließen in Infobereich minimieren; {shortcut} oder Tray-Menü zum Beenden',
     noTrayHostHint: 'In dieser Desktop-Sitzung wurde kein System-Tray-Host (StatusNotifierWatcher) erkannt. Beim Schließen wird Keysmith direkt beendet, damit es nicht unerreichbar wird.',

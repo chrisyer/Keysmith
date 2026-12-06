@@ -561,7 +561,7 @@ export const es = {
     lockOnSleep: 'Bloquear al suspender o bloquear pantalla',
     lockOnSleepDesc: 'Bloquear Keysmith al suspender o bloquear el equipo',
     closeToTray: 'Mantener en barra de menú al cerrar',
-    closeToTrayDesc: 'Ocultar ventana al cerrar; pulsa {shortcut} para salir',
+    closeToTrayDesc: 'Ocultar del Dock y mantener en la barra de menú al cerrar; pulsa {shortcut} o usa la barra de menú para salir',
     closeToTraySystem: 'Mantener en bandeja del sistema al cerrar',
     closeToTraySystemDesc: 'Ocultar en la bandeja del sistema al cerrar; pulsa {shortcut} o usa el menú de bandeja',
     noTrayHostHint: 'No se detectó ningún host de bandeja del sistema (StatusNotifierWatcher) en esta sesión. Al cerrar la ventana se saldrá de Keysmith directamente para que no quede inaccesible.',

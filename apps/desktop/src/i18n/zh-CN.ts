@@ -561,7 +561,7 @@ export const zhCN = {
     lockOnSleep: '睡眠或锁屏时锁定',
     lockOnSleepDesc: '合盖、系统休眠或屏幕锁定时自动锁定',
     closeToTray: '关闭主窗口时保留在菜单栏',
-    closeToTrayDesc: '关闭窗口后继续在菜单栏运行，按 {shortcut} 完全退出',
+    closeToTrayDesc: '关闭窗口后隐藏程序坞图标并在菜单栏继续运行，按 {shortcut} 或通过菜单栏退出',
     closeToTraySystem: '关闭主窗口时保留在系统托盘',
     closeToTraySystemDesc: '关闭窗口后继续在系统托盘运行，按 {shortcut} 或托盘菜单退出',
     noTrayHostHint: '当前桌面会话未检测到系统托盘宿主（StatusNotifierWatcher）。关闭主窗口将直接退出 Keysmith，以免进程滞留后台无法唤出。',

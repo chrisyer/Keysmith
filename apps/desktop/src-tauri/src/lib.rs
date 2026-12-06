@@ -35,7 +35,7 @@ use crate::events::{
 use crate::ipc_socket::spawn_ipc_socket_server;
 use crate::macos::{
     cleanup_stale_qr_temp_files, register_sleep_and_screen_lock_observers, set_app_dock_icon,
-    MacosBiometricKeyStore, MacosClipboard,
+    set_app_dock_visible, MacosBiometricKeyStore, MacosClipboard,
 };
 
 const DOCK_ICON_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
@@ -1189,6 +1189,7 @@ pub fn run() {
                 sync_poke: sync_poke.clone(),
                 saved_main_logical_size: Mutex::new(None),
                 main_window_compact: AtomicBool::new(false),
+                main_window_initial_show_done: AtomicBool::new(false),
                 pending_open_path: Mutex::new(initial_open_path),
             });
 
@@ -1228,9 +1229,14 @@ pub fn run() {
                         };
                         if allow_hide_to_tray {
                             api.prevent_close();
+                            if let Some(st) = win_handle.try_state::<AppState>() {
+                                st.main_window_initial_show_done
+                                    .store(true, Ordering::SeqCst);
+                            }
                             if let Some(w) = win_handle.get_webview_window("main") {
                                 let _ = w.hide();
                             }
+                            set_app_dock_visible(&win_handle, false);
                         }
                     }
                     WindowEvent::Focused(true) => {
@@ -1258,15 +1264,19 @@ pub fn run() {
             let fallback_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
-                if let Some(w) = fallback_handle.get_webview_window("main") {
-                    if !w.is_visible().unwrap_or(false) {
-                        if let Some(st) = fallback_handle.try_state::<AppState>() {
+                if let Some(st) = fallback_handle.try_state::<AppState>() {
+                    if st.main_window_initial_show_done.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(w) = fallback_handle.get_webview_window("main") {
+                        if !w.is_visible().unwrap_or(false) {
                             set_main_window_compact(
                                 &fallback_handle,
                                 st.core.session_get_state().status == AuthStatus::Locked,
                             );
+                            set_app_dock_visible(&fallback_handle, true);
+                            let _ = w.show();
                         }
-                        let _ = w.show();
                     }
                 }
             });
@@ -1495,10 +1505,16 @@ pub fn run() {
         match event {
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
             } => {
-                show_main_window(app_handle);
+                let main_visible = app_handle
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                if !has_visible_windows || !main_visible {
+                    show_main_window(app_handle);
+                }
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             RunEvent::Opened { urls } => {

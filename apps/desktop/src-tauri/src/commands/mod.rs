@@ -37,8 +37,8 @@ use crate::events::{
 use crate::macos::{
     activate_app_foreground, apply_window_vibrancy, auto_type_sequence,
     clipboard_read_image_png_base64 as macos_read_image_b64, configure_floating_rounded_window,
-    record_frontmost_external_app, set_launch_at_login, set_window_screen_capture_protection,
-    AutoTypeStep,
+    record_frontmost_external_app, set_app_dock_visible, set_launch_at_login,
+    set_window_screen_capture_protection, AutoTypeStep,
 };
 
 pub struct AppState {
@@ -51,6 +51,7 @@ pub struct AppState {
     pub sync_poke: watch::Sender<u64>,
     pub saved_main_logical_size: Mutex<Option<(f64, f64)>>,
     pub main_window_compact: AtomicBool,
+    pub main_window_initial_show_done: AtomicBool,
     pub pending_open_path: Mutex<Option<String>>,
 }
 
@@ -193,6 +194,11 @@ pub fn destroy_floating_windows_and_wipe(app: &AppHandle) {
 }
 
 pub fn show_main_window(app: &AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.main_window_initial_show_done
+            .store(true, Ordering::SeqCst);
+    }
+    set_app_dock_visible(app, true);
     activate_app_foreground(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();

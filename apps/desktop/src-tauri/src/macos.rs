@@ -228,6 +228,10 @@ pub fn set_app_dock_icon(png_bytes: &[u8]) {
     macos_impl::set_app_dock_icon(png_bytes);
 }
 
+pub fn set_app_dock_visible(app: &AppHandle, visible: bool) {
+    macos_impl::set_app_dock_visible(app, visible);
+}
+
 pub fn activate_app_foreground(app: &AppHandle) {
     macos_impl::activate_app_foreground(app);
 }
@@ -303,7 +307,7 @@ mod macos_impl {
     use std::path::PathBuf;
     use std::ptr::{null, NonNull};
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, OnceLock};
     use std::time::Duration;
 
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -313,11 +317,11 @@ mod macos_impl {
     use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
     use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationOptions, NSBitmapImageFileType, NSBitmapImageRep,
-        NSColor, NSImage, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypePNG,
-        NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRunningApplication, NSWindow,
-        NSWindowSharingType, NSWorkspace, NSWorkspaceSessionDidResignActiveNotification,
-        NSWorkspaceWillSleepNotification,
+        NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
+        NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSImage, NSPasteboard,
+        NSPasteboardContentsOptions, NSPasteboardTypePNG, NSPasteboardTypeString,
+        NSPasteboardTypeTIFF, NSRunningApplication, NSWindow, NSWindowSharingType, NSWorkspace,
+        NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
     };
     use objc2_foundation::{
         NSArray, NSData, NSDictionary, NSDistributedNotificationCenter, NSError, NSLocale,
@@ -345,7 +349,7 @@ mod macos_impl {
     };
     use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
     use sha2::{Digest, Sha256};
-    use tauri::{AppHandle, WebviewWindow};
+    use tauri::{AppHandle, Manager, WebviewWindow};
     use window_vibrancy::{
         apply_liquid_glass, apply_vibrancy, clear_liquid_glass, clear_vibrancy, LiquidGlassOptions,
         NSGlassEffectViewStyle, NSVisualEffectMaterial, NSVisualEffectState,
@@ -443,10 +447,9 @@ mod macos_impl {
         None
     }
 
-    pub fn set_app_dock_icon(png_bytes: &[u8]) {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
+    static DOCK_ICON_PNG_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+
+    fn apply_dock_icon_on_main_thread(mtm: MainThreadMarker, png_bytes: &[u8]) {
         let data = NSData::with_bytes(png_bytes);
         let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) else {
             return;
@@ -455,6 +458,78 @@ mod macos_impl {
         unsafe {
             app.setApplicationIconImage(Some(&img));
         }
+    }
+
+    pub fn set_app_dock_icon(png_bytes: &[u8]) {
+        let _ = DOCK_ICON_PNG_CACHE.set(png_bytes.to_vec());
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        apply_dock_icon_on_main_thread(mtm, png_bytes);
+    }
+
+    pub fn set_app_dock_visible(app: &AppHandle, visible: bool) {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let ns_app = NSApplication::sharedApplication(mtm);
+            if visible {
+                let was_accessory =
+                    ns_app.activationPolicy() != NSApplicationActivationPolicy::Regular;
+                if was_accessory {
+                    let _ = ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+                    if let Some(png_bytes) = DOCK_ICON_PNG_CACHE.get() {
+                        apply_dock_icon_on_main_thread(mtm, png_bytes);
+                    }
+                    #[allow(deprecated)]
+                    ns_app.activateIgnoringOtherApps(true);
+
+                    // WindowServer handles Accessory -> Regular asynchronously;
+                    // re-activate briefly after so the macOS menu bar and window focus
+                    // reliably switch back to Keysmith on Sonoma/Sequoia.
+                    let retry_handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let inner_handle = retry_handle.clone();
+                        let _ = retry_handle.run_on_main_thread(move || {
+                            let main_visible = inner_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                            if !main_visible {
+                                return;
+                            }
+                            if let Some(mtm) = MainThreadMarker::new() {
+                                let ns_app = NSApplication::sharedApplication(mtm);
+                                if ns_app.activationPolicy()
+                                    == NSApplicationActivationPolicy::Regular
+                                {
+                                    #[allow(deprecated)]
+                                    ns_app.activateIgnoringOtherApps(true);
+                                }
+                            }
+                            if let Some(w) = inner_handle.get_webview_window("main") {
+                                let _ = w.set_focus();
+                            }
+                        });
+                    });
+                }
+            } else {
+                // Guard against a race where the main window was re-shown before this ran.
+                let main_visible = app_handle
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                if main_visible {
+                    return;
+                }
+                if ns_app.activationPolicy() != NSApplicationActivationPolicy::Accessory {
+                    let _ = ns_app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+                }
+            }
+        });
     }
 
     pub fn activate_app_foreground(app: &AppHandle) {
@@ -1507,6 +1582,8 @@ mod macos_impl {
     }
 
     pub fn set_app_dock_icon(_png_bytes: &[u8]) {}
+
+    pub fn set_app_dock_visible(_app: &AppHandle, _visible: bool) {}
 
     pub fn activate_app_foreground(_app: &AppHandle) {}
 

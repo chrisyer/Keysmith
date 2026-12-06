@@ -561,7 +561,7 @@ export const fr = {
     lockOnSleep: 'Verrouiller à la mise en veille',
     lockOnSleepDesc: 'Verrouiller Keysmith lorsque l’écran se verrouille ou se met en veille',
     closeToTray: 'Garder dans la barre de menus',
-    closeToTrayDesc: 'Masquer la fenêtre à la fermeture ; {shortcut} pour quitter',
+    closeToTrayDesc: 'Masquer du Dock et garder dans la barre de menus à la fermeture ; {shortcut} ou barre de menus pour quitter',
     closeToTraySystem: 'Garder dans la zone de notification',
     closeToTraySystemDesc: 'Masquer la fenêtre dans la zone de notification ; {shortcut} ou menu pour quitter',
     noTrayHostHint: 'Aucun hôte de zone de notification (StatusNotifierWatcher) détecté dans cette session. Fermer la fenêtre quittera directement Keysmith afin qu’il ne reste pas inaccessible.',
