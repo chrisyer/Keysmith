@@ -9,36 +9,28 @@ import {
   Code,
   Copy,
   CopyPlus,
-  Download,
   ExternalLink,
   Eye,
   EyeOff,
-  FileText,
-  FileUp,
   Fingerprint,
   FolderInput,
   Hash,
   History,
-  Image as ImageIcon,
   Keyboard,
   Link2,
   Lock,
-  Maximize2,
   MoreHorizontal,
-  Paperclip,
   Pencil,
   RotateCcw,
   Send,
   ShieldOff,
   Star,
   Terminal,
-  Trash2,
 } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { ColoredPassword } from '../../components/ColoredPassword';
 import { ItemIconBadge } from '../../components/ItemIconBadge';
 import { MarkdownPreview } from '../../components/MarkdownPreview';
-import { TotpRow } from '../../components/TotpRow';
 import { isCustomWindowChrome } from '../../components/WindowChrome';
 import {
   localizeBuiltinFieldLabel,
@@ -58,385 +50,15 @@ import { useVaultStore } from '../../stores/vaultStore';
 import type {
   AttachmentDownloadResult,
   ItemDetail,
-  ItemField,
-  ItemSection,
   OrganizationInfo,
 } from '../../types/domain';
 import { extractDomain, formatCardNumber, formatDateTime, maskCardNumber } from '../../utils/format';
-import { findLinkedFieldOption, resolveLinkedFieldValue } from '../../utils/linkedFields';
 import { openExternalUrl } from '../../utils/opener';
 import { formatShortcut, formatShortcutMac, isLinuxPlatform, isWindowsPlatform } from '../../utils/shortcuts';
-
-function isPreviewableAttachment(fileName: string): boolean {
-  return /\.(png|jpe?g|webp|gif|svg|pdf|md|markdown|json|txt|csv|pem|pub|log|ya?ml|toml)$/i.test(
-    fileName,
-  );
-}
-
-function decodeBase64Utf8(b64: string): string {
-  try {
-    const binary = atob(b64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  } catch {
-    return '';
-  }
-}
-
-interface FieldRowProps {
-  field: ItemField;
-  itemSections?: ItemSection[];
-  revealed: boolean;
-  repromptLocked?: boolean;
-  onRequireReprompt?: () => void;
-  onToggleReveal: () => void;
-  onCopy: (text: string, label: string, sensitive: boolean) => void;
-  onLargeType: (label: string, value: string) => void;
-}
-
-function FieldRow({
-  field,
-  itemSections = [],
-  revealed,
-  repromptLocked = false,
-  onRequireReprompt,
-  onToggleReveal,
-  onCopy,
-  onLargeType,
-}: FieldRowProps) {
-  const { dict, fmt } = useI18n();
-  const [justCopied, setJustCopied] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const displayLabel = localizeBuiltinFieldLabel(field.label, dict, field.purpose);
-
-  if (field.fieldType === 'totp' && field.value.trim()) {
-    if (repromptLocked) {
-      return (
-        <div
-          onClick={() => onRequireReprompt?.()}
-          className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer"
-        >
-          <div>
-            <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">{displayLabel}</div>
-            <div className="mt-1 font-mono-tabular tracking-[0.18em] text-[13.5px] text-[var(--text-muted)]">
-              ••••••
-            </div>
-          </div>
-          <Lock size={14} className="text-[var(--text-muted)]" />
-        </div>
-      );
-    }
-    return <TotpRow label={displayLabel} secretOrUri={field.value} />;
-  }
-
-  if (field.fieldType === 'boolean') {
-    const isChecked = field.value.trim().toLowerCase() === 'true';
-    return (
-      <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg hover:bg-[var(--bg-hover)] transition-colors">
-        <div className="min-w-0 flex-1">
-          <div className="text-xs font-medium text-[var(--text-secondary)]">{displayLabel}</div>
-          <div className="mt-1">
-            <span
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border ${
-                isChecked
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)]/25'
-                  : 'bg-[var(--bg-detail)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
-              }`}
-            >
-              {isChecked && <Check size={11} />}
-              {isChecked ? dict.editor.booleanTrue : dict.editor.booleanFalse}
-            </span>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (field.fieldType === 'linked') {
-    const opt = findLinkedFieldOption(field.linkedId);
-    const targetLabel = opt
-      ? dict.editor.linkedTargets[opt.key]
-      : `#${field.linkedId ?? 100}`;
-    const resolvedVal = resolveLinkedFieldValue({ sections: itemSections }, field.linkedId);
-    const targetSensitive = Boolean(opt?.sensitive);
-    const hidden = repromptLocked || (targetSensitive && !revealed);
-    return (
-      <div
-        onClick={() => {
-          if (!resolvedVal) return;
-          if (repromptLocked && targetSensitive) {
-            onRequireReprompt?.();
-            return;
-          }
-          onCopy(resolvedVal, displayLabel, targetSensitive);
-          setJustCopied(true);
-          setTimeout(() => setJustCopied(false), 1400);
-        }}
-        className={`group flex items-start justify-between gap-3 px-4 py-3 rounded-lg hover:bg-[var(--bg-hover)] transition-colors ${
-          resolvedVal ? 'cursor-pointer' : ''
-        }`}
-      >
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-xs font-medium text-[var(--text-secondary)]">{displayLabel}</span>
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium">
-              <Link2 size={10} />
-              {targetLabel}
-            </span>
-          </div>
-          <div className="mt-1 text-sm leading-relaxed" data-selectable="true">
-            {!resolvedVal ? (
-              <span className="text-[var(--text-muted)]">—</span>
-            ) : hidden ? (
-              <span className="font-mono-tabular tracking-[0.18em] text-[var(--text-secondary)]">
-                ••••••••••••
-              </span>
-            ) : (
-              <span className={`${targetSensitive ? 'font-mono-tabular' : ''} break-all text-[var(--text-primary)]`}>
-                {resolvedVal}
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="flex items-center gap-1 shrink-0 pt-1 opacity-80 group-hover:opacity-100 transition-opacity">
-          {targetSensitive && resolvedVal && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (repromptLocked) {
-                  onRequireReprompt?.();
-                  return;
-                }
-                onToggleReveal();
-              }}
-              title={revealed && !repromptLocked ? dict.detail.hideFieldTitle : dict.detail.showFieldTitle}
-              className="p-1.5 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              {revealed && !repromptLocked ? <EyeOff size={15} /> : <Eye size={15} />}
-            </button>
-          )}
-          {resolvedVal && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (repromptLocked && targetSensitive) {
-                  onRequireReprompt?.();
-                  return;
-                }
-                onCopy(resolvedVal, displayLabel, targetSensitive);
-                setJustCopied(true);
-                setTimeout(() => setJustCopied(false), 1400);
-              }}
-              title={dict.common.copy}
-              aria-label={fmt(dict.detail.copyFieldAria, { label: displayLabel })}
-              className="p-1.5 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] cursor-pointer"
-            >
-              {justCopied ? <Check size={15} className="text-[var(--status-success)]" /> : <Copy size={15} />}
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  const displayValue = (() => {
-    if (!field.value) return '—';
-    if (repromptLocked && field.sensitive) return '••••••••••••';
-    if (field.purpose === 'card_number') {
-      return revealed ? formatCardNumber(field.value) : maskCardNumber(field.value);
-    }
-    return field.value;
-  })();
-
-  const handleCopy = (e?: React.MouseEvent) => {
-    e?.stopPropagation();
-    if (!field.value) return;
-    if (repromptLocked && field.sensitive) {
-      onRequireReprompt?.();
-      return;
-    }
-    onCopy(field.value, displayLabel, field.sensitive);
-    setJustCopied(true);
-    setTimeout(() => setJustCopied(false), 1400);
-  };
-
-  const isMultiline =
-    field.fieldType === 'multiline' ||
-    field.fieldType === 'ssh_private_key' ||
-    field.fieldType === 'ssh_public_key' ||
-    field.value.includes('\n');
-  const multilineLines = isMultiline ? field.value.split('\n') : [];
-  const isLongMultiline = isMultiline && multilineLines.length > 6;
-  const visibleMultilineValue =
-    isLongMultiline && !expanded ? multilineLines.slice(0, 6).join('\n') : field.value;
-
-  const isMono =
-    field.sensitive ||
-    field.fieldType === 'password' ||
-    field.fieldType === 'number' ||
-    field.fieldType === 'ssh_private_key' ||
-    field.fieldType === 'ssh_public_key';
-
-  return (
-    <div
-      onClick={() => {
-        if (field.copyable && field.value) handleCopy();
-      }}
-      className={`group relative flex items-start justify-between gap-3 px-4 py-3 rounded-lg hover:bg-[var(--bg-hover)] focus-within:bg-[var(--bg-hover)] transition-colors ${
-        field.copyable && field.value ? 'cursor-pointer' : ''
-      }`}
-    >
-      <div className="min-w-0 flex-1">
-        <div className="text-xs font-medium text-[var(--text-secondary)]">{displayLabel}</div>
-        <div className="mt-1 text-sm leading-relaxed" data-selectable="true">
-          {field.sensitive && field.purpose !== 'card_number' ? (
-            (isMultiline && !revealed) || repromptLocked ? (
-              <span className="font-mono-tabular tracking-[0.18em] text-[var(--text-secondary)]">
-                ••••••••••••
-              </span>
-            ) : isLongMultiline && field.value ? (
-              <div className="rounded-lg bg-[var(--bg-detail)]/75 border border-[var(--border-subtle)] px-3 py-2 font-mono-tabular text-[12.5px] leading-relaxed">
-                <ColoredPassword
-                  value={visibleMultilineValue}
-                  revealed={revealed}
-                  className="whitespace-pre-wrap text-[12.5px]"
-                />
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setExpanded((v) => !v);
-                  }}
-                  className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-sans font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
-                >
-                  {expanded
-                    ? dict.detail.collapsePreview
-                    : fmt(dict.detail.expandLines, { count: multilineLines.length })}
-                </button>
-              </div>
-            ) : (
-              <ColoredPassword
-                value={field.value || '—'}
-                revealed={revealed || !field.value}
-                className={isMultiline ? 'whitespace-pre-wrap text-[13px]' : ''}
-              />
-            )
-          ) : isLongMultiline && field.value ? (
-            <div className="rounded-lg bg-[var(--bg-detail)]/75 border border-[var(--border-subtle)] px-3 py-2 font-mono-tabular text-[12.5px] leading-relaxed">
-              <span className="whitespace-pre-wrap break-all text-[var(--text-primary)]">
-                {visibleMultilineValue}
-              </span>
-              <div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setExpanded((v) => !v);
-                  }}
-                  className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-sans font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
-                >
-                  {expanded
-                    ? dict.detail.collapsePreview
-                    : fmt(dict.detail.expandLines, { count: multilineLines.length })}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <span
-              className={`${isMono ? 'font-mono-tabular' : ''} ${
-                isMultiline ? 'whitespace-pre-wrap break-all text-[13px]' : 'break-all'
-              } text-[var(--text-primary)]`}
-            >
-              {displayValue}
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Persistent Field Action Bar (Always Discoverable) */}
-      <div className="flex items-center gap-1 shrink-0 pt-1 opacity-80 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
-        {field.sensitive && field.value && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (repromptLocked) {
-                onRequireReprompt?.();
-                return;
-              }
-              onToggleReveal();
-            }}
-            title={revealed ? dict.detail.hideFieldTitle : dict.detail.showFieldTitle}
-            aria-label={fmt(revealed ? dict.detail.hideFieldAria : dict.detail.showFieldAria, { label: displayLabel })}
-            className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
-          >
-            {revealed && !repromptLocked ? <EyeOff size={15} /> : <Eye size={15} />}
-          </button>
-        )}
-        {field.sensitive && field.value && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (repromptLocked) {
-                onRequireReprompt?.();
-                return;
-              }
-              onLargeType(displayLabel, field.value);
-            }}
-            title={dict.detail.largeTypeTitle}
-            aria-label={fmt(dict.detail.largeTypeFieldAria, { label: displayLabel })}
-            className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity cursor-pointer"
-          >
-            <Maximize2 size={15} />
-          </button>
-        )}
-        {field.fieldType === 'url' && field.value.trim() && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (repromptLocked && field.sensitive) {
-                onRequireReprompt?.();
-                return;
-              }
-              void openExternalUrl(field.value);
-            }}
-            title={dict.detail.openUrlAria}
-            aria-label={dict.detail.openUrlAria}
-            className="p-2 rounded-md hover:bg-[var(--bg-selected)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
-          >
-            <ExternalLink size={15} />
-          </button>
-        )}
-        {field.copyable && field.value && (
-          <button
-            type="button"
-            onClick={handleCopy}
-            title={dict.common.copy}
-            aria-label={fmt(dict.detail.copyFieldAria, { label: displayLabel })}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-[var(--bg-selected)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
-          >
-            {justCopied ? (
-              <>
-                <Check size={13} className="text-[var(--status-success)]" />
-                <span className="text-[var(--status-success)]">{dict.common.copied}</span>
-              </>
-            ) : (
-              <>
-                <Copy size={13} />
-                <span>{dict.common.copy}</span>
-              </>
-            )}
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
+import { DetailAttachmentsSection } from './DetailAttachmentsSection';
+import { FieldRow } from './DetailFieldRow';
+import { isPreviewableAttachment } from './detailHelpers';
+import { DetailPasskeysSection } from './DetailPasskeysSection';
 
 interface ItemDetailPaneProps {
   item: ItemDetail;
@@ -1371,162 +993,16 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
           );
         })}
 
-        {/* Passkeys Section (Only rendered when passkeys exist) */}
-        {item.passkeys.length > 0 && (
-          <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                <Fingerprint size={14} className="text-sky-500" />
-                {fmt(dict.detail.savedPasskeys, { count: item.passkeys.length })}
-              </span>
-            </div>
-
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {item.passkeys.map((pk) => {
-                const isConfirming = confirmUnbindCredId === pk.credentialId;
-                return (
-                  <div key={pk.credentialId} className="p-4 flex flex-col gap-3">
-                    <div className="flex items-start justify-between gap-3 min-w-0">
-                      <div className="min-w-0 flex-1 overflow-hidden">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            title={pk.rpName || pk.rpId}
-                            className="text-[13px] font-semibold text-[var(--text-primary)] truncate"
-                          >
-                            {pk.rpName || pk.rpId}
-                          </span>
-                          {pk.rpId && pk.rpName && pk.rpName !== pk.rpId && (
-                            <span
-                              title={pk.rpId}
-                              className="text-[11px] text-[var(--text-secondary)] truncate min-w-0"
-                            >
-                              ({pk.rpId})
-                            </span>
-                          )}
-                          <span className="px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-600 dark:text-sky-400 text-[10px] font-mono-tabular font-medium shrink-0">
-                            {pk.algorithm === -8 ? 'EdDSA' : pk.algorithm === -257 ? 'RS256' : 'ES256'}
-                          </span>
-                        </div>
-                        <div
-                          title={pk.userName || pk.userDisplayName}
-                          className="text-xs text-[var(--text-secondary)] mt-0.5 truncate"
-                        >
-                          {pk.userName || pk.userDisplayName}
-                        </div>
-                        {pk.createdAt && (
-                          <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 truncate">
-                            {formatDateTime(pk.createdAt)}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-                        {pk.rpId && (
-                          <button
-                            type="button"
-                            onClick={() => void openExternalUrl(`https://${pk.rpId}`)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-detail)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
-                          >
-                            <span>{dict.detail.manageOnSite}</span>
-                            <ExternalLink size={12} />
-                          </button>
-                        )}
-                        {!item.deletedAt && !isConfirming && (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmUnbindCredId(pk.credentialId)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-[var(--status-danger)]/10 border border-[var(--border-subtle)] text-xs font-medium text-[var(--status-danger)] cursor-pointer shrink-0"
-                          >
-                            <Trash2 size={12} />
-                            {dict.common.remove}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {isConfirming && (
-                      <div className="p-3 rounded-lg bg-[var(--status-danger)]/10 border border-[var(--status-danger)]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                        <span className="text-[var(--text-primary)]">
-                          {fmt(dict.detail.unbindPasskeyConfirm, { rpId: pk.rpId || 'website' })}
-                        </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setConfirmUnbindCredId(null)}
-                            className="px-2.5 py-1 rounded-md bg-[var(--bg-detail)] border border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
-                          >
-                            {dict.common.cancel}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const nextPasskeys = item.passkeys.filter(
-                                (x) => x.credentialId !== pk.credentialId,
-                              );
-                              setConfirmUnbindCredId(null);
-                              if (item.category === 'passkey' && nextPasskeys.length === 0) {
-                                await trashItem(item.id, getFilter());
-                              } else {
-                                await updateItem(
-                                  item.id,
-                                  {
-                                    id: item.id,
-                                    vaultId: item.vaultId,
-                                    title: item.title,
-                                    favorite: item.favorite,
-                                    archived: item.archived,
-                                    reprompt: item.reprompt,
-                                    ssoProvider: item.ssoProvider,
-                                    linkedItemIds: item.linkedItemIds,
-                                    category: item.category,
-                                    subtitle: item.subtitle,
-                                    icon: item.icon,
-                                    tags: item.tags,
-                                    urls: item.urls,
-                                    sections: item.sections,
-                                    passkeys: nextPasskeys,
-                                    notes: item.notes,
-                                    passwordHistory: item.passwordHistory,
-                                    watchtower: item.watchtower,
-                                  },
-                                  getFilter(),
-                                );
-                              }
-                              showToast({
-                                label: dict.sidebar.passkeys,
-                                text: `${dict.common.remove}: ${pk.rpId || pk.rpName}`,
-                                kind: 'warning',
-                              });
-                            }}
-                            className="px-2.5 py-1 rounded-md bg-[var(--status-danger)] text-white text-[11px] font-medium cursor-pointer"
-                          >
-                            {dict.detail.confirmRemove}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--bg-detail)] border border-[var(--border-subtle)] text-[11px] min-w-0">
-                      <span
-                        title={pk.credentialId}
-                        className="font-mono-tabular text-[var(--text-secondary)] truncate min-w-0 flex-1"
-                      >
-                        Credential ID: {pk.credentialId}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy(pk.credentialId, 'Credential ID', false)}
-                        className="text-[var(--accent-primary)] hover:underline shrink-0 cursor-pointer"
-                      >
-                        {dict.detail.copyId}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+        <DetailPasskeysSection
+          item={item}
+          confirmUnbindCredId={confirmUnbindCredId}
+          setConfirmUnbindCredId={setConfirmUnbindCredId}
+          getFilter={getFilter}
+          trashItem={trashItem}
+          updateItem={updateItem}
+          showToast={showToast}
+          onCopy={handleCopy}
+        />
 
         {/* URLs */}
         {item.urls.length > 0 && (
@@ -1751,148 +1227,19 @@ export function ItemDetailPane({ item }: ItemDetailPaneProps) {
           </div>
         )}
 
-        {/* Encrypted Attachments */}
-        {!item.deletedAt && (() => {
-          const attCount = item.attachments?.length ?? 0;
-          const isCompactEmpty = attCount === 0 && !previewAtt;
-          return (
-          <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-            <div
-              className={`px-4 py-2.5 flex items-center justify-between gap-2 ${
-                isCompactEmpty ? '' : 'border-b border-[var(--border-subtle)]'
-              }`}
-            >
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
-                <Paperclip size={13} />
-                {fmt(dict.detail.attachments, { count: attCount })}
-              </span>
-              <div>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  className="hidden"
-                  onChange={(e) => void handleAttachmentUpload(e)}
-                />
-                <button
-                  type="button"
-                  disabled={uploadingAtt}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer"
-                >
-                  <FileUp size={12} />
-                  {uploadingAtt ? dict.detail.uploadingAttachment : dict.detail.uploadAttachment}
-                </button>
-              </div>
-            </div>
-
-            {attCount > 0 && (
-              <div className="divide-y divide-[var(--border-subtle)]">
-                {item.attachments?.map((att) => {
-                  const isImage = /\.(png|jpe?g|webp|gif|svg)$/i.test(att.fileName);
-                  const canPreview = isPreviewableAttachment(att.fileName);
-                  return (
-                    <div
-                      key={att.id}
-                      className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-medium text-[var(--text-primary)] truncate">{att.fileName}</div>
-                        <div className="text-[10.5px] text-[var(--text-secondary)]">
-                          {att.sizeName} ·{' '}
-                          {localMode
-                            ? dict.localVault.attachmentLocalStatus
-                            : att.hasLocalData
-                              ? dict.detail.attachmentCachedLocal
-                              : dict.detail.attachmentCloudOnly}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {canPreview && (
-                          <button
-                            type="button"
-                            onClick={() => void handleAttachmentDownload(att.id, true)}
-                            aria-label={fmt(dict.detail.previewAttachmentAria, { name: att.fileName })}
-                            className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
-                          >
-                            {isImage ? <ImageIcon size={13} /> : <FileText size={13} />}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void handleAttachmentDownload(att.id, false)}
-                          aria-label={fmt(dict.detail.downloadAttachmentAria, { name: att.fileName })}
-                          className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] cursor-pointer"
-                        >
-                          <Download size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleAttachmentDelete(att.id, att.fileName)}
-                          aria-label={fmt(dict.detail.deleteAttachmentAria, { name: att.fileName })}
-                          className="p-1.5 rounded-md hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {previewAtt && (() => {
-              const lowerName = previewAtt.fileName.toLowerCase();
-              const isImg = previewAtt.mimeType.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(lowerName);
-              const isPdf = previewAtt.mimeType === 'application/pdf' || lowerName.endsWith('.pdf');
-              const isMarkdown = /\.(md|markdown)$/i.test(lowerName);
-              const decodedText = !isImg && !isPdf ? decodeBase64Utf8(previewAtt.dataBase64) : '';
-              let formattedText = decodedText;
-              if (lowerName.endsWith('.json') && decodedText) {
-                try {
-                  formattedText = JSON.stringify(JSON.parse(decodedText), null, 2);
-                } catch {
-                  formattedText = decodedText;
-                }
-              }
-              return (
-                <div className="p-3 border-t border-[var(--border-subtle)] bg-[var(--bg-detail)] flex flex-col gap-2">
-                  <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
-                    <span>{fmt(dict.detail.imagePreviewTitle, { name: previewAtt.fileName })}</span>
-                    <button
-                      type="button"
-                      onClick={() => setPreviewAtt(null)}
-                      className="text-[var(--accent-primary)] hover:underline cursor-pointer"
-                    >
-                      {dict.detail.collapsePreviewBtn}
-                    </button>
-                  </div>
-                  {isImg ? (
-                    <img
-                      src={`data:${previewAtt.mimeType || 'image/png'};base64,${previewAtt.dataBase64}`}
-                      alt={previewAtt.fileName}
-                      className="max-h-60 object-contain rounded-lg border border-[var(--border-subtle)] bg-black/10"
-                    />
-                  ) : isPdf ? (
-                    <iframe
-                      src={`data:application/pdf;base64,${previewAtt.dataBase64}`}
-                      title={previewAtt.fileName}
-                      className="w-full h-72 rounded-lg border border-[var(--border-subtle)] bg-white"
-                    />
-                  ) : isMarkdown ? (
-                    <div className="p-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] max-h-72 overflow-y-auto">
-                      <MarkdownPreview content={decodedText} />
-                    </div>
-                  ) : (
-                    <pre className="max-h-64 overflow-auto p-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono-tabular text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
-                      {formattedText}
-                    </pre>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
-          );
-        })()}
+        {!item.deletedAt && (
+          <DetailAttachmentsSection
+            attachments={item.attachments}
+            localMode={localMode}
+            uploadingAtt={uploadingAtt}
+            previewAtt={previewAtt}
+            setPreviewAtt={setPreviewAtt}
+            fileInputRef={fileInputRef}
+            onUpload={handleAttachmentUpload}
+            onDownload={handleAttachmentDownload}
+            onDelete={handleAttachmentDelete}
+          />
+        )}
 
         {/* Tags */}
         {item.tags.length > 0 && (

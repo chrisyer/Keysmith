@@ -3,33 +3,25 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
-  Calendar,
   Check,
   ChevronDown,
   ChevronRight,
   ClipboardPaste,
-  Clock,
   Eye,
   EyeOff,
-  Fingerprint,
-  Globe,
   GripVertical,
   KeyRound,
   Link2,
   Lock,
-  Mail,
   MoreHorizontal,
   Palette,
   Pencil,
-  Phone,
   Plus,
   QrCode,
   ScanLine,
-  ShieldAlert,
   Star,
   Trash2,
   Type,
-  User,
   X,
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -37,18 +29,16 @@ import { createPortal } from 'react-dom';
 import { GeneratorPopover } from '../../components/GeneratorPopover';
 import { ItemIconBadge } from '../../components/ItemIconBadge';
 import { isCustomWindowChrome } from '../../components/WindowChrome';
-import { useI18n, type Dictionary } from '../../i18n';
+import { useI18n } from '../../i18n';
 import { isLocalMode, tauriClient } from '../../services/tauriClient';
 import { TEMPLATE_MAP } from '../../services/templates';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useVaultStore } from '../../stores/vaultStore';
 import type {
-  FieldPurpose,
   FieldType,
   ItemDraft,
   ItemField,
-  UrlMatchRule,
 } from '../../types/domain';
 import { makeId } from '../../utils/format';
 import {
@@ -56,193 +46,18 @@ import {
   getLinkedFieldOptionsForCategory,
 } from '../../utils/linkedFields';
 import { formatShortcut } from '../../utils/shortcuts';
-
-const ICON_COLOR_PRESETS = [
-  '#0572EC',
-  '#7C3AED',
-  '#0D9488',
-  '#16A34A',
-  '#D97706',
-  '#E11D48',
-  '#4F46E5',
-  '#475569',
-];
-
-const FIELD_TYPE_ORDER: FieldType[] = [
-  'text',
-  'password',
-  'totp',
-  'boolean',
-  'linked',
-  'email',
-  'url',
-  'date',
-  'month_year',
-  'phone',
-  'number',
-  'multiline',
-  'ssh_public_key',
-  'ssh_private_key',
-];
-
-const URL_RULE_ORDER: UrlMatchRule[] = ['domain', 'host', 'starts_with', 'exact', 'never'];
-
-interface CommonFieldPreset {
-  id: string;
-  label: string;
-  fieldType: FieldType;
-  sensitive: boolean;
-  purpose?: FieldPurpose;
-  icon: React.ReactNode;
-}
-
-function defaultLabelForFieldType(ft: FieldType, dict: Dictionary): string {
-  if (ft === 'totp') return dict.editor.presetTotp;
-  if (ft === 'password') return dict.templates.fields.password;
-  if (ft === 'url') return dict.templates.urls.website;
-  return dict.editor.fieldTypes[ft as keyof typeof dict.editor.fieldTypes] ?? ft;
-}
-
-function getCommonFieldPresets(dict: Dictionary): CommonFieldPreset[] {
-  return [
-    {
-      id: 'totp',
-      label: dict.editor.presetTotp,
-      fieldType: 'totp',
-      sensitive: true,
-      purpose: 'totp',
-      icon: <Clock size={13} className="text-[var(--accent-primary)] shrink-0" />,
-    },
-    {
-      id: 'password',
-      label: dict.templates.fields.password,
-      fieldType: 'password',
-      sensitive: true,
-      purpose: 'password',
-      icon: <KeyRound size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'username',
-      label: dict.templates.fields.username,
-      fieldType: 'text',
-      sensitive: false,
-      purpose: 'username',
-      icon: <User size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'email',
-      label: dict.templates.fields.email,
-      fieldType: 'email',
-      sensitive: false,
-      icon: <Mail size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'phone',
-      label: dict.templates.fields.phone,
-      fieldType: 'phone',
-      sensitive: false,
-      icon: <Phone size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'recovery_codes',
-      label: dict.editor.presetRecoveryCodes,
-      fieldType: 'multiline',
-      sensitive: true,
-      purpose: 'recovery_codes',
-      icon: <ShieldAlert size={13} className="text-[var(--status-warning)] shrink-0" />,
-    },
-    {
-      id: 'pin',
-      label: dict.editor.presetPin,
-      fieldType: 'password',
-      sensitive: true,
-      purpose: 'pin',
-      icon: <Lock size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'url',
-      label: dict.templates.urls.website,
-      fieldType: 'url',
-      sensitive: false,
-      icon: <Globe size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'date',
-      label: dict.editor.fieldTypes.date,
-      fieldType: 'date',
-      sensitive: false,
-      icon: <Calendar size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'boolean',
-      label: dict.editor.fieldTypes.boolean,
-      fieldType: 'boolean',
-      sensitive: false,
-      icon: <Check size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'linked',
-      label: dict.editor.fieldTypes.linked,
-      fieldType: 'linked',
-      sensitive: false,
-      icon: <Link2 size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-    {
-      id: 'custom_text',
-      label: dict.editor.customFieldOption,
-      fieldType: 'text',
-      sensitive: false,
-      icon: <Type size={13} className="text-[var(--text-secondary)] shrink-0" />,
-    },
-  ];
-}
-
-const SINGLETON_PRESET_IDS = new Set(['username', 'password', 'totp']);
-
-function hasExistingSingletonPreset(draft: ItemDraft, presetId: string): boolean {
-  if (!SINGLETON_PRESET_IDS.has(presetId)) return false;
-  const allFields = draft.sections.flatMap((s) => s.fields);
-  if (presetId === 'username') return allFields.some((f) => f.purpose === 'username');
-  if (presetId === 'password') {
-    return allFields.some((f) => f.purpose === 'password' || f.fieldType === 'password');
-  }
-  if (presetId === 'totp') {
-    return allFields.some((f) => f.purpose === 'totp' || f.fieldType === 'totp');
-  }
-  return false;
-}
-
-function resolveInputProps(
-  field: ItemField,
-  isRevealed: boolean,
-): { type: React.HTMLInputTypeAttribute; inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'] } {
-  if (field.fieldType === 'password' || (field.sensitive && field.fieldType !== 'totp')) {
-    return { type: isRevealed ? 'text' : 'password' };
-  }
-  switch (field.fieldType) {
-    case 'email':
-      return { type: 'email', inputMode: 'email' };
-    case 'url':
-      return { type: 'url', inputMode: 'url' };
-    case 'phone':
-      return { type: 'tel', inputMode: 'tel' };
-    case 'number':
-      return { type: 'text', inputMode: 'decimal' };
-    case 'date':
-      return !field.value || /^\d{4}-\d{2}-\d{2}$/.test(field.value)
-        ? { type: 'date' }
-        : { type: 'text' };
-    default:
-      return { type: 'text' };
-  }
-}
-
-function focusRowValueInput(e: React.MouseEvent<HTMLDivElement>): void {
-  if (e.target instanceof Element && e.target.closest('input, textarea, select, button, label, a')) {
-    return;
-  }
-  e.currentTarget.querySelector<HTMLElement>('[data-field-value-input="true"]')?.focus();
-}
+import { EditorPasskeysSection } from './EditorPasskeysSection';
+import { EditorUrlsSection } from './EditorUrlsSection';
+import {
+  CommonFieldPreset,
+  defaultLabelForFieldType,
+  FIELD_TYPE_ORDER,
+  focusRowValueInput,
+  getCommonFieldPresets,
+  hasExistingSingletonPreset,
+  ICON_COLOR_PRESETS,
+  resolveInputProps,
+} from './editorPresets';
 
 interface ItemEditorPaneProps {
   initialDraft: ItemDraft;
@@ -1689,133 +1504,9 @@ export function ItemEditorPane({ initialDraft, isNew }: ItemEditorPaneProps) {
           </button>
         )}
 
-        {/* Passkeys Bound List */}
-        {draft.passkeys.length > 0 && (
-          <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-[var(--border-subtle)]">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
-                <Fingerprint size={14} className="text-sky-500" />
-                {fmt(dict.editor.boundPasskeys, { count: draft.passkeys.length })}
-              </span>
-            </div>
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {draft.passkeys.map((pk) => (
-                <div
-                  key={pk.credentialId}
-                  className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs min-w-0"
-                >
-                  <div className="min-w-0 flex-1 overflow-hidden">
-                    <div
-                      title={`${pk.rpName} (${pk.rpId}) · ${pk.userName}`}
-                      className="font-medium text-[var(--text-primary)] truncate"
-                    >
-                      {pk.rpName} ({pk.rpId}) · {pk.userName}
-                    </div>
-                    <div
-                      title={pk.credentialId}
-                      className="text-[11px] text-[var(--text-muted)] font-mono-tabular truncate"
-                    >
-                      {pk.credentialId}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft((p) => ({
-                        ...p,
-                        passkeys: p.passkeys.filter((x) => x.credentialId !== pk.credentialId),
-                      }))
-                    }
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-[var(--status-danger)]/10 text-[11px] text-[var(--status-danger)] shrink-0 cursor-pointer"
-                  >
-                    <Trash2 size={12} />
-                    {dict.editor.unbindPasskey}
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        <EditorPasskeysSection passkeys={draft.passkeys} setDraft={setDraft} />
 
-        {/* URLs Editor */}
-        <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
-            <span className="text-xs font-semibold text-[var(--text-secondary)]">{dict.editor.relatedUrls}</span>
-          </div>
-
-          {draft.urls.length === 0 ? (
-            <p className="px-4 py-2.5 text-xs text-[var(--text-muted)]">{dict.editor.noUrls}</p>
-          ) : (
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {draft.urls.map((u) => (
-                <div
-                  key={u.id}
-                  onClick={focusRowValueInput}
-                  className="ks-flat-row group px-4 py-2.5 flex items-center gap-2 hover:bg-[var(--bg-hover)]"
-                >
-                  <input
-                    data-field-value-input="true"
-                    type="url"
-                    value={u.uri}
-                    onChange={(e) =>
-                      setDraft((p) => ({
-                        ...p,
-                        urls: p.urls.map((x) => (x.id === u.id ? { ...x, uri: e.target.value } : x)),
-                      }))
-                    }
-                    placeholder="https://example.com"
-                    className="flex-1 min-w-0 bg-transparent border-0 p-0 text-[13px] font-mono-tabular text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/65 focus:outline-none"
-                  />
-                  <select
-                    value={u.matchRule}
-                    onChange={(e) =>
-                      setDraft((p) => ({
-                        ...p,
-                        urls: p.urls.map((x) =>
-                          x.id === u.id ? { ...x, matchRule: e.target.value as UrlMatchRule } : x,
-                        ),
-                      }))
-                    }
-                    aria-label={dict.editor.urlMatchRuleAria}
-                    className="ks-select-inline text-[var(--text-secondary)] shrink-0"
-                  >
-                    {URL_RULE_ORDER.map((r) => (
-                      <option key={r} value={r}>
-                        {dict.editor.urlRules[r]}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft((p) => ({ ...p, urls: p.urls.filter((x) => x.id !== u.id) }))
-                    }
-                    aria-label={dict.editor.removeUrlAria}
-                    className="ks-row-reveal p-1 rounded hover:bg-[var(--status-danger)]/10 text-[var(--text-muted)] hover:text-[var(--status-danger)] shrink-0 cursor-pointer"
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="border-t border-[var(--border-subtle)] px-4 py-2">
-            <button
-              type="button"
-              onClick={() =>
-                setDraft((p) => ({
-                  ...p,
-                  urls: [...p.urls, { id: makeId('u'), uri: '', label: dict.editor.defaultUrlLabel, matchRule: 'domain' }],
-                }))
-              }
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent-primary)] cursor-pointer"
-            >
-              <Plus size={13} />
-              {dict.editor.addUrl}
-            </button>
-          </div>
-        </div>
+        <EditorUrlsSection urls={draft.urls} setDraft={setDraft} />
 
         {/* Tags Editor */}
         <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
